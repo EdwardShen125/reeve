@@ -4,13 +4,15 @@ This document is the single source of truth while the project is pre-code. Every
 
 ## 1. Problem
 
-A tailnet (Tailscale, WireGuard, any overlay) makes a set of heterogeneous machines reachable. An orchestrating agent (Claude Code on a Mac, say) still cannot use them well:
+A private network, whether a LAN, an overlay such as WireGuard, Tailscale, ZeroTier or Nebula, or a VPC subnet, makes a set of heterogeneous machines reachable. An orchestrating agent (Claude Code on a Mac, say) still cannot use them well:
 
 - It does not know what each machine has (OS, toolchains, which coding agents are installed and logged in, GPU, load, whether a human is at the keyboard).
 - It does not know what each machine's owner allows.
 - The only universal primitive it has is a shell over SSH, which bypasses the layer that does know: the agent installed on that machine, with its own login, settings, rules files and approval policy.
 
 The minimal unit of remote use is not a shell. It is an agent plus its environment knowledge plus its approval flow.
+
+Vendors have solved the human-to-remote-agent direction (Codex Remote SSH, Claude's remote control, phone clients). The agent-to-device direction is open.
 
 ## 2. Goals and non-goals
 
@@ -20,13 +22,15 @@ Goals:
 - Two ways to run work on a device: a plain command, or a goal delegated to the device's own agent.
 - Owner-defined policy enforced on the device, with approvals routed back to the human behind the orchestrator.
 - Works with any orchestrator that speaks MCP; cross-vendor delegation (Claude to Codex, Codex to Claude).
+- Works on any IP network that reaches the machine. Where the network carries identity, use it; where it does not, pair callers.
+- Activation: an agent completes its first remote exec within five minutes of install, on any supported network.
 
 Non-goals:
 
 - An orchestration framework. Orchestrators already have subagents; reeve is the remote body.
 - Cloud sandboxes. The machines are the user's own.
 - A new wire protocol. MCP for tools, A2A task semantics for delegation, ACP where an agent already speaks it.
-- A transport. The tailnet is the transport and the identity provider.
+- A transport, an identity provider, or a network. The user's network is the transport. Tailscale is one network among several, not the network.
 
 ## 3. Core idea: knowledge lives where it executes
 
@@ -48,6 +52,7 @@ The orchestrator routes on facts only. Once work is delegated, the remote agent 
 - **Placement**: choosing a target from structured constraints over cards.
 - **Job**: one exec or delegate run; has an id, an event stream, artifacts, a terminal state.
 - **Approval**: a paused job waiting for a human decision; bound to the exact plan that was shown.
+- **Principal**: the caller's identity. Either the network supplies it, or reeve issued it at pairing.
 
 ## 5. Scenarios
 
@@ -58,6 +63,7 @@ The orchestrator routes on facts only. Once work is delegated, the remote agent 
 | S3 | The remote agent hits a permission; the human behind the orchestrator approves from the terminal or a phone | B |
 | S4 | A human is heavily using the target; the job is refused or throttled | A/B |
 | S5 | Pick the target by agent quota or load (which Codex subscription is idle) | placement |
+| S6 | Two machines on a plain LAN, no overlay: pair once, then S1 | A |
 
 ## 6. Requirements
 
@@ -65,14 +71,15 @@ Priorities: P0 for the first runnable slice, P1 for the differentiating slice, P
 
 ### FR1 Card (P0)
 
-- `probe` produces: os/arch/shell; CPU, memory, GPU; toolchains with versions (dotnet, node, go, docker, ...); installed agent runtimes with version and auth/quota state; load; human presence (HID idle, locked, foreground heavy job).
+- `probe` produces: os/arch/shell; CPU, memory, GPU; toolchains with versions (dotnet, node, go, docker, ...); installed agent runtimes with version and auth/quota state; load; human presence (HID idle, locked, foreground heavy job); network link hint (direct, relayed or slow, unknown).
 - The owner reviews and signs; the card is versioned. Probes refresh on a TTL. A card is never a static document.
-- Served over tailnet HTTPS (Tailscale Serve); enumerable and mergeable into a fleet view.
+- Served over HTTP on the network. TLS is optional when the overlay already encrypts; on a network marked untrusted, the daemon serves only TLS with built-in self-signed certificates.
+- Discovery: a static list, mDNS (`_reeve._tcp`), or overlay peer enumeration (Tailscale). Cards merge into a fleet view.
 - Fields are machine-readable and filterable. The card embeds in an A2A Agent Card extension or an OASF record.
 
 ### FR2 Placement (P1)
 
-- `--where "os=windows && dotnet>=9 && !human_active"`. Several candidates resolve by load, quota, leases; an explicit target wins.
+- `--where "os=windows && dotnet>=9 && !human_active"`. Several candidates resolve by load, quota, link hint, leases; an explicit target wins.
 - The chosen target comes with a reason, and the reason is logged.
 
 ### FR3 Mode A: exec (P0)
@@ -91,17 +98,27 @@ Priorities: P0 for the first runnable slice, P1 for the differentiating slice, P
 
 - Per-node allowlist: repo roots, commands, working directories, durations, egress, resource ceilings.
 - A headless approval request pauses the job and routes to the human behind the orchestrator; approved, it resumes. A blanket skip-permissions flag is never the fallback.
-- An approval binds to the execution plan; approved parameters cannot change. Four gates: device pairing, command surface, node policy, exec approval.
+- An approval binds to the execution plan; approved parameters cannot change. Four gates: pairing, command surface, node policy, exec approval.
 - Human presence policy: refuse or throttle (CPU ceiling, no GPU or display contention).
-- Audit log: identity, time, device, task, outcome.
+- Audit log: principal, time, device, task, outcome.
 
-### FR6 Identity (P0)
+### FR6 Identity and pairing (P0)
 
-- The tailnet identity (mTLS via Tailscale Serve) is the principal; no hand-distributed tokens. The identity decides which callers may use which nodes and commands.
+The principal is resolved in this order; the first that answers wins:
+
+1. **Network identity.** Tailscale: the daemon resolves the peer address with `tailscale whois` (or trusts Serve's identity headers). User-supplied mTLS: the client certificate.
+2. **Reeve pairing.** No network identity: the first connection from an unknown caller becomes a pending request. The owner approves it on the device (`reeve pending`) at command-surface granularity. Reeve issues a per-caller credential: an ed25519 keypair, device-bound, revocable. Nothing is copied by hand beyond the one-line registration the daemon prints.
+
+Rules:
+
+- No shared long-lived secret in a config file. A leaked credential is revoked per caller.
+- Plaintext HTTP only when the overlay encrypts or the owner has marked the network trusted; otherwise refused.
+- The identity decides which cards, commands and nodes a caller may use. Cards are trimmed per caller.
+- The daemon prints, at first start, the exact `claude mcp add` and `codex mcp add` lines for the orchestrator. Onboarding is one printed command.
 
 ### FR7 Surfaces (P0 CLI, P1 MCP, P2 A2A)
 
-- CLI: `probe`, `list`, `exec`, `run`, `cp`, `jobs`, `pending`.
+- CLI: `probe`, `list`, `exec`, `run`, `cp`, `jobs`, `pending`, `revoke`.
 - MCP server: `describe`, `place`, `exec`, `delegate`, `job.wait`, `approve`, `push`, `pull`.
 - Mode B wire is A2A-compatible: delegate maps to a task; approval and clarification map to `input-required` and `auth-required`; outputs map to artifacts.
 
@@ -113,7 +130,7 @@ Three paths, chosen by payload:
 |---|---|---|
 | Git repo, including uncommitted changes | local HEAD plus dirty tree as a WIP commit, `git bundle`, materialized as a worktree on the target | Deltas not bytes; history and identity preserved; `.gitattributes` owns line endings |
 | Non-git directory | tar + zstd, content-addressed chunks, into a staging directory | No rsync dependency on Windows; a second push sends only changed chunks |
-| Very large files | the target fetches from the origin itself (`fetch` hint) | Pushing gigabytes through a relayed tailnet path is the wrong direction; `place` exposes direct vs relayed as a cost |
+| Very large files | the target fetches from the origin itself (`fetch` hint) | Pushing gigabytes over a relayed or slow link is the wrong direction; the card's link hint feeds the choice |
 
 - Push lands only in `~/reeve/inbox/<job-id>/` or a worktree root, never at an arbitrary path. Cleanup by TTL.
 - `push` returns a manifest first: files, bytes, secret-pattern hits (`.env`, `id_*`, `.npmrc` excluded by default). Transfer starts only after the manifest hash is confirmed.
@@ -124,9 +141,10 @@ Three paths, chosen by payload:
 
 ### Non-functional
 
-- One binary; macOS, Linux, Windows; zero cloud dependency; traffic inside the tailnet only.
-- Least privilege by default: unknown platform or undeclared command is refused.
-- Card lookup under 100 ms; exec start under 1 s on a direct tailnet path; every handoff carries a trace id.
+- One binary; macOS, Linux, Windows; zero cloud dependency; traffic stays on the user's network.
+- Time to first remote exec from an agent: under five minutes, including install, on any supported network.
+- Least privilege by default: unknown platform, undeclared command, or unknown caller without an approved pairing is refused.
+- Card lookup under 100 ms; exec start under 1 s on a direct link; every handoff carries a trace id.
 
 ## 7. Interaction
 
@@ -136,7 +154,7 @@ Four surfaces:
 |---|---|---|
 | Orchestrator | MCP tools | calls with intent, receives structured results and events |
 | Device owner (once per machine) | CLI: `probe`, `policy edit`, `serve`, `pending` | make the card, set policy, run the daemon, approve first-time callers |
-| Approver (maybe on a phone) | the orchestrator's native permission prompt, or a tailnet-only page | allow or deny |
+| Approver (maybe on a phone) | the orchestrator's native permission prompt, or a network-only page | allow or deny |
 | Scripts and humans | CLI: `exec`, `run`, `jobs` | use it without an agent |
 
 Walkthrough, mode B:
@@ -168,13 +186,14 @@ Design rules:
 4. Clarifications take the same route as approvals.
 5. Cards are trimmed per caller: an identity outside the owner's sees `busy` or `unavailable`, not toolchain details.
 6. Pairing: the owner approves a new caller once, at command-surface granularity. No response within N minutes means deny.
-7. P2: inject into a live interactive session on the target when a human is sitting there, so they answer in place.
+7. Onboarding is one printed command. `reeve serve` prints the registration line for the orchestrator; nothing else is typed by hand.
+8. P2: inject into a live interactive session on the target when a human is sitting there, so they answer in place.
 
 ## 8. Policy and approval model
 
 Four gates, modeled on the OpenClaw node design:
 
-1. Device pairing: can this caller reach this node at all.
+1. Pairing: is this principal known (network identity recognized, or reeve-issued credential approved) and allowed to reach this node.
 2. Command surface: which commands (exec, delegate with which agents, transfer) the caller may use.
 3. Node policy: allowlists over repos, commands, directories, durations, egress, resource ceilings; presence rules.
 4. Exec approval: for a specific command or plan, is a human needed.
@@ -192,6 +211,7 @@ Components:
 - `card` — probe, sign, version, serve; fleet merge.
 - `place` — constraint evaluation over cards; leases on resources (gpu, display).
 - `policy` — the four gates, plan binding, audit.
+- `identity` — principal resolution and pairing.
 - `exec` — process runner, detached jobs, job store.
 - `agents` — adapters that drive a local coding agent and normalize its event stream.
 - `transfer` — bundle, chunked tar, fetch hints, manifest and secret scan.
@@ -201,8 +221,11 @@ Seams (each pluggable interface and what a second driver changes):
 
 | Seam | First driver | Second driver changes |
 |---|---|---|
+| Network identity | Tailscale: `tailscale whois` on the peer address | mTLS: the principal extractor reads the client certificate; nothing above it moves |
+| Pairing | reeve-issued ed25519 keys approved on the device | an external identity (SSH certificates, an IdP) replaces issuance; the approval flow stays |
+| Discovery | static list in config | mDNS or overlay peer enumeration changes how hosts are found; cards and placement do not move |
+| Transport | HTTP over plain or TLS, SSE for streams | WebSocket or QUIC changes framing only |
 | AgentAdapter | Codex via app server (JSON-RPC over WebSocket), events normalized | a Claude adapter (Agent SDK or ACP) adds resume and approval semantics; a third agent adds only the adapter |
-| Identity | Tailscale Serve (tailnet mTLS, caller identity from the peer) | a plain mTLS or SSH-certificate identity changes the principal extractor, nothing else |
 | CardStore | local signed file plus an in-memory fleet cache with TTL | a shared store (git, a directory service) changes refresh and invalidation only |
 | Policy | a declarative file, evaluated in-process | an external policy service changes the decision call; audit and plan binding stay |
 | Executor | local process | a container or sandbox changes cwd and resource limits, not the job model |
@@ -221,13 +244,15 @@ Wire compatibility:
 
 ## 10. Failure model
 
-- Stale card: labeled with its age; placement treats stale quotas and presence as unknown and says so.
+- Stale card: labeled with its age; placement treats stale quotas, presence and link hints as unknown and says so.
 - Target offline mid-job: job fails with the last event; a resumed session is possible when the adapter supports it.
+- Identity resolution unavailable (the `tailscale` binary missing on a node that claimed Tailscale): the caller falls through to pairing; never to allow.
+- Plaintext on an untrusted network: refused at startup with the reason.
 - Approval timeout: deny; the job ends `rejected`, and the audit names the unanswered request.
 - Adapter crash: job fails with the adapter's stderr tail; no partial success.
 - Transfer interrupted: chunk list resumes; the manifest hash is verified before the job starts.
 - Headless prompt hang: adapters run with a hard wall-clock ceiling in addition to their own permission handling.
-- Card exposure: fields are trimmed by caller identity before serving.
+- Card exposure: fields are trimmed by principal before serving.
 
 ## 11. Acceptance criteria
 
@@ -236,36 +261,51 @@ Wire compatibility:
 - AC3: "make the tests pass on the Windows box" delegates to Codex there; an approval appears in the Mac terminal; approving continues; a diff and usage come back.
 - AC4: a heavily used Windows target refuses or throttles the job and names the reason.
 - AC5: a repo outside the allowlist is refused and audited.
-- AC6: no cloud relay, no hand-distributed token.
+- AC6: no cloud relay; identity comes from the network or a one-time pairing; no shared long-lived secret copied by hand.
 - AC7: uncommitted local changes reach the target as a consistent worktree via `delegate(sync:"wip")` and come back as an applicable patch.
 - AC8: a push containing `.env` excludes it and flags it in the manifest; including it requires explicit owner policy.
 - AC9: a second push of the same directory moves fewer than 1.5x the changed bytes.
+- AC10: two machines on a plain LAN with no overlay pair once and complete an exec, the whole path under five minutes from install.
+- AC11: the same two machines behind Tailscale need no pairing step at all; the tailnet identity is the principal.
 
 ## 12. Landscape and reuse
 
 | Layer | Project | Covers | Missing |
 |---|---|---|---|
-| Vendor | Codex app server, Remote SSH, handoff; `claude mcp serve`, Claude Agent SDK | the vendor's own agent on the user's own machine | only the vendor's client can drive it; `codex mcp-server` is removed, do not build on it |
+| Vendor | Codex app server, Remote SSH, handoff; `claude mcp serve`, Claude Agent SDK | the vendor's own agent on the user's own machine, for the vendor's clients | only the vendor's client can drive it; `codex mcp-server` is removed, do not build on it |
+| Network | Tailscale (SSH, Serve, Aperture, Border0), WireGuard, ZeroTier, Nebula | reachability, some with identity | nothing above the network: no card, no policy for agents |
 | Device executor | OpenClaw nodes | pairing, command-surface approval, gateway policy, exec allowlist, approval-bound plans | open only to OpenClaw's gateway |
 | Device executor | AI Commander | host agent, outbound relay, remote shell, detached jobs, file transfer | SaaS relay locked to the vendor host; no card, no policy |
 | Device host | ahpd (AHP) | Claude, Codex, Copilot, pi under users, permissions, usage tracking, sandboxes, MCP client | single host; no placement |
-| Device host | claude-bridge, claude-opp | tailnet daemon running `claude -p` with the worker's login, MCP tools | Claude to Claude only; no approval routing |
+| Device host | claude-bridge, claude-opp | tailnet daemon running `claude -p` with the worker's login, MCP tools | Claude to Claude only; no approval routing; Tailscale-bound |
 | Adapters | codex-mcp, claude-mcp-bridge, dsh-codex-delegate-mcp | headless CLI to MCP tool; policy pinning and verification from the agent's own record | stdio, same machine |
 | Protocols | A2A 1.0, ACP, AHP, MCP, LangChain Agent Protocol | tasks, agent control, sessions, tools | none describes a machine; OASF dropped its `runtime` module in 0.7 |
-| Governance | AGNTCY ADS, SLIM, agentgateway | catalog, transport, gateway policy and audit | built for cross-organization traffic; heavy for one tailnet |
+| Governance | AGNTCY ADS, SLIM, agentgateway | catalog, transport, gateway policy and audit | built for cross-organization traffic; heavy for one network |
 
-Reuse: ahpd as the mode B host skeleton; OpenClaw's four gates as the approval design; Codex app server and ACP; the Claude Agent SDK; A2A task semantics; Tailscale Serve for identity and transport.
+Reuse: ahpd as the mode B host skeleton; OpenClaw's four gates as the approval design; Codex app server and ACP; the Claude Agent SDK; A2A task semantics; the `tailscale` local API for identity on Tailscale, mDNS for LAN discovery.
 
 ## 13. Risks
 
-- Vendor absorption. Codex Remote SSH plus handoff and Microsoft AHP behind GitHub Copilot are the vendor-locked versions. If either opens a neutral surface, the middle layer shrinks to the card and cross-vendor routing. Those two are the bet.
+- Vendor absorption. Codex Remote SSH plus handoff and Microsoft AHP behind GitHub Copilot are the vendor-locked versions of human-to-remote. If either opens an agent-to-device surface, the middle layer shrinks to the card and cross-vendor routing. Those two are the bet.
+- Adapter churn. `codex mcp-server` existed and was removed within months; app server protocols change. Adapters are isolated behind one interface for this reason.
+- Weaker identity without an overlay. On a plain LAN, traffic is sniffable and there is no peer identity; reeve must refuse plaintext unless the owner marks the network trusted, and pairing credentials must be device-bound and revocable.
+- Security incident. A remote-exec daemon is a botnet primitive. Default deny, manifest-first transfer, a published threat model.
 - Approval routing depends on each agent's ability to pause. The Codex app server supports approvals natively; headless `claude -p` hangs without skip-permissions, so the Claude adapter must sit at the SDK or ACP level.
 - Windows agent identity. An agent run from a service or a different session does not see the interactive user's login; the Codex desktop app deliberately uses the remote user's login shell. The daemon must run in the owner's session or impersonate it.
-- Card privacy. Machine facts are visible to the tailnet; trimming by caller identity is mandatory, not optional.
+- Card privacy. Machine facts are visible to the network; trimming by principal is mandatory, not optional.
+- Thin moat. No structural defensibility; the assets are being first on agent-to-device, the card format, and the community.
 
-## 14. Deferred
+## 14. Product priorities
+
+- Lead with exec on another machine: it happens every pull request. Delegate is the differentiator; cross-vendor is the consequence, not the pitch.
+- The first deliverable is a demo: an agent running a job on another machine within five minutes of install.
+- Cross-vendor share of delegated jobs is a thesis test, not a headline. Under 10 percent after a public demo means the cross-vendor thesis is wrong and delegate drops behind team features.
+- Team features (shared machines where the owner is not the orchestrator, audit, quotas) are where payment lives; they come after solo activation works.
+
+## 15. Deferred
 
 - A card schema of our own versus an A2A Agent Card extension URI: decide when the first adapter lands.
+- SSH certificate identities; Headscale and Nebula specifics; mDNS across subnets.
 - Remote-to-remote transfer.
 - Injection into a live interactive session on the target.
 - Quota-aware placement beyond "logged in or not".
