@@ -11,10 +11,10 @@ Vendors solved *human to remote agent*: Codex Remote SSH, Claude's remote contro
 ## How it works
 
 - Every machine runs `reeve`. `reeve probe` produces a signed **card**: OS, toolchains, installed agents and their auth state, GPU, load, whether a human is using it. Cards are served on your network and merge into a fleet view.
-- An orchestrator (Claude Code, Codex, anything that speaks MCP) calls `place` with structured constraints (`os=windows && dotnet>=9 && !human_active`), then picks one of two modes:
+- An orchestrator (Claude Code, Codex, anything that speaks MCP) calls `place` with a structured filter (`--where "os=windows && dotnet>=9 && !human_active"` is CLI sugar for it), then picks one of two modes:
   - **exec**: run a command, structured result, policy-gated. For deterministic jobs. This is the everyday path: build, test, a GPU job.
   - **delegate**: hand a goal to the agent on that machine in headless mode, with its own login and rules. Normalized event stream back; approval requests route to the human behind the orchestrator. Any vendor's agent, from any vendor's orchestrator.
-- Policy is enforced by the daemon on the target, not by prompts: allowed repos, commands, directories, durations, egress. Four gates (pairing, command surface, node policy, exec approval). An approval covers exactly the plan that was shown; any parameter change re-asks.
+- Policy is enforced by the daemon on the target, not by prompts: allowed repos, commands, directories, durations, egress. Four gates (pairing, command surface, node policy, exec approval). An approval covers exactly the plan that was shown and names one of the options the request offered (ACP's permission shape); any parameter change re-asks.
 - No cloud relay. When the network carries identity (Tailscale peer identity, mTLS), reeve uses it. When it does not (a plain LAN), reeve pairs callers itself and issues revocable per-caller credentials. The network is a seam, not an assumption.
 
 ## Why not X
@@ -39,6 +39,7 @@ What users may rely on, in every version:
 - An approval is bound to the exact plan shown. Changed parameters mean a new approval.
 - Delegated work runs under the target machine's own agent identity. Reeve never holds vendor credentials.
 - Any IP network that reaches the machine works. Identity comes from the network when it has one, otherwise from a one-time pairing. No cloud relay either way.
+- The public interface is MCP: nine tools with declared schemas and annotations, artifacts as resources. The `reeve.*` RPC underneath is internal and may change between minor revisions.
 
 ## Status
 
@@ -46,7 +47,7 @@ Pre-code. [DESIGN.md](DESIGN.md) is the source of truth and [PROTOCOL.md](PROTOC
 
 - [ ] Card probe, signing, fleet view (static list, mDNS, Tailscale peers)
 - [ ] exec mode, policy engine, pairing and network identity
-- [ ] MCP server surface; one-line registration into Claude Code and Codex
+- [ ] MCP face (the public interface) with tool schemas and annotations; one-line registration into Claude Code and Codex
 - [ ] delegate mode: Codex (app server) and Claude (Agent SDK / ACP) adapters
 - [ ] Approval routing into the orchestrator's native permission prompt
 - [ ] Placement by structured constraints

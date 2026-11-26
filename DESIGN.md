@@ -29,8 +29,9 @@ Non-goals:
 
 - An orchestration framework. Orchestrators already have subagents; reeve is the remote body.
 - Cloud sandboxes. The machines are the user's own.
-- A new wire protocol. MCP for tools, A2A task semantics for delegation, ACP where an agent already speaks it.
+- A new public wire protocol. MCP is the public interface; A2A task semantics for delegation; ACP's permission shape for approvals. The `reeve.*` RPC underneath is internal.
 - A transport, an identity provider, or a network. The user's network is the transport. Tailscale is one network among several, not the network.
+- Multi-target fan-out and streaming stdin. One job targets one machine; a pipeline across machines is the orchestrator's job.
 
 ## 3. Core idea: knowledge lives where it executes
 
@@ -75,11 +76,11 @@ Priorities: P0 for the first runnable slice, P1 for the differentiating slice, P
 - The owner reviews and signs; the card is versioned. Probes refresh on a TTL. A card is never a static document.
 - Served over HTTP on the network. TLS is optional when the overlay already encrypts; on a network marked untrusted, the daemon serves only TLS with built-in self-signed certificates.
 - Discovery: a static list, mDNS (`_reeve._tcp`), or overlay peer enumeration (Tailscale). Cards merge into a fleet view.
-- Fields are machine-readable and filterable. The card embeds in an A2A Agent Card extension or an OASF record.
+- Fields are machine-readable and filterable. A namespaced `capabilities[]` (`dev.reeve/cap/...`) is the general fact list; `toolchains` and `agents` are projections of it for the common coding case. The card embeds in an A2A Agent Card extension or an OASF record (field mapping in PROTOCOL.md section 13).
 
 ### FR2 Placement (P1)
 
-- `--where "os=windows && dotnet>=9 && !human_active"`. Several candidates resolve by load, quota, link hint, leases; an explicit target wins.
+- `--where "os=windows && dotnet>=9 && !human_active"` is CLI sugar; it compiles to a structured filter (`{all:[{field, op, value}], any:[...]}`) and only the structured form appears on the wire. Several candidates resolve by load, quota, link hint, leases; an explicit target wins.
 - The chosen target comes with a reason, and the reason is logged.
 
 ### FR3 Mode A: exec (P0)
@@ -97,10 +98,10 @@ Priorities: P0 for the first runnable slice, P1 for the differentiating slice, P
 ### FR5 Policy and approval (P0 base, P1 routing)
 
 - Per-node allowlist: repo roots, commands, working directories, durations, egress, resource ceilings.
-- A headless approval request pauses the job and routes to the human behind the orchestrator; approved, it resumes. A blanket skip-permissions flag is never the fallback.
+- A headless approval request pauses the job and routes to the human behind the orchestrator as a structured request with a subject and a list of options (ACP's `allow_once | allow_always | reject_once | reject_always`); the decision names one of the offered options, anything else is not an approval. A blanket skip-permissions flag is never the fallback.
 - An approval binds to the execution plan; approved parameters cannot change. Four gates: pairing, command surface, node policy, exec approval.
 - Human presence policy: refuse or throttle (CPU ceiling, no GPU or display contention).
-- Audit log: principal, time, device, task, outcome.
+- Audit log: principal, onBehalfOf (who the orchestrator acts for), time, device, task, outcome.
 
 ### FR6 Identity and pairing (P0)
 
@@ -119,7 +120,7 @@ Rules:
 ### FR7 Surfaces (P0 CLI, P1 MCP, P2 A2A)
 
 - CLI: `probe`, `list`, `exec`, `run`, `cp`, `jobs`, `pending`, `revoke`.
-- MCP server: `describe`, `place`, `exec`, `delegate`, `job.wait`, `approve`, `push`, `pull`.
+- MCP face, the public interface: `describe`, `place`, `exec`, `delegate`, `job_events`, `approve`, `push`, `pull`, `fetch`, each with a declared JSON Schema and annotations; artifacts are exposed as MCP resources so a client without a local disk can read them. The `reeve.*` RPC underneath is internal (PROTOCOL.md section 1).
 - Mode B wire is A2A-compatible: delegate maps to a task; approval and clarification map to `input-required` and `auth-required`; outputs map to artifacts.
 
 ### FR8 Transfer (P1)
@@ -162,7 +163,9 @@ Walkthrough, mode B:
 
 ```
 you:            make the api repo's tests pass on the Windows box
-orchestrator:   place({where:"os=windows && dotnet>=9", repo:"api"})
+orchestrator:   place({filter:{all:[{field:"os",op:"eq",value:"windows"},
+                                   {field:"capabilities.dev.reeve/cap/toolchain.dotnet.version",op:"ge",value:"9"}]}})
+                (--where "os=windows && dotnet>=9" is CLI sugar for this; the DSL never goes on the wire)
                 -> win11-pro, dotnet 9.0.3, codex logged in, human idle 20m
                 delegate({target:"win11-pro", agent:"codex", repo:".", sync:"wip",
                           task:"run dotnet test and make it pass"})
@@ -171,9 +174,9 @@ orchestrator:   place({where:"os=windows && dotnet>=9", repo:"api"})
 [event]         codex: edit src/Api/RateLimiter.cs
 [event]         codex: approval requested: `dotnet tool restore` (egress)
 orchestrator:   Codex on win11 wants network access to restore tools. Allow?
-                [y] once  [a] this session  [n] deny        <- the host's own prompt
+                [y] once  [a] this job      [n] deny        <- the host's own prompt
 you:            y
-                approve({job:"j-8f2", request:"q-3", decision:"allow-once"})
+                approve({jobId:"j-8f2", requestId:"q-3", outcome:{outcome:"selected", optionId:"allow-once"}})
 [event]         codex: 212/212 passed
                 result: diff(+37/-12), TestResults/trx, 41k tokens, 6m12s
 orchestrator:   done on win11. Pull the diff locally and open a PR, or push the branch from there?
@@ -183,7 +186,7 @@ Design rules:
 
 1. `mode=auto`: a command goes to exec, a goal goes to delegate. The orchestrator can override.
 2. Approvals render in the host agent's own permission UI. Reeve returns a structured `approval_required`; it never draws its own prompt inside the orchestrator.
-3. Long jobs return early with a job id; progress arrives as notifications; `job.wait` blocks.
+3. Long jobs return early with a job id; progress arrives as notifications; `job_events` with `waitMs` blocks.
 4. Clarifications take the same route as approvals.
 5. Cards are trimmed per caller: an identity outside the owner's sees `busy` or `unavailable`, not toolchain details.
 6. Pairing: the owner approves a new caller once, at command-surface granularity. No response within N minutes means deny.
@@ -201,7 +204,7 @@ Four gates, modeled on the OpenClaw node design:
 
 A plan is prepared before approval. Once approved, the stored plan is what runs; any caller edit to the command, cwd or session is rejected as an approval mismatch, not trusted. Unknown platforms get a conservative default that excludes exec entirely.
 
-Approval routing: the adapter reports a permission request from the target agent; reeve pauses the job, returns `approval_required` with the request and the plan; the orchestrator's host UI shows it; `approve` resumes with the stored plan. Timeout denies.
+Approval routing: the adapter reports a permission request from the target agent; reeve pauses the job, returns `approval_required` with the request (ACP-shaped: a subject and `options[]`) and the plan; the orchestrator's host UI shows it; `approve` names one of the offered options and resumes with the stored plan. An option that was not offered is rejected as `approval_outcome_invalid`, never read as approval. Timeout denies.
 
 Headless agents that cannot pause for permission (`claude -p` without flags waits forever on a prompt nothing can answer) must go through an adapter that surfaces the request (Agent SDK, ACP, app server). Reeve never "fixes" this with skip-permissions.
 
@@ -241,7 +244,7 @@ Wire compatibility (summary; [PROTOCOL.md](PROTOCOL.md) is normative for the wir
 | `delegate` | `SendMessage` starting a Task | tool returning a job id |
 | progress | `TaskStatusUpdateEvent` | progress notification |
 | approval / clarification | `auth-required` / `input-required` | tool result `approval_required` |
-| result | Artifact parts (text, file, data) | tool result |
+| result | Artifact parts (text, file, data) | tool result; `resources/read` for a client with no local disk |
 | `exec` | not modeled | tool |
 
 ## 10. Failure model
@@ -251,6 +254,7 @@ Wire compatibility (summary; [PROTOCOL.md](PROTOCOL.md) is normative for the wir
 - Identity resolution unavailable (the `tailscale` binary missing on a node that claimed Tailscale): the caller falls through to pairing; never to allow.
 - Plaintext on an untrusted network: refused at startup with the reason.
 - Approval timeout: deny; the job ends `rejected`, and the audit names the unanswered request.
+- Approval decision naming an option that was not offered: `-32010 approval_outcome_invalid`; the job does not move.
 - Adapter crash: job fails with the adapter's stderr tail; no partial success.
 - Transfer interrupted: chunk list resumes; the manifest hash is verified before the job starts.
 - Headless prompt hang: adapters run with a hard wall-clock ceiling in addition to their own permission handling.
@@ -269,6 +273,9 @@ Wire compatibility (summary; [PROTOCOL.md](PROTOCOL.md) is normative for the wir
 - AC9: a second push of the same directory moves fewer than 1.5x the changed bytes.
 - AC10: two machines on a plain LAN with no overlay pair once and complete an exec, the whole path under five minutes from install.
 - AC11: the same two machines behind Tailscale need no pairing step at all; the tailnet identity is the principal.
+- AC12: an approval decision naming an option that was not offered is rejected with `approval_outcome_invalid`, and the job does not proceed.
+- AC13: a client with no local disk reads a job artifact through MCP `resources/read`: inline up to 1 MiB, a signed chunk link beyond.
+- AC14: the `--where` string never appears on the wire; a captured `place` request carries a structured filter.
 
 ## 12. Landscape and reuse
 
@@ -306,7 +313,8 @@ Reuse: ahpd as the mode B host skeleton; OpenClaw's four gates as the approval d
 
 ## 15. Deferred
 
-- A card schema of our own versus an A2A Agent Card extension URI: decide when the first adapter lands.
+- The card extension URI and domain. `https://reeve.dev/ext/card/v1` is a placeholder; it must be fixed before an external consumer reads it.
+- Signed per-principal card projections (today: unsigned trimmed cards).
 - SSH certificate identities; Headscale and Nebula specifics; mDNS across subnets.
 - Remote-to-remote transfer.
 - Injection into a live interactive session on the target.

@@ -2,28 +2,42 @@
 
 Status: normative for the wire. [DESIGN.md](DESIGN.md) owns the requirements; this document owns the bytes. Where the two disagree, DESIGN.md wins and this file gets fixed.
 
-Protocol version: `1`.
+Protocol version: `1`, revision 2.
+
+Revision 2 changes: the public interface is the MCP face and nothing else (section 1); filters are structured objects and the DSL is CLI sugar (section 5); approval requests and outcomes follow the ACP option shape (section 5); cards carry a namespaced `capabilities[]` (section 5); event kinds are namespaced (section 5); `_meta.onBehalfOf` records who the orchestrator acts for (section 3); artifacts are readable without a local proxy (section 8.4); `deadline` became `timeoutSec`; `~` is banned from the wire.
 
 ## 0. Principles
 
-1. **One endpoint, three faces.** JSON-RPC 2.0 over HTTP. Native `reeve.*` methods serve the CLI, peer daemons and SDKs; the MCP face serves orchestrators that only speak MCP (Claude Code, Codex); the A2A face is deferred (section 11). No new transport.
+1. **One endpoint, one public face.** JSON-RPC 2.0 over HTTP. Orchestrators (Claude Code, Codex, anything that speaks MCP) see MCP tools and nothing else. The `reeve.*` methods are the internal RPC between the local proxy and daemons, and between daemons. The A2A face is deferred (section 13). No new transport.
 2. **Stateless core.** Every request carries its own handle (`jobId`, `planId`, `txId`). There are no sessions. This matches the MCP 2026-07-28 direction (no `Mcp-Session-Id`; state is a server-minted handle).
-3. **A2A vocabulary, MCP plumbing.** Task, TaskState, Message, Part and Artifact reuse the A2A v1.0 data model; method names and streaming follow MCP.
+3. **A2A vocabulary, MCP plumbing, ACP permission shape.** Task, TaskState, Message, Part and Artifact reuse the A2A v1.0 data model; method names and streaming follow MCP; permission requests and outcomes reuse the Agent Client Protocol's options model.
 4. **Approvals bind to a plan.** `prepare` produces a plan hash; `run` consumes it. What gets approved is the hash, not the intent.
 5. **Bytes leave the RPC.** The RPC carries manifests and URLs; chunks move over dedicated binary endpoints.
+6. **Namespace everything extensible.** Event kinds, capabilities and extension URIs carry a reverse-domain prefix (`dev.reeve/...`). Receivers ignore what they do not know.
 
-## 1. Layers and endpoints
+## 1. Interface status
+
+| Surface | Used by | Status |
+|---|---|---|
+| MCP face through the local `reeve mcp` proxy | orchestrators on a machine with a local disk | **public, normative** (section 12) |
+| MCP face, direct HTTP to a daemon | orchestrators without local files (web, phone) | **public, normative**, subset: no local `push` / `pull`; artifacts via `resources/read` (section 8.4) |
+| `reeve.*` RPC on `/v1/rpc` | proxy to daemon; daemon to daemon | **internal**. May change in any minor revision. Third parties build on the MCP face |
+| Chunk endpoints `/v1/transfer/...` | proxy; signed download URLs | internal, frozen while `push` / `pull` keep their behavior |
+| A2A face | A2A clients | deferred (section 13) |
+| `/.well-known/reeve.json` | anyone on the network | public, informational |
+
+## 2. Layers and endpoints
 
 ```
 +------------------------------------------------------------------+
-| faces   MCP tools ---+            A2A SendMessage ---+ (P2)     |
-|         native reeve.* +-- CLI / peer daemon / SDK  +-> same    |
-|                                                        methods   |
+| public  MCP tools (proxy or direct) --- A2A face (deferred)      |
+| internal reeve.* RPC <--- proxy / peer daemon / SDK              |
 +------------------------------------------------------------------+
-| objects Card . Plan . Job . Event . Approval . Manifest          |
+| objects Card . Plan . Job . Event . Approval . Manifest . Filter |
 |         (A2A Task / Message / Part / Artifact compatible)        |
 +------------------------------------------------------------------+
-| envelope JSON-RPC 2.0 + _meta{trace, deadline} + Idempotency-Key |
+| envelope JSON-RPC 2.0 + _meta{trace, timeoutSec, onBehalfOf}     |
+|          + Idempotency-Key                                       |
 +------------------------------------------------------------------+
 | transport HTTP (TLS, or plaintext on a trusted overlay)         |
 |   POST /v1/rpc           GET /v1/events?job=...  (SSE, resumable)|
@@ -33,22 +47,23 @@ Protocol version: `1`.
 
 | Endpoint | Purpose | Auth |
 |---|---|---|
-| `POST /v1/rpc` | all JSON-RPC methods (native and MCP) | principal |
+| `POST /v1/rpc` | all JSON-RPC methods (internal and MCP) | principal |
 | `GET /v1/card` | this node's card, no RPC wrapper | none for a trimmed card; principal for the full signed card |
 | `GET /v1/events?job=` | SSE event stream for one job | principal with access to the job |
 | `PUT /v1/transfer/{tx}/chunk/{n}` | upload one chunk | principal with the transfer open |
 | `GET /v1/transfer/{tx}/chunk/{n}?exp=&sig=` | download one chunk | HMAC in the query string |
 | `GET /.well-known/reeve.json` | node id, protocol version, server version, endpoints | none |
 
-## 2. Transport and security
+## 3. Transport and security
 
 - HTTP/1.1 or HTTP/2. TLS when the network does not already encrypt. Plaintext is refused at startup unless the overlay encrypts or the owner marked the network trusted (DESIGN FR6).
-- **Principal.** Resolved in order: network identity (Tailscale `tailscale whois` on the peer address; user mTLS client certificate), then a reeve pairing credential. The credential is presented as `Authorization: Bearer <secret>`; it is device-bound and revocable. A connection with neither is `principal_unknown`. Resolution never falls through to allow.
-- Every request carries `traceparent` (W3C Trace Context). The daemon stamps the trace id on every event and audit row.
-- `Reeve-Protocol-Version: 1` on every request. A server MUST reject an unsupported major version with reason `unsupported_version`. Minor revisions only add optional fields; clients MUST ignore unknown fields and servers MUST accept them.
-- Request signing (HTTP Message Signatures, RFC 9421) is deferred; see section 16.
+- **Principal.** Resolved in order: network identity (Tailscale `tailscale whois` on the peer address; user mTLS client certificate), then a reeve pairing credential. The credential is `Authorization: Bearer <secret>`; it is device-bound and revocable. If the bearer is a JWT, the server validates `iss` against its configured issuers, requires `aud` to contain the node id or `reeve`, and takes `sub` as the principal; the RFC 8693 `act` claim, when present, is the `onBehalfOf` subject. A connection with no principal is `principal_unknown`. Resolution never falls through to allow.
+- **`onBehalfOf`.** `_meta.onBehalfOf = {"subject": "user:alice", "kind": "human" | "agent", "name": "Alice"}` names who the orchestrator acts for. The audit row records principal and `onBehalfOf`; an approval decision records the deciding principal the same way. Policy MAY require `onBehalfOf` for `delegate`.
+- Every request carries `traceparent` (W3C Trace Context). The daemon stamps the trace id on every event and audit row. Span names are the method names; attributes are `reeve.node.id`, `reeve.job.id`, `reeve.target`, `reeve.event.kind`, `reeve.decision`. OpenTelemetry GenAI semantic conventions do not cover device execution yet; these stay `reeve.*` until a convention exists.
+- `Reeve-Protocol-Version: 1` on every request. A server MUST reject an unsupported major version with reason `unsupported_version`. Minor revisions only add optional fields; clients MUST ignore unknown fields and servers MUST accept them. `hello` returns the server's `capabilities` list (`mcp.tasks`, `mcp.mrtr`, `transfer.chunks`, `resources.artifacts`, `a2a.face`); a client MUST tolerate their absence. A method or field is marked deprecated in this document for one minor revision before removal in the next major; clients MUST treat `-32601` on an optional method as "unsupported", not as an error to surface.
+- Request signing (HTTP Message Signatures, RFC 9421) is deferred; see section 18.
 
-## 3. Envelope
+## 4. Envelope
 
 ```
 POST /v1/rpc
@@ -59,24 +74,26 @@ traceparent: 00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01
 Content-Type: application/json
 
 {"jsonrpc":"2.0","id":1,"method":"reeve.delegate",
- "params":{"target":"win11-pro","agent":"codex","repo":".","sync":"wip",
+ "params":{"target":"win11-pro","agent":"codex","repo":"home://src/api","sync":"wip",
            "task":"run dotnet test and make it pass",
-           "_meta":{"deadline":"2026-11-27T10:00:00Z"}}}
+           "_meta":{"timeoutSec":900,
+                    "onBehalfOf":{"subject":"user:alice","kind":"human","name":"Alice"}}}}
 
 {"jsonrpc":"2.0","id":1,"result":{"jobId":"j-8f2","state":"working","phase":"syncing",
   "eventsCursor":"0","stream":"/v1/events?job=j-8f2"}}
 ```
 
-- `_meta.deadline` is the client's wall-clock bound. The server enforces the tighter of the deadline and the policy ceiling.
+- `_meta.timeoutSec` is a duration from the server's receipt of the request. The server enforces the tighter of this and the policy ceiling. Wall-clock deadlines are not used: clocks drift between machines.
 - `Idempotency-Key` is REQUIRED on `exec.run`, `delegate`, `approvals.decide` and `transfer.finalize`. Same key and same canonical body returns the original result; same key and a different body is `-32602` with reason `idempotency_conflict`. Keys are kept 24 hours.
 - Batch requests are not supported.
+- **Paths on the wire.** No `~`. Absolute paths (`/home/alice/src`, `C:\Users\alice\src`) or `home://src/api`, which the daemon resolves against the owner's home and checks against the policy's allowed roots.
 
 ### Errors
 
 ```
 {"jsonrpc":"2.0","id":2,"error":{"code":-32002,"message":"policy denied",
  "data":{"reason":"policy_denied","rule":"repos.allow",
-         "detail":"~/src/private is not an allowed root","planId":"p-1a2"}}}
+         "detail":"home://private is not an allowed root","planId":"p-1a2"}}}
 ```
 
 `data.reason` is REQUIRED and machine-readable. A policy denial MUST name the `rule`. Standard JSON-RPC codes (`-32700`, `-32600`, `-32601`, `-32602`, `-32603`) keep their meaning.
@@ -93,8 +110,9 @@ Content-Type: application/json
 | -32007 | `adapter_error` | local agent failed to start or crashed |
 | -32008 | `transfer_failed` | chunk or manifest verification failed |
 | -32009 | `presence_busy` | a human is using the target and policy says refuse |
+| -32010 | `approval_outcome_invalid` | an option id that was not offered, or an unknown outcome |
 
-## 4. Objects
+## 5. Objects
 
 ### Card
 
@@ -103,7 +121,15 @@ Content-Type: application/json
  "os":"windows","arch":"amd64","shell":"powershell",
  "cpu":{"model":"Ryzen 9 7950X","cores":16},"memGiB":64,
  "gpus":[{"name":"RTX 4090","vramGiB":24,"inUse":false}],
- "toolchains":{"dotnet":"9.0.3","node":"22.11.0","git":"2.47.0"},
+ "capabilities":[
+   {"id":"dev.reeve/cap/shell","status":"ok"},
+   {"id":"dev.reeve/cap/toolchain.dotnet","version":"9.0.3","status":"ok"},
+   {"id":"dev.reeve/cap/toolchain.node","version":"22.11.0","status":"ok"},
+   {"id":"dev.reeve/cap/agent.codex","version":"0.62.0","status":"ok","auth":"ok"},
+   {"id":"dev.reeve/cap/agent.claude","version":"2.1.4","status":"degraded","auth":"expired"},
+   {"id":"dev.reeve/cap/gpu.nvidia","status":"ok","detail":"RTX 4090 24GiB"},
+   {"id":"dev.reeve/cap/camera","status":"denied"}],
+ "toolchains":{"dotnet":"9.0.3","node":"22.11.0"},
  "agents":[{"name":"codex","version":"0.62.0","auth":"ok"},
            {"name":"claude","version":"2.1.4","auth":"expired"}],
  "presence":{"state":"idle","idleSec":1200},
@@ -116,16 +142,31 @@ Content-Type: application/json
 ```
 
 - `sig` = Ed25519 over `sha256(JCS(card without sig))`, where JCS is RFC 8785. `nodeId` is the first 8 bytes of the public key, hex, prefixed `ed19:`. The signing key is the node identity.
-- `presence.state` in `active | idle | locked | unknown`. `link.kind` in `lan | direct | relayed | unknown`. `agents[].auth` in `ok | expired | unknown`.
-- A card older than `expiresAt` is served with `stale:true`; placement treats `agents[].auth`, `presence` and `link` on a stale card as unknown and says so in `reason`.
-- A trimmed card (`trimmed:true`, no signature) is a projection for a principal outside the owner's: `name`, `os`, `presence.state` collapsed to `busy | unavailable`, nothing else.
+- `capabilities[]` is the general fact list: `id` is namespaced, `status` in `ok | degraded | unavailable | denied`, optional `version`, `auth` (for `agent.*`) in `ok | expired | unknown`, and free `detail`. Third parties add their own ids. `toolchains` and `agents` are projections of `capabilities[]` for the common coding case and MUST be consistent with it; consumers SHOULD read `capabilities[]`.
+- `presence.state` in `active | idle | locked | unknown`. `link.kind` in `lan | direct | relayed | unknown`.
+- A card older than `expiresAt` is served with `stale:true`; placement treats `auth`, `presence` and `link` on a stale card as unknown and says so in `reason`.
+- A trimmed card (`trimmed:true`, no signature) is a projection for a principal outside the owner's: `name`, `os`, `presence.state` collapsed to `busy | unavailable`, nothing else. Serving an unsigned projection is not standard practice; it rests on transport trust. Signed per-principal projections are an open question (section 18).
+
+### Filter
+
+```json
+{"all":[{"field":"os","op":"eq","value":"windows"},
+        {"field":"capabilities.dev.reeve/cap/toolchain.dotnet.version","op":"ge","value":"9.0"},
+        {"field":"presence.state","op":"ne","value":"active"}],
+ "any":[{"field":"link.kind","op":"in","value":["lan","direct"]}]}
+```
+
+- `field` is a card path. Capability fields are addressed as `capabilities.<id>.version` and `capabilities.<id>.status`; `{"field":"capabilities","op":"contains","value":"dev.reeve/cap/agent.codex"}` tests presence.
+- `op` in `eq ne gt ge lt le in contains exists`. `ge` and `lt` compare as semver when both sides parse as semver, otherwise by type.
+- An empty filter matches nothing; `{"all":[]}` with no `any` matches every card.
+- The CLI accepts `os=windows && dotnet>=9 && !human_active` as sugar and compiles it to this object. The DSL never appears on the wire.
 
 ### Plan
 
 ```json
 {"planId":"p-1a2b","hash":"sha256:9f2c...",
  "op":"exec","target":"win11-pro",
- "exec":{"cmd":"dotnet tool restore","cwd":"~/src/api","env":{"DOTNET_CLI_TELEMETRY_OPTOUT":"1"},
+ "exec":{"cmd":"dotnet tool restore","cwd":"home://src/api","env":{"DOTNET_CLI_TELEMETRY_OPTOUT":"1"},
          "timeoutSec":600,"egress":true,"stdin":null},
  "needsApproval":true,"approvalKinds":["egress"],
  "transfers":[{"manifestHash":"sha256:…","direction":"push"}]}
@@ -139,6 +180,7 @@ Content-Type: application/json
 ```json
 {"jobId":"j-8f2","contextId":"c-77","target":"win11-pro","op":"delegate","planId":"p-1a2b",
  "state":"auth-required","phase":"running",
+ "principal":"ed19:0b77…","onBehalfOf":{"subject":"user:alice","kind":"human","name":"Alice"},
  "createdAt":"…","updatedAt":"…","deadline":"…",
  "history":[...messages...],"artifacts":[...],"usage":{"inputTokens":41200,"outputTokens":3810,"costUsd":null},
  "lastEventSeq":17}
@@ -147,29 +189,46 @@ Content-Type: application/json
 ### Event
 
 ```json
-{"seq":17,"ts":"2026-11-26T09:12:40Z","kind":"approval.requested",
+{"seq":17,"ts":"2026-11-26T09:12:40Z","kind":"dev.reeve/evt/approval.requested",
  "payload":{"requestId":"q-3","kind":"egress","planId":"p-1a2b",
-            "summary":"dotnet tool restore",
-            "plan":{"cmd":"dotnet tool restore","cwd":"~/src/api","egress":true}}}
+            "title":"dotnet tool restore",
+            "description":"Network access to restore .NET tools",
+            "subject":{"kind":"command","command":"dotnet tool restore","cwd":"home://src/api",
+                       "locations":["home://src/api"]},
+            "options":[{"optionId":"allow-once","name":"Allow once","kind":"allow_once"},
+                       {"optionId":"allow-always","name":"Allow for this job","kind":"allow_always"},
+                       {"optionId":"reject-once","name":"Reject","kind":"reject_once"}]}}
 ```
 
-`kind` in `job.phase | sync.progress | agent.message | tool.call | tool.result | file.edit | approval.requested | approval.resolved | artifact.created | usage.report | log.line`.
+Kinds, all under the `dev.reeve/evt/` prefix: `job.phase`, `sync.progress`, `agent.message`, `tool.call`, `tool.result`, `file.edit`, `approval.requested`, `approval.resolved`, `artifact.created`, `usage.report`, `log.line`. Third-party kinds use their own reverse-domain prefix. A receiver MUST ignore a kind it does not know (it MAY persist the raw event) and MUST NOT treat it as an error.
 
-### Approval decision
+### Approval request and outcome (ACP shape)
 
-`decision` in `allow-once | allow-session | deny`. `allow-session` applies to later requests with the same plan hash inside the same job.
+The request carries `options[]`, each `{optionId, name, kind}` with `kind` in `allow_once | allow_always | reject_once | reject_always` (the ACP `PermissionOptionKind` values). The decision is:
+
+```json
+{"jobId":"j-8f2","requestId":"q-3","outcome":{"outcome":"selected","optionId":"allow-once"}}
+{"jobId":"j-8f2","requestId":"q-3","outcome":{"outcome":"cancelled"}}
+```
+
+Rules, following ACP's `session/request_permission`:
+
+- The server MUST match `optionId` against the options it offered. An unoffered id, an unknown kind, or an unknown outcome MUST NOT be treated as approval (`-32010`).
+- `allow_always` and `reject_always` are remembered by the daemon for the same plan hash inside the same job; they never cross jobs. The option `name` states that scope.
+- The daemon performs only the operation the approved request described and requests again if the command or resolved target changes (plan binding, section 8.1).
+- `cancelled` ends the job `canceled` when no other work is pending, otherwise `rejected`.
 
 ### Manifest
 
 ```json
-{"manifestHash":"sha256:41aa…","root":"./tools/bench",
+{"manifestHash":"sha256:41aa…","root":"home://tools/bench",
  "files":[{"path":"Program.cs","size":1820,"sha256":"…","mode":420}],
  "chunks":[{"index":0,"offset":0,"size":4194304,"sha256":"…"}],
  "totalBytes":3250585,"chunkSize":4194304,
  "excluded":[{"path":".env.local","reason":"secret-pattern"}]}
 ```
 
-## 5. Job state machine
+## 6. Job state machine
 
 ```
 submitted --> working <--> input-required --> working
@@ -184,73 +243,77 @@ phase: syncing -> running -> finalizing
 - Events are an append-only log per job; `seq` is monotonic from 1. Terminal jobs and their events are kept 7 days.
 - Captured stdout beyond the last 1 MiB is cut into an artifact; a single event is capped at 64 KiB and larger payloads become artifacts.
 
-## 6. Methods
+## 7. Internal RPC
 
-| Method | Params | Result | MCP face |
-|---|---|---|---|
-| `reeve.hello` | `protocolVersion`, `clientInfo` | `serverInfo`, `principal`, `capabilities` | via `initialize` |
-| `reeve.describe` | `target?`, `includeStale?` | Card | `describe` |
-| `reeve.fleet` | `where?`, `depth?` | Card[] (depth 1 max) | `place` |
-| `reeve.place` | `where` | `{card, reason, lease?}` | `place` |
-| `reeve.exec.prepare` | `target, cmd, cwd, env?, timeoutSec?, stdin?, egress?` | Plan | internal to `exec` |
-| `reeve.exec.run` | `planId` | Job | `exec` (= prepare + run) |
-| `reeve.delegate` | `target, agent, task, repo?, sync?, sessionId?` | Job | `delegate` |
-| `reeve.jobs.get` | `jobId` | Job | tasks extension `tasks/get` |
-| `reeve.jobs.list` | `state?`, `limit?` | Job summary[] | none |
-| `reeve.jobs.cancel` | `jobId` | Job | `tasks/cancel` |
-| `reeve.jobs.events` | `jobId, cursor, limit?` | `{events, nextCursor, state}` | `job_events` |
-| `reeve.approvals.list` | `jobId?` | Approval request[] | none |
-| `reeve.approvals.decide` | `jobId, requestId, decision` | Job | `approve`, or `tasks/update`, or MRTR |
-| `reeve.transfer.manifest` | `target, manifest` | `{txId, uploadBase, needsConfirm}` | `push` step 1 |
-| `reeve.transfer.status` | `txId` | `{received: [...], missing: [...]}` | `push` step 3 |
-| `reeve.transfer.finalize` | `txId, manifestHash` | `{staged, files, bytes}` | `push` step 4 |
-| `reeve.transfer.pull` | `target, jobId, glob` | `{artifacts:[{name, size, sha256, url, expiresAt}]}` | `pull` |
-| `reeve.transfer.fetch` | `target, url, dest, sha256` | Job | `fetch` |
-| `reeve.pending.list / approve / deny` | `requestId, surface?` | Pairing request | owner only |
-| `reeve.revoke` | `principal` | `void` | owner only |
-| `reeve.lease.acquire / release` | `resource, ttl` | lease | peers |
+Internal: proxy to daemon, daemon to daemon. Orchestrators never see this table; section 12 is their interface.
+
+| Method | Params | Result |
+|---|---|---|
+| `reeve.hello` | `protocolVersion`, `clientInfo` | `serverInfo`, `principal`, `capabilities` |
+| `reeve.describe` | `target?`, `includeStale?` | Card |
+| `reeve.fleet` | `filter?`, `depth?` | Card[] (depth 1 max) |
+| `reeve.place` | `filter`, `limit?` | `{targets:[{card, reason}], lease?}` |
+| `reeve.exec.prepare` | `target, cmd, cwd, env?, timeoutSec?, stdin?, egress?` | Plan |
+| `reeve.exec.run` | `planId` | Job |
+| `reeve.delegate` | `target, agent, task, repo?, sync?, sessionId?, timeoutSec?` | Job |
+| `reeve.jobs.get` | `jobId` | Job |
+| `reeve.jobs.list` | `state?`, `limit?` | Job summary[] |
+| `reeve.jobs.cancel` | `jobId` | Job |
+| `reeve.jobs.events` | `jobId, cursor, limit?, waitMs?` | `{events, nextCursor, state}` |
+| `reeve.approvals.list` | `jobId?` | Approval request[] |
+| `reeve.approvals.decide` | `jobId, requestId, outcome` | Job |
+| `reeve.transfer.manifest` | `target, manifest` | `{txId, uploadBase, needsConfirm}` |
+| `reeve.transfer.status` | `txId` | `{received: [...], missing: [...]}` |
+| `reeve.transfer.finalize` | `txId, manifestHash` | `{staged, files, bytes}` |
+| `reeve.transfer.pull` | `target, jobId, glob` | `{artifacts:[{name, size, sha256, uri, url, expiresAt}]}` |
+| `reeve.transfer.fetch` | `target, url, dest, sha256` | Job |
+| `reeve.pending.list / approve / deny` | `requestId, surface?` | Pairing request |
+| `reeve.revoke` | `principal` | `void` |
+| `reeve.lease.acquire / release` | `resource, ttl` | lease |
 
 Rules:
 
 - A peer daemon (a principal that is not the owner) MAY call `describe`, `fleet`, `transfer.*`, `lease.*`. `exec.*`, `delegate`, `approvals.*`, `pending.*`, `revoke` from a peer are `-32002` with rule `surface.exec`.
-- `place` with an explicit `target` skips constraint evaluation but still passes the policy gates.
-- `where` is a small expression grammar: field paths (`os`, `toolchains.dotnet`, `agents.codex.auth`, `presence.state`, `link.kind`, `gpus.*.vramGiB`), operators `== != >= > <= <`, `&& || !`, string and number literals. No free text.
+- `place` with an explicit `target` skips the filter but still passes the policy gates.
+- `jobs.events` with `waitMs` long-polls up to that many milliseconds for new events; it is how `job_events` implements waiting without a stream.
 
-## 7. Flows
+## 8. Flows
 
-### 7.1 exec with an approval
+### 8.1 exec with an approval
 
 ```
-client                      daemon
-  | exec.prepare {...}         |
-  |--------------------------->| policy gates 2-4 evaluated on the plan
+client                              daemon
+  | exec.prepare {...}                 |
+  |----------------------------------->| policy gates 2-4 evaluated on the plan
   |<-- Plan{planId, hash, needsApproval:true, approvalKinds:["egress"]}
-  | exec.run {planId}          |
-  |--------------------------->| recompute hash == stored; mismatch -> -32006
+  | exec.run {planId}                  |
+  |----------------------------------->| recompute hash == stored; mismatch -> -32006
   |<-- Job{state:"auth-required"}
-  |                            | event approval.requested{requestId:"q-3", planId, plan}
-  | approvals.decide {jobId, requestId:"q-3", decision:"allow-once"}
-  |--------------------------->| event approval.resolved; run the STORED plan
-  |<-- Job{state:"working"}    | later edits to cmd/cwd by anyone are ignored
+  |                                    | event approval.requested{requestId:"q-3", options:[...]}
+  | approvals.decide {jobId, requestId:"q-3",
+  |                   outcome:{outcome:"selected", optionId:"allow-once"}}
+  |----------------------------------->| optionId offered? no -> -32010; yes -> approval.resolved,
+  |                                    | run the STORED plan
+  |<-- Job{state:"working"}            | later edits to cmd/cwd by anyone are ignored
 ```
 
-Without approval needs, `exec` is `prepare` + `run` in one call. A decision that never arrives within the window ends the job `rejected` with `approval_timeout`.
+Without approval needs, `exec` is `prepare` + `run` in one call. No decision within the window ends the job `rejected` with `approval_timeout`.
 
-### 7.2 delegate
+### 8.2 delegate
 
 ```
-delegate{target, agent, task, repo:".", sync:"wip"}
+delegate{target, agent, task, repo:"home://src/api", sync:"wip"}
   -> Job{state:"working", phase:"syncing"}
-     phase syncing: bundle HEAD + WIP commit -> transfer to a worktree (7.3)
-     phase running:  adapter starts the agent; events flow (section 8)
+     phase syncing: bundle HEAD + WIP commit -> transfer to a worktree (8.3)
+     phase running:  adapter starts the agent; events flow (section 9)
      phase finalizing: diff + artifacts + usage; state completed | failed
 ```
 
-Approval routing inside the MCP face has two shapes (section 10): MRTR when the client declares it, otherwise an `approval_required` tool result plus `approve`.
+Approval routing inside the MCP face has two shapes (section 12): MRTR when the client declares it, otherwise an `approval_required` tool result plus `approve`. Both carry the ACP-shaped request.
 
-### 7.3 transfer
+### 8.3 transfer
 
-Precondition: the manifest is computed on the originating side by the local `reeve mcp` proxy, never on the target. A remote daemon cannot read the orchestrator's disk; a direct remote-HTTP MCP connection therefore supports everything except local push and pull.
+Precondition: the manifest is computed on the originating side by the local `reeve mcp` proxy, never on the target. A remote daemon cannot read the orchestrator's disk; a direct remote-HTTP MCP connection therefore has no local push and pull.
 
 ```
 1. proxy: walk the tree -> Manifest (respecting .gitignore, .reeveignore, policy deny globs,
@@ -269,9 +332,16 @@ Precondition: the manifest is computed on the originating side by the local `ree
 
 Pull: `transfer.pull{target, jobId, glob}` returns one URL per artifact: `/v1/transfer/{tx}/chunk/{n}?exp=<unix>&sig=<hex>` where `sig = HMAC-SHA256(nodeKey, "{tx}|{n}|{exp}")`, valid 10 minutes. The proxy downloads and verifies against `sha256` before writing locally. `fetch` asks the target to download itself; the target verifies the hash before the job starts.
 
-A git repository travels as a bundle: HEAD plus the dirty tree as a WIP commit on the originating side, materialized as a worktree under `~/reeve/worktrees/<repo>-<jobId>/` on the target.
+A git repository travels as a bundle: HEAD plus the dirty tree as a WIP commit on the originating side, materialized as a worktree under `home://reeve/worktrees/<repo>-<jobId>/` on the target.
 
-## 8. Event stream
+### 8.4 Artifacts without a local proxy
+
+An orchestrator with no local disk (a web or phone client connected directly to the daemon) reads artifacts through MCP resources:
+
+- `resources/list` on the container `reeve://job/{jobId}` returns the job's artifacts.
+- `resources/read` on `reeve://job/{jobId}/artifact/{name}` returns the content inline (`blob`, base64) when it is at most 1 MiB; larger artifacts are returned as a `resource_link` to the signed chunk URL, plus `_meta.reeve.nextOffset` so a client without HTTP fetch ability can page with `_meta.reeve.offset`.
+
+## 9. Event stream
 
 ```
 GET /v1/events?job=j-8f2
@@ -280,39 +350,76 @@ Last-Event-ID: 17
 : ping                                  (every 15 s)
 id: 18
 event: approval.requested
-data: {"seq":18,...}
+data: {"seq":18,"kind":"dev.reeve/evt/approval.requested",...}
 ```
 
-- `id:` is the event `seq`. A client reconnecting with `Last-Event-ID` gets everything after it; without it, from the cursor in the job's `lastEventSeq` minus what the caller asks for. This is reeve's own stream: MCP's Streamable HTTP dropped SSE resumability in 2026-07-28, so nothing durable depends on MCP's stream.
+- `id:` is the event `seq`. A client reconnecting with `Last-Event-ID` gets everything after it; without it, from the cursor the caller names. The SSE `event:` field is the kind without its prefix, for readability; the `data.kind` is authoritative.
+- This is reeve's own stream: MCP's Streamable HTTP dropped SSE resumability in 2026-07-28, so nothing durable depends on MCP's stream.
 - The stream closes after the job reaches a terminal state and the last event is sent.
-- Polling is always available through `jobs.events{cursor}`; the two return the same events.
+- Polling is always available through `jobs.events{cursor, waitMs}`; the two return the same events.
 
-## 9. Peer rules
+## 10. Peer rules
 
 - Peers find each other through a static list, mDNS `_reeve._tcp`, or overlay peer enumeration. Each daemon pulls cards (`fleet` with `depth:1`) and caches them until `expiresAt`.
 - Fleet merging never recurses more than one hop; loops are impossible because `depth` is capped.
-- Leases (`lease.acquire{resource:"gpu:0", ttl}`) are advisory and per node; placement honors them as a constraint.
+- Leases (`lease.acquire{resource:"gpu:0", ttl}`) are advisory and per node; placement honors them as a filter term.
 
-## 10. MCP face
+## 11. Naming and extension
 
-Same endpoint, MCP 2026-07-28 Streamable HTTP: one `POST /v1/rpc` per request, required `Mcp-Method` and `Mcp-Name` headers, `MCP-Protocol-Version` in the header and `_meta`, no session header. The response to a `tools/call` is either one JSON object or an SSE stream carrying request-scoped notifications and then the final result.
+| Thing | Form | Owner |
+|---|---|---|
+| event kind | `dev.reeve/evt/<name>`; third parties use their own reverse-domain prefix | this document |
+| capability id | `dev.reeve/cap/<domain>.<name>`; `shell`, `toolchain.*`, `agent.*`, `gpu.*`, `camera`, `browser`, `notify` are defined here | this document; third parties add their own |
+| error reason | snake_case string in `data.reason` | this document |
+| card extension (A2A / OASF) | `https://reeve.dev/ext/card/v1` | see section 13 |
+
+Capability ids are compared by exact string. New ids are added freely; an existing id never changes meaning.
+
+## 12. MCP face (public)
+
+MCP 2026-07-28 Streamable HTTP on the same endpoint: one `POST /v1/rpc` per request, required `Mcp-Method` and `Mcp-Name` headers, `MCP-Protocol-Version` in the header and `_meta`, no session header. The response to a `tools/call` is either one JSON object or an SSE stream carrying request-scoped notifications and then the final response.
+
+Nine tools. `target` is a node name or node id. `Job`, `Card`, `Event` and `ApprovalRequest` are the objects of section 5.
+
+| Tool | Input | Output | Annotations |
+|---|---|---|---|
+| `describe` | `{target?: string, includeStale?: bool}` | `Card` | `readOnlyHint:true`, `destructiveHint:false`, `idempotentHint:true`, `openWorldHint:false` |
+| `place` | `{filter: Filter, limit?: int}` | `{targets:[{card: Card, reason: string}]}` | readOnly, idempotent, openWorld:false |
+| `exec` | `{target: string, cmd: string, cwd?: string, env?: object, timeoutSec?: int, egress?: bool}` | `Job`, or `{status:"approval_required", jobId, request: ApprovalRequest}` | `readOnlyHint:false`, `destructiveHint:true`, `idempotentHint:false`, `openWorldHint:true` |
+| `delegate` | `{target: string, agent: string, task: string, repo?: string, sync?: "wip"\|"head"\|"none", sessionId?: string, timeoutSec?: int}` | `Job`, or `approval_required` as above | `readOnlyHint:false`, `destructiveHint:true`, `idempotentHint:false`, `openWorldHint:true` |
+| `job_events` | `{jobId: string, cursor?: string, limit?: int, waitMs?: int}` | `{events: Event[], nextCursor: string, state: string}` | readOnly, openWorld:false |
+| `approve` | `{jobId: string, requestId: string, outcome: {outcome:"selected", optionId:string} \| {outcome:"cancelled"}}` | `Job` | `readOnlyHint:false`, `destructiveHint:false`, `idempotentHint:false`, `openWorldHint:false` |
+| `push` (proxy only) | `{target: string, src: string, ignore?: string[], txId?: string, confirmHash?: string}` | step 1: `{txId, manifest summary, needsConfirm}`; step 2 (with `txId` and `confirmHash`): `{txId, staged, files, bytes}` | `destructiveHint:true`, `openWorldHint:false` |
+| `pull` (proxy only) | `{target: string, jobId: string, glob: string, dest: string}` | `{files:[{path, size, sha256}]}` | readOnly on the remote, writes `dest` locally; `openWorldHint:false` |
+| `fetch` | `{target: string, url: string, dest: string, sha256: string}` | `Job` | `destructiveHint:true`, `openWorldHint:true` |
+
+Input schemas are JSON Schema 2020-12 objects with `additionalProperties:false`; the canonical files land in `schema/` with the first implementation and this table is normative for names until then. A paused job returned as `approval_required` carries the full ACP-shaped request so the orchestrator can render it in its own permission UI; the decision goes back through `approve` with the same `requestId`.
 
 | MCP mechanism | reeve use |
 |---|---|
-| tools | `describe`, `place`, `exec`, `delegate`, `job_events`, `approve`, `push`, `pull` |
-| `io.modelcontextprotocol/tasks` extension | `exec` and `delegate` return a task handle when the client declares the extension; `tasks/get` maps to `jobs.get`, `tasks/cancel` to `jobs.cancel`, `tasks/update` carries an approval decision |
-| MRTR (`InputRequiredResult` + retry) | when the client declares it, a paused delegate returns `inputRequests:[{kind:"approval", requestId, plan}]`; the client retries with `inputResponses` |
-| fallback | `delegate` returns `{status:"approval_required", requestId, plan}` as the tool result; the orchestrator calls `approve` and polls `job_events` |
+| `io.modelcontextprotocol/tasks` extension | `exec` and `delegate` return a task handle when the client declares the extension; `tasks/get` maps to `jobs.get`, `tasks/cancel` to `jobs.cancel`, `tasks/update` carries an approval `outcome` |
+| MRTR (`InputRequiredResult` + retry) | when the client declares it, a paused job returns `inputRequests:[{kind:"approval", requestId, request}]`; the client retries with `inputResponses` carrying the `outcome` |
+| resources | artifacts without a local proxy (section 8.4) |
 | `notifications/progress` | best-effort hint on the request stream; never the source of truth |
 | `subscriptions/listen` | P2: fleet change notifications |
 
-Registration goes through the local proxy: `claude mcp add reeve -- reeve mcp serve` and `codex mcp add reeve -- reeve mcp serve`. The proxy is an MCP stdio server on one side and a reeve client on the other; it holds the pairing credentials, computes manifests, moves bytes and presents the fleet as one MCP server. Whether Claude Code and Codex implement MRTR and the tasks extension is unverified at the time of writing; the fallback path is the one the demo relies on.
+Registration goes through the local proxy: `claude mcp add reeve -- reeve mcp serve` and `codex mcp add reeve -- reeve mcp serve`. The proxy is an MCP stdio server on one side and a reeve client on the other; it holds the pairing credentials, computes manifests, moves bytes and presents the fleet as one MCP server. Whether Claude Code and Codex implement MRTR and the tasks extension is unverified at the time of writing; the `approval_required` plus `approve` path is the one the demo relies on.
 
-## 11. A2A face (deferred)
+## 13. A2A face and card externalization (deferred)
 
-`GET /.well-known/agent-card.json` advertises the node as an A2A agent with one skill per delegate-able local agent, card facts in an extension. `SendMessage` starts a delegate job; `GetTask` is `jobs.get`; stream events map `job.phase` to `TaskStatusUpdateEvent` and `artifact.created` to `TaskArtifactUpdateEvent`; `input-required` and `auth-required` map one to one. Extension URI: `https://reeve.dev/ext/card/v1` (placeholder until the project has a domain).
+`GET /.well-known/agent-card.json` advertises the node as an A2A agent with one skill per delegate-able local agent. `SendMessage` starts a delegate job; `GetTask` is `jobs.get`; stream events map `job.phase` to `TaskStatusUpdateEvent` and `artifact.created` to `TaskArtifactUpdateEvent`; `input-required` and `auth-required` map one to one.
 
-## 12. Adapter boundary
+The card is embedded through the extension `https://reeve.dev/ext/card/v1`. The URI is a placeholder: implementations MUST compare it by exact string, so it has to be fixed before the first external consumer reads it.
+
+| Reeve card | A2A Agent Card | OASF record |
+|---|---|---|
+| `capabilities[]` with `agent.*` | one `skills[]` entry per delegate-able agent | `skills[]` with taxonomy ids |
+| `capabilities[]` with `toolchain.*`, `gpu.*`, `shell` | extension field | `modules[]` (there is no runtime module since OASF 0.7; this is the gap the extension fills) |
+| `name`, `nodeId` | `name`, extension `nodeId` | `name` |
+| `policy.delegate` | `capabilities` flags, extension field | `annotations` |
+| `os`, `arch`, `presence`, `load`, `link` | extension field | extension field |
+
+## 14. Adapter boundary
 
 The daemon-to-local-agent hop speaks the vendor's protocol and is normalized into events:
 
@@ -322,9 +429,9 @@ The daemon-to-local-agent hop speaks the vendor's protocol and is normalized int
 | Claude Agent SDK (`stream-json`) | `canUseTool` callback | assistant and tool content blocks |
 | ACP | `session/request_permission` | `session/update` notifications |
 
-All three map to `approval.requested{kind: command | file-write | egress, plan}`. Every adapter run is bounded by a wall-clock ceiling in addition to the agent's own permission handling, because a headless agent waiting on a prompt nothing can answer looks like progress.
+All three map to `approval.requested{kind: command | file-write | egress, options[], plan}`; an ACP request's `options` and `subject` pass through unchanged, so the orchestrator's decision returns as the same `optionId`. Every adapter run is bounded by a wall-clock ceiling in addition to the agent's own permission handling, because a headless agent waiting on a prompt nothing can answer looks like progress.
 
-## 13. Defaults and limits
+## 15. Defaults and limits
 
 | Setting | Value | Policy-overridable |
 |---|---|---|
@@ -333,6 +440,7 @@ All three map to `approval.requested{kind: command | file-write | egress, plan}`
 | approval window | 10 min | yes |
 | single event | 64 KiB | no |
 | stdout tail kept inline | 1 MiB | yes |
+| inline artifact in `resources/read` | 1 MiB | no |
 | chunk size | 4 MiB | no |
 | transfer confirmation threshold | 50 MiB | yes |
 | pull URL validity | 10 min | no |
@@ -340,27 +448,32 @@ All three map to `approval.requested{kind: command | file-write | egress, plan}`
 | idempotency key retention | 24 h | no |
 | fleet depth | 1 | no |
 
-## 14. Conformance
+## 16. Conformance
 
 A server MUST:
 
 - refuse a request with no principal (`-32001`) and never resolve to allow;
 - recompute the plan hash on `run` and fail with `-32006` on mismatch;
+- match `optionId` against the offered options and treat anything else as not approved (`-32010`);
 - run the stored plan after approval and ignore later parameter edits;
 - include `reason` in every error and `rule` in every policy denial;
 - serve trimmed cards to principals outside the owner's;
+- keep `toolchains` and `agents` consistent with `capabilities[]`;
 - verify every chunk and the whole manifest before `finalize` reports success;
 - honor `Last-Event-ID` on `/v1/events`;
+- record `principal` and `onBehalfOf` on the job and on every audit row;
+- ignore event kinds it does not know;
 - refuse plaintext on a network not marked trusted and not encrypted by an overlay.
 
 A client MUST:
 
 - send `Reeve-Protocol-Version`, `traceparent`, and `Idempotency-Key` on mutating methods;
-- ignore unknown fields;
+- ignore unknown fields and unknown event kinds;
 - treat `stale` card fields as unknown;
+- never send a path containing `~`;
 - never present a blanket skip-permissions as a substitute for routing an approval.
 
-## 15. Examples
+## 17. Examples
 
 Minimal `exec` round trip with a policy denial:
 
@@ -375,16 +488,31 @@ Approval over the fallback MCP path:
 
 ```
 tools/call delegate {...}  -> {"jobId":"j-8f2","status":"approval_required",
-                               "requestId":"q-3","plan":{"cmd":"dotnet tool restore","egress":true}}
-tools/call approve {"jobId":"j-8f2","requestId":"q-3","decision":"allow-once"}
+                               "request":{"requestId":"q-3","title":"dotnet tool restore",
+                                          "options":[{"optionId":"allow-once","name":"Allow once","kind":"allow_once"},
+                                                     {"optionId":"reject-once","name":"Reject","kind":"reject_once"}], ...}}
+tools/call approve {"jobId":"j-8f2","requestId":"q-3","outcome":{"outcome":"selected","optionId":"allow-once"}}
                           -> {"jobId":"j-8f2","state":"working"}
 tools/call job_events {"jobId":"j-8f2","cursor":"18"} -> {"events":[...],"nextCursor":"31"}
 ```
 
-## 16. Open questions
+Artifact read without a proxy:
+
+```
+resources/read {"uri":"reeve://job/j-8f2/artifact/TestResults.trx"}
+-> {"contents":[{"uri":"reeve://job/j-8f2/artifact/TestResults.trx","mimeType":"application/xml",
+                 "blob":"<base64>"}]}
+resources/read {"uri":"reeve://job/j-8f2/artifact/model.bin"}
+-> {"contents":[{"type":"resource_link","uri":"/v1/transfer/…/chunk/0?exp=…&sig=…",
+                 "name":"model.bin"}],
+    "_meta":{"reeve":{"nextOffset":4194304}}}
+```
+
+## 18. Open questions
 
 - Request signing (RFC 9421) versus bearer secrets on trusted LANs where there is no TLS. Bearer is enough behind an overlay; signing adds replay protection on a plaintext LAN at the cost of a client library.
 - Whether Claude Code and Codex implement MRTR and the tasks extension today; the fallback is the demo path until measured.
-- Card extension URI and whether to propose the card as an A2A or OASF extension after three machines run it.
-- Whether `allow-session` should be keyed by plan hash or by `(kind, target)` for delegate jobs, where the plan is the agent's and not the caller's.
+- Signed per-principal card projections instead of unsigned trimmed cards.
+- The card extension URI and domain, and whether to propose the card as an A2A or OASF extension after three machines run it.
 - Remote-to-remote transfer: whether the originating proxy stays in the loop for confirmation or delegates it to the target owner's policy.
+- Fan-out to several targets and streaming stdin are not modeled; whether they belong in a later revision or in non-goals for good.
