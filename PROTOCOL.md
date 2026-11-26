@@ -425,8 +425,8 @@ The daemon-to-local-agent hop speaks the vendor's protocol and is normalized int
 
 | Source | permission request | event source |
 |---|---|---|
-| Codex app server (JSON-RPC over WebSocket) | native approval callback | turn and item events |
-| Claude Agent SDK (`stream-json`) | `canUseTool` callback | assistant and tool content blocks |
+| Codex app server (JSON-RPC over stdio, newline-delimited; the `jsonrpc` field is omitted on the wire) | server-initiated approval requests | turn and item events |
+| Claude Code CLI (`-p --output-format stream-json`) | `--permission-prompt-tool` on a reeve bridge MCP server: the Agent SDK's `canUseTool` semantics without the SDK | assistant and tool content blocks |
 | ACP | `session/request_permission` | `session/update` notifications |
 
 All three map to `approval.requested{kind: command | file-write | egress, options[], plan}`; an ACP request's `options` and `subject` pass through unchanged, so the orchestrator's decision returns as the same `optionId`. Every adapter run is bounded by a wall-clock ceiling in addition to the agent's own permission handling, because a headless agent waiting on a prompt nothing can answer looks like progress.

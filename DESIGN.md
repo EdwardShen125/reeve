@@ -91,7 +91,7 @@ Priorities: P0 for the first runnable slice, P1 for the differentiating slice, P
 
 ### FR4 Mode B: delegate (P1)
 
-- Starts the named agent on the target in headless mode (Codex via app server; Claude via Agent SDK or ACP). The agent uses its own login, settings, MCP servers and rules files.
+- Starts the named agent on the target in headless mode: Codex via its app server over stdio; Claude via the `-p --output-format stream-json` CLI with `--permission-prompt-tool` routed to a reeve bridge, or ACP. The agent uses its own login, settings, MCP servers and rules files.
 - Normalizes the agent's events: tool calls, file edits, approval requests, results. Resumes by session id.
 - Returns artifacts, a diff, and usage (tokens, cost, context size).
 
@@ -206,7 +206,7 @@ A plan is prepared before approval. Once approved, the stored plan is what runs;
 
 Approval routing: the adapter reports a permission request from the target agent; reeve pauses the job, returns `approval_required` with the request (ACP-shaped: a subject and `options[]`) and the plan; the orchestrator's host UI shows it; `approve` names one of the offered options and resumes with the stored plan. An option that was not offered is rejected as `approval_outcome_invalid`, never read as approval. Timeout denies.
 
-Headless agents that cannot pause for permission (`claude -p` without flags waits forever on a prompt nothing can answer) must go through an adapter that surfaces the request (Agent SDK, ACP, app server). Reeve never "fixes" this with skip-permissions.
+Headless agents that cannot pause for permission (`claude -p` without a prompt tool denies what it cannot ask about, and older versions waited forever) must go through an adapter that surfaces the request (Claude's `--permission-prompt-tool` on a reeve bridge, ACP, the Codex app server). Reeve never "fixes" this with skip-permissions.
 
 ## 9. Architecture and seams
 
@@ -230,11 +230,13 @@ Seams (each pluggable interface and what a second driver changes):
 | Discovery | static list in config | mDNS or overlay peer enumeration changes how hosts are found; cards and placement do not move |
 | Transport | JSON-RPC 2.0 over HTTP (plain or TLS), SSE for the event stream, binary chunk endpoints; [PROTOCOL.md](PROTOCOL.md) is normative | WebSocket or QUIC changes framing only |
 | MCP face | standard MCP on the same endpoint; tasks extension and MRTR for approvals, `approve` tool as the fallback | a client without MRTR or tasks uses the fallback paths only |
-| AgentAdapter | Codex via app server (JSON-RPC over WebSocket), events normalized | a Claude adapter (Agent SDK or ACP) adds resume and approval semantics; a third agent adds only the adapter |
+| AgentAdapter | Codex via app server over stdio JSONL, events normalized | a Claude adapter (CLI `stream-json` plus `--permission-prompt-tool`, or ACP) adds resume and approval semantics; a third agent adds only the adapter |
 | CardStore | local signed file plus an in-memory fleet cache with TTL | a shared store (git, a directory service) changes refresh and invalidation only |
 | Policy | a declarative file, evaluated in-process | an external policy service changes the decision call; audit and plan binding stay |
 | Executor | local process | a container or sandbox changes cwd and resource limits, not the job model |
 | Transfer | bundle, chunked tar, fetch | a CAS or object store changes where chunks come from |
+
+Process model, package layout, dependencies, state on disk and build order: [ARCHITECTURE.md](ARCHITECTURE.md).
 
 Wire compatibility (summary; [PROTOCOL.md](PROTOCOL.md) is normative for the wire):
 
@@ -291,7 +293,7 @@ Wire compatibility (summary; [PROTOCOL.md](PROTOCOL.md) is normative for the wir
 | Protocols | A2A 1.0, ACP, AHP, MCP, LangChain Agent Protocol | tasks, agent control, sessions, tools | none describes a machine; OASF dropped its `runtime` module in 0.7 |
 | Governance | AGNTCY ADS, SLIM, agentgateway | catalog, transport, gateway policy and audit | built for cross-organization traffic; heavy for one network |
 
-Reuse: ahpd as the mode B host skeleton; OpenClaw's four gates as the approval design; Codex app server and ACP; the Claude Agent SDK; A2A task semantics; the `tailscale` local API for identity on Tailscale, mDNS for LAN discovery.
+Reuse: ahpd as the mode B host skeleton; OpenClaw's four gates as the approval design; Codex app server and ACP; Claude Code's `--permission-prompt-tool` bridge (the CLI route to the Agent SDK's `canUseTool` semantics); A2A task semantics; the `tailscale` local API for identity on Tailscale, mDNS for LAN discovery.
 
 ## 13. Risks
 

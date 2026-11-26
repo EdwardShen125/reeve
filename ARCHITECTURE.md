@@ -1,0 +1,240 @@
+# Reeve architecture
+
+How reeve is built. [DESIGN.md](DESIGN.md) owns the what, [PROTOCOL.md](PROTOCOL.md) owns the bytes, this document owns the how: stack, process model, packages, state on disk, platform hazards, build order. Stack facts below were checked against the toolchain and the module index on 2026-11-27 (Go 1.26.9, darwin/arm64; codex-cli 0.144.6; Claude Code 2.1.296).
+
+## 1. Constraints that decide the stack
+
+1. **One binary, three OSes, cross-compiled from any machine.** `CGO_ENABLED=0` everywhere; pure Go only. Anything that needs cgo (sqlite3 bindings, X11 idle libraries) is out by construction.
+2. **It runs in the owner's user session, never as root or a service.** A delegated agent must see the owner's login, PATH, rules files and credentials (DESIGN section 13). This rules out system daemons and anything that needs elevated install.
+3. **A remote-exec daemon is a security product.** Small dependency surface, every module justified, `go.sum` pinned, `govulncheck` in CI. Hand-roll what is small and load-bearing (the JSON-RPC envelope, trace propagation); take a dependency only where the thing is large and externally specified (MCP, JCS, zstd, mDNS).
+4. **Two externally pinned protocols we do not control:** the Codex app-server protocol and Claude Code's CLI. Both are consumed over stdio from a child process, behind one adapter interface each, with recorded fixtures.
+
+## 2. Stack
+
+| Concern | Choice | Why | Rejected |
+|---|---|---|---|
+| Language | Go 1.26 (`go.mod` says `go 1.26`; local toolchain 1.26.9) | static single binary; cross-compiles to `windows/amd64` and `linux/*` from an arm64 Mac with `CGO_ENABLED=0`; stdlib `crypto/ed25519`, `net/http` (pattern routing since 1.22), `os/exec`, `log/slog`; a goroutine per job is the whole concurrency model | Rust: slower iteration before a first demo, same Windows session work; TypeScript (OpenClaw's choice): no clean single binary on Windows, weaker process control; Python: packaging on Windows |
+| HTTP server | `net/http` stdlib, HTTP/2 through stdlib TLS | six endpoints | gin, chi, echo: nothing to gain |
+| JSON-RPC 2.0 | hand-rolled in `internal/wire` | a six-page spec; we need custom codes (`-3200x`), a machine-readable `data.reason`, no batch, and JCS hashing of params for plan ids | `sourcegraph/jsonrpc2` v0.2.3: a dependency whose error type cannot carry our `data` |
+| MCP | `github.com/modelcontextprotocol/go-sdk` v1.8.0 | official; full `2026-07-28` support since v1.7.0: stateless streamable HTTP (`StreamableHTTPOptions.Stateless = true`, required for that version), `Mcp-Method` / `Mcp-Name` / `Mcp-Protocol-Version` headers, MRTR, `subscriptions/listen`, `server/discover`; stdio server transport for the proxy and the approval bridge; request-cancellation propagation and stream keep-alive in the v1.8 line | hand-rolling MCP: hundreds of pages; the TypeScript SDK: wrong runtime |
+| Canonical JSON | `github.com/gowebpki/jcs` v1.0.2 (RFC 8785) | card and plan hashes must be identical on every machine; JCS number and sorting rules are where hand-rolled implementations diverge | hand-rolled: fuzz against the RFC test vectors instead of trusting our reading of the spec |
+| Signatures, hashes, HMAC | stdlib `crypto/ed25519`, `crypto/sha256`, `crypto/hmac` | | |
+| TLS, mTLS, self-signed | stdlib `crypto/tls`, `crypto/x509` | self-signed cert generated at first start when the network is not trusted | step, mkcert: another install |
+| WebSocket | none | `codex app-server` defaults to `stdio://` (newline-delimited JSON), which its docs call stable; WebSocket is "experimental and unsupported". ACP is stdio too | `coder/websocket`, `gorilla/websocket` |
+| State | `go.etcd.io/bbolt` v1.5.0 | pure Go, one file, range scans for event cursors, TTL by bucket; blobs stay on the filesystem | SQLite (`modernc.org/sqlite`, pure Go): SQL we do not need and a far larger dependency; JSONL files only: cursor scans and retention get fiddly; etcd or Redis: a second process |
+| Compression | `github.com/klauspost/compress` v1.20.5 with `archive/tar` | zstd for chunked directories | |
+| Git | shell out to `git bundle`, `git worktree` | git is a prerequisite on a target only for `delegate(sync)` | go-git: history and `.gitattributes` handling is not worth re-implementing |
+| Config and policy | `go.yaml.in/yaml/v3` v3.0.6 (yaml.v3's current home), strict decoding into typed structs, unknown keys rejected | the design already names `reeve.yaml`; allowlists of globs read better as YAML than as flags | TOML: no advantage |
+| CLI | `github.com/spf13/cobra` v1.10.2 | ten verbs, flags with help, shell completion | stdlib `flag`: fine for three verbs |
+| mDNS | `github.com/grandcat/zeroconf` v1.0.0 | the common pure-Go choice; behind the Discovery seam | `hashicorp/mdns` |
+| Windows system calls | `golang.org/x/sys` v0.50.0 for job objects; `syscall.NewLazyDLL("user32.dll")` for `GetLastInputInfo` | no cgo | |
+| Telemetry | `log/slog` JSON handler; hand-rolled W3C `traceparent` parse and format (one 55-character header) | the protocol requires propagation, not export | `go.opentelemetry.io/otel` v1.47.0 now: several modules for a demo; it goes behind the same seam later |
+| Helpers | `golang.org/x/sync` | errgroup for parallel probes, singleflight for fleet refresh | |
+| Build and release | Makefile; GoReleaser for six targets with checksums | not installed on this machine yet; added in M1 | |
+| Lint and checks | `gofumpt`, `go vet`, `golangci-lint` (installed), `govulncheck` | | |
+
+Direct dependencies: nine modules. Every addition changes this table.
+
+## 3. Process model
+
+One binary, three long-running modes and the one-shot verbs:
+
+```
+Mac (orchestrator)                                   Windows (target)
++---------------------------+                        +---------------------------------------+
+| Claude Code               |  stdio MCP             | reeve serve (daemon, user session)    |
+|   |  mcp__reeve__*        |<---------------------->|   internal/rpcclient  ---> POST /v1/rpc  --+
+| reeve mcp serve (proxy)   |                        |   /v1/events (SSE)     /v1/transfer/...   |
+|   identity/peers.json     |  HTTP JSON-RPC + SSE   | reeve serve  --------------------------+
++---------------------------|----------------------->|   |- exec.Runner  -> child process (job object / pgid)
+                            |                        |   |- agents.Codex -> codex app-server (stdio JSONL)
+                            |                        |   |- agents.Claude -> claude -p --output-format stream-json
+                            |                        |        |  spawns via --mcp-config: reeve approve-bridge --job j-8f2
+                            |                        |        |  --permission-prompt-tool mcp__reeve__approve
+                            |                        |        v  control socket (loopback, 0600)  -> RequestApproval
+                            |                        | reeve pending / policy edit / jobs  (CLI over the same control socket)
+                            |                        +---------------------------------------+
+```
+
+Rules:
+
+- **Daemon.** One per user per machine. Listens on all interfaces at `:4747` (proposed default; the protocol does not depend on it, mDNS advertises the real port). A second listener is loopback-only, `~/reeve/run/control.sock` (named pipe `\\.\pipe\reeve-<user>` on Windows), mode 0600: the local CLI and the approval bridge use it; its only authentication is filesystem permission.
+- **Proxy** (`reeve mcp serve`). An MCP stdio server on one side, a reeve client on the other. It talks to target daemons directly, because the surface gate refuses `exec` and `delegate` from peer daemons; it discovers targets with the same `discovery` package the daemon uses. It holds the pairing tokens (`~/reeve/identity/peers.json`, 0600), computes manifests, moves bytes.
+- **Approval bridge** (`reeve approve-bridge --job <id>`). An MCP stdio server with one tool, `approve`, spawned by Claude Code through `--mcp-config` and named by `--permission-prompt-tool mcp__reeve__approve`. It forwards the permission request over the control socket and blocks until the daemon returns the orchestrator's decision or the approval window closes. The daemon emits `approval.requested` for every such request, so the orchestrator sees it whatever adapter produced it.
+- **Jobs are detached.** The request that starts a job returns; a goroutine owns the child process and the adapter. An SSE disconnect drops the stream, never the job. Only `jobs.cancel`, the plan's timeout, or daemon shutdown ends it. Shutdown is SIGTERM (or a control-socket `stop`): cancel running jobs (kill the process group on Unix, close the job object on Windows), flush the store, exit within 10 s.
+- **`POST /v1/rpc` carries two kinds of traffic.** The daemon reads the body (capped at 1 MiB; chunks have their own endpoints), decodes `method`, and routes by prefix: `reeve.*` to the internal dispatcher, everything else to the MCP `StreamableHTTPHandler` (`Stateless: true`). Same endpoint, same principal, two dispatch tables.
+- **One keypair per machine** (`identity/node.key`, ed25519). It signs cards when the machine serves and identifies the machine as a caller elsewhere. A machine that only orchestrates still has one. There is no separate client credential scheme.
+
+## 4. Packages and dependency rules
+
+```
+cmd/reeve/            main; one file per verb: serve, mcp, probe, list, exec, run, cp, jobs, pending, policy, revoke, approve-bridge
+internal/wire/        Card, Plan, Job, Event, ApprovalRequest, Manifest, Filter; JSON-RPC codec; error codes; JCS hashing. Leaf: no I/O, imports nothing internal
+internal/config/      reeve.yaml (strict), paths (data root ~/reeve, REEVE_HOME override), env
+internal/identity/    Principal; ordered resolvers (tailscale, mtls, bearer); pairing (ed25519 per-caller tokens), pending, revoke
+internal/card/        build, sign, verify, TTL loop, serve; fleet cache and merge (depth 1)
+internal/probe/       host, toolchain, agents, gpu, presence, link probers behind one Probe interface, each with a deadline; "unknown" is a value
+internal/place/       Filter evaluation; the --where sugar compiler
+internal/policy/      four gates, plan binding, allowlist matching. Pure: no I/O except loading the file
+internal/jobs/         Job state machine, event append and read, idempotency keys, leases; store interfaces
+internal/store/       bbolt implementation; TTL GC
+internal/audit/       JSONL audit writer
+internal/exec/        process runner (proc_unix.go, proc_windows.go), stdout tail ring, detached jobs
+internal/agents/      Adapter interface; codex/ (app-server stdio client, vendored schema), claude/ (stream-json, bridge), acp/ (stdio); event normalization
+internal/transfer/    manifest, CAS chunks, bundle, tar+zstd, pull URL signing, fetch
+internal/discovery/   static list, mDNS, Tailscale peer enumeration
+internal/daemon/      HTTP wiring, job hub (SSE fan-out with cursors), control socket server
+internal/mcpface/     the nine tool definitions (schema and annotations); backends: local (in-process services) and remote (through rpcclient); stdio proxy and bridge servers
+internal/rpcclient/   internal RPC client: JSON-RPC over HTTP, SSE with Last-Event-ID, chunk upload and download
+internal/trace/       traceparent parse and format; slog context keys
+```
+
+Rules:
+
+- `wire` imports nothing internal. `policy` and `place` import only `wire`. Adapters import `wire` and the `jobs` interfaces, never `daemon`. `daemon` wires everything. `mcpface` is the only package that imports the MCP SDK. Nothing lives outside `internal/`: the public interface is MCP, so there is no Go API to keep stable.
+- Each seam in DESIGN section 9 is a Go interface with one implementation and a fake in tests: `identity.Resolver`, `discovery.Source`, `agents.Adapter`, `policy.Engine`, `exec.Runner`, `transfer.Backend`, `jobs.Store`.
+
+## 5. Interfaces that carry the design
+
+```go
+// internal/agents
+type Adapter interface {
+    Name() string                                           // "codex", "claude", "acp:<binary>"
+    Detect(ctx context.Context) (AgentStatus, error)        // version and auth state, for the card
+    Start(ctx context.Context, s Session, sink Sink) (Run, error)
+}
+type Session struct {
+    Worktree, Task, Resume string
+    Timeout       time.Duration
+    OnBehalfOf    wire.Subject
+}
+type Sink interface {                                      // adapter to reeve
+    Event(ctx context.Context, e wire.Event)
+    // RequestApproval blocks until the orchestrator decides or the window closes.
+    RequestApproval(ctx context.Context, r wire.ApprovalRequest) (wire.Outcome, error)
+}
+type Run interface{ Wait() (Result, error); Cancel() }
+
+// internal/identity
+type Resolver interface { Resolve(ctx context.Context, r *http.Request) (Principal, bool, error) }
+// ordered; the first that answers wins; an error is never an allow.
+
+// internal/policy
+type Engine interface {
+    Evaluate(ctx context.Context, req Request, p wire.Plan) Decision
+}
+type Decision struct{ Allow bool; Rule string; NeedsApproval bool; Kinds []string; Detail string }
+
+// internal/exec, internal/jobs
+type Runner interface { Start(ctx context.Context, p wire.Plan) (Process, error) }
+type Store  interface {
+    PutJob(ctx context.Context, j wire.Job) error
+    AppendEvent(ctx context.Context, jobID string, e wire.Event) (wire.Event, error)
+    Events(ctx context.Context, jobID string, after uint64, limit int) ([]wire.Event, error)
+    Idempotent(ctx context.Context, key, bodyHash string) (done bool, result json.RawMessage, err error)
+    // approvals, leases, pairings
+}
+```
+
+Adapters:
+
+- **Codex** spawns `codex app-server` (stdio, newline-delimited JSON-RPC without the `jsonrpc` field). It creates a thread with the worktree as cwd and runs the task as a turn. Server-to-client approval requests (command execution, file change) become `RequestApproval`; the decision is returned as the server expects. Item and turn events map to `agent.message`, `tool.call`, `tool.result`, `file.edit`. The protocol is pinned by `codex app-server generate-json-schema` into `internal/agents/codex/schema/` and by recorded JSONL fixtures; a Codex version range is declared in the adapter and `Detect` reports the installed version on the card.
+- **Claude** spawns `claude -p <task> --output-format stream-json --verbose --mcp-config <tmp> --permission-prompt-tool mcp__reeve__approve` in the worktree, and `--resume <sessionId>` for a follow-up. Stream events map by type: `system/init`, `assistant` content blocks (`agent.message`, `tool.call`), `user` tool results (`tool.result`), `result` (usage, cost, session id). Permission prompts arrive as calls to the bridge tool; the bridge reaches the daemon through the control socket; the daemon emits `approval.requested` and blocks until the orchestrator answers. "Allow for this job" is the daemon caching the decision per (tool name, input hash) for the rest of the job. Headless Claude Code denies anything it cannot ask about (and older versions waited forever), so the adapter never runs without the prompt tool and never uses skip-permissions. Verified on 2.1.296: the flags exist; the exact allow/deny result shape the tool must return is taken from the CLI reference in M5 and frozen in a fixture. Claude's ACP mode (a third-party adapter binary) is optional behind the same `Adapter` interface.
+- **ACP** spawns the agent binary over stdio (NDJSON): `initialize`, `session/new`, `session/prompt`; `session/request_permission` passes its `options` and `subject` through unchanged; `session/update` notifications map to events.
+
+## 6. State on disk
+
+```
+~/reeve/                              data root (REEVE_HOME overrides)
+  config/reeve.yaml                   listen, network, identity, discovery, policy
+  identity/node.key                   ed25519 private key, 0600; nodeId = ed19:<first 8 bytes of the public key>
+  identity/peers.json                 pairing tokens issued to and accepted from other nodes, 0600
+  identity/tls/                       self-signed certificate and key when the network is not trusted
+  state.db                            bbolt: jobs, events, approvals, idempotency, leases, pairings
+  cas/<aa>/<sha256>                   content-addressed chunks
+  inbox/<job-id>/                     pushed payloads, TTL
+  worktrees/<repo>-<job-id>/          delegate worktrees
+  artifacts/<job-id>/                 stdout overflow, diffs, results
+  audit/YYYY-MM-DD.jsonl              append-only
+  run/control.sock                    loopback control endpoint (named pipe on Windows)
+  logs/
+```
+
+bbolt buckets: `jobs` (jobId to Job), `events` (key `jobId|seq` to Event, range-scanned by prefix for cursors and deleted by prefix on retention), `approvals`, `idem` (key to stored response with expiry), `leases`, `pairings`. One writer process per user, which bbolt's single-process model matches. Audit stays JSONL so it is greppable and shippable to something else.
+
+## 7. Platform hazards, with the mitigation
+
+| Hazard | Where | Mitigation |
+|---|---|---|
+| PowerShell 5.1 emits the OEM code page | exec, Claude and Codex children | launch through `powershell -NoProfile -NonInteractive -Command "[Console]::OutputEncoding=[Text.Encoding]::UTF8; ..."`, prefer `pwsh` when installed, strip `\r` at the edge |
+| Killing a process tree on cancel or timeout | exec | Unix: `Setpgid` then signal the group; Windows: a Job Object with `KILL_ON_JOB_CLOSE` (`x/sys/windows`) |
+| Console window flash | exec on Windows | `SysProcAttr.HideWindow` |
+| Service versus user session | install | LaunchAgent, systemd user unit, or a Startup shortcut / logon task; never root or SYSTEM. A service cannot see the user's agent login (DESIGN section 13) |
+| Human presence | probe | macOS: `ioreg` HIDIdleTime and the console session lock flag; Windows: `GetLastInputInfo` and the input desktop; Linux: `loginctl` `LockedHint` plus a desktop idle DBus call where one exists. Anything unavailable is `unknown`, never a guess |
+| File modes and line endings | transfer | modes ignored on Windows; `.gitattributes` owns line endings for bundles; tar preserves modes elsewhere |
+| Windows path limits and reserved names | transfer finalize | `\\?\` prefix for long paths; reject `CON`, `NUL`, `AUX`, trailing dots and spaces in the manifest before writing |
+| Tailscale LocalAPI differs per platform | identity | Linux: `/run/tailscale/tailscaled.sock` with `Host: local-tailscaled.sock`, `GET /localapi/v0/whois?addr=<ip>`; macOS and Windows endpoints verified in M2. Unreachable means the resolver returns no answer and the caller falls through to pairing, never to allow. Not testable on the current dev machine (no Tailscale CLI installed) |
+| Unsigned binary | install | documented; code signing is a release milestone, not a prerequisite |
+
+## 8. Configuration draft
+
+Finalized with the policy engine in M2; the shape it will keep:
+
+```yaml
+node:
+  name: win11-pro                 # default: hostname
+listen: ":4747"
+network:
+  trusted: false                  # plaintext only when true or an overlay is detected
+  tls: auto                       # auto: self-signed when not trusted
+identity:
+  tailscale: auto                 # auto | on | off
+  mtls: { ca: home://reeve/config/ca.pem }
+discovery:
+  static: [mac-studio:4747]
+  mdns: true
+  tailscale-peers: true
+policy:
+  presence: refuse                # refuse | throttle | ignore
+  approvalWindowSec: 600
+  repos:    { allow: [home://src/*] }
+  commands: { allow: ["dotnet *", "go test*", "npm *"], deny: ["rm -rf *"] }
+  delegate: [codex]
+  durations: { maxSec: 3600 }
+  egress: ask                     # allow | ask | deny
+  execApproval: on-risk           # never | on-risk | always
+  transfer: { maxBytes: 10GiB, confirmBytes: 50MiB, denyGlobs: ["**/.env*", "**/id_*"], secretScan: true }
+  resources: { cpuCores: 0, gpus: [] }
+```
+
+An unknown platform, a missing file or an unknown key yields the conservative policy: no exec, no delegate, cards only.
+
+## 9. Build order
+
+| Milestone | Delivers | Done when |
+|---|---|---|
+| M0 | `go.mod` with the nine modules; `internal/wire` (types, codec, JCS hashing with RFC 8785 fuzz vectors); `internal/config`; `internal/daemon` serving `reeve.hello` and an unsigned `describe`; CI matrix on ubuntu, macOS, Windows | `curl` of `hello` returns the principal and capabilities on all three |
+| M1 | `probe`, signing, TTL loop, static fleet; `reeve probe`, `reeve list`; GoReleaser config | AC1 |
+| M2 | exec runner, policy engine (four gates, plan binding), bearer pairing (`pending`, `revoke`), TLS auto, Tailscale resolver on Linux | AC2, AC5, AC10 |
+| M3 | MCP face on the daemon (`Stateless: true`), `reeve mcp serve` proxy, one-line registration, `approval_required` + `approve` | AC11, first five-minute demo |
+| M4 | transfer: manifest, CAS chunks, bundle, tar+zstd, pull URLs, fetch | AC7, AC8, AC9 |
+| M5 | Codex adapter from recorded fixtures; Claude adapter with the bridge | AC3, AC4 |
+| M6 | `--where` sugar, leases, Windows parity pass, threat model document, signed releases | AC12 to AC14 |
+
+Tests precede features where it is cheap (wire, filter, policy, manifest, path safety); adapters are built against recorded fixtures first and live processes second.
+
+## 10. CI and tests
+
+- GitHub Actions matrix (ubuntu, macOS, Windows): `gofumpt -l`, `go vet`, `golangci-lint`, `go test -race` (race on ubuntu and macOS; it needs cgo on Windows), `CGO_ENABLED=0 GOOS=windows go build ./...` on every leg, `govulncheck`.
+- Unit, table-driven: wire error encoding, filter operators including semver `ge`, policy gates and plan binding, manifest hashing, Windows path rejection.
+- Fuzz: JCS hash against the RFC 8785 vectors; `--where` compiler round trip (sugar, filter, evaluate); manifest over random trees with ignored and secret files.
+- Integration with `httptest`: daemon plus `rpcclient` end to end with a fake runner; SSE resume with `Last-Event-ID`; approval timeout; idempotency conflict; trimmed cards by principal.
+- Adapter fixtures: recorded `codex app-server` and `claude -p` sessions replayed; approval round trips against a fake bridge. Live runs only in the macOS leg, behind a secret.
+- Platform tests run only on the matching leg (presence, process groups, job objects).
+
+## 11. Open decisions
+
+- Default port `4747` is a proposal.
+- Where OTel spans go when export is added, and in what form the threat model is published.
+- Keychain or DPAPI for `node.key` instead of a 0600 file; the file is the M0 behavior.
+- Whether the proxy should seed its fleet view from a local daemon when one runs on the same machine, or always discover on its own.

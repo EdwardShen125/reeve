@@ -4,7 +4,7 @@
 
 Reeve is the device layer for AI agents on machines you own, on any network that already reaches them: a LAN, WireGuard, Tailscale, ZeroTier, Nebula, a VPC subnet. It tells an orchestrating agent what each machine can do and is allowed to do, then runs work there: as a plain command, or as a goal handed to the agent already installed on that machine.
 
-> **Status: pre-code.** The requirements, the design and the wire protocol are written; there is no binary to install yet. [DESIGN.md](DESIGN.md) is the source of truth and [PROTOCOL.md](PROTOCOL.md) specifies the bytes. The roadmap is at the bottom.
+> **Status: pre-code.** The requirements, the design and the wire protocol are written; there is no binary to install yet. [DESIGN.md](DESIGN.md) is the source of truth, [PROTOCOL.md](PROTOCOL.md) specifies the bytes and [ARCHITECTURE.md](ARCHITECTURE.md) the build. The roadmap is at the bottom.
 
 ## The gap
 
@@ -108,7 +108,7 @@ The first deliverable is a demo: an agent running a job on another machine withi
 - [ ] Card probe, signing, fleet view (static list, mDNS, Tailscale peers)
 - [ ] exec mode, policy engine, pairing and network identity
 - [ ] MCP face with tool schemas and annotations; one-line registration into Claude Code and Codex
-- [ ] delegate mode: Codex (app server) and Claude (Agent SDK / ACP) adapters
+- [ ] delegate mode: Codex (app server over stdio) and Claude (CLI `stream-json` with an approval bridge, or ACP) adapters
 - [ ] Approval routing into the orchestrator's native permission prompt
 - [ ] Placement by structured constraints
 - [ ] Transfer: git bundle, chunked tar, fetch hints
