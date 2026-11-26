@@ -42,7 +42,7 @@ What users may rely on, in every version:
 
 ## Status
 
-Pre-code. [DESIGN.md](DESIGN.md) is the source of truth; the unchecked items are the roadmap, in order. The first deliverable is a demo: an agent running a job on another machine within five minutes of install.
+Pre-code. [DESIGN.md](DESIGN.md) is the source of truth and [PROTOCOL.md](PROTOCOL.md) specifies the wire; the unchecked items are the roadmap, in order. The first deliverable is a demo: an agent running a job on another machine within five minutes of install.
 
 - [ ] Card probe, signing, fleet view (static list, mDNS, Tailscale peers)
 - [ ] exec mode, policy engine, pairing and network identity

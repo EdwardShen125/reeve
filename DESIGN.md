@@ -114,7 +114,7 @@ Rules:
 - No shared long-lived secret in a config file. A leaked credential is revoked per caller.
 - Plaintext HTTP only when the overlay encrypts or the owner has marked the network trusted; otherwise refused.
 - The identity decides which cards, commands and nodes a caller may use. Cards are trimmed per caller.
-- The daemon prints, at first start, the exact `claude mcp add` and `codex mcp add` lines for the orchestrator. Onboarding is one printed command.
+- The daemon prints, at first start, the one registration line for the orchestrator. Registration goes through the local `reeve mcp` proxy (`claude mcp add reeve -- reeve mcp serve`): an MCP stdio server on one side, a reeve client on the other, which holds pairing credentials, computes manifests and moves bytes. A direct remote-HTTP MCP connection to a daemon works for everything except local push and pull. Onboarding is one printed command.
 
 ### FR7 Surfaces (P0 CLI, P1 MCP, P2 A2A)
 
@@ -133,6 +133,7 @@ Three paths, chosen by payload:
 | Very large files | the target fetches from the origin itself (`fetch` hint) | Pushing gigabytes over a relayed or slow link is the wrong direction; the card's link hint feeds the choice |
 
 - Push lands only in `~/reeve/inbox/<job-id>/` or a worktree root, never at an arbitrary path. Cleanup by TTL.
+- Manifests are computed on the originating side by the local proxy, never on the target: a remote daemon cannot read the orchestrator's disk.
 - `push` returns a manifest first: files, bytes, secret-pattern hits (`.env`, `id_*`, `.npmrc` excluded by default). Transfer starts only after the manifest hash is confirmed.
 - Directions: push (local to remote), pull (remote to local), remote to remote (P2), fetch (target pulls).
 - Progress follows the job model: early return with a job id, progress notifications, resumable chunk list.
@@ -224,14 +225,15 @@ Seams (each pluggable interface and what a second driver changes):
 | Network identity | Tailscale: `tailscale whois` on the peer address | mTLS: the principal extractor reads the client certificate; nothing above it moves |
 | Pairing | reeve-issued ed25519 keys approved on the device | an external identity (SSH certificates, an IdP) replaces issuance; the approval flow stays |
 | Discovery | static list in config | mDNS or overlay peer enumeration changes how hosts are found; cards and placement do not move |
-| Transport | HTTP over plain or TLS, SSE for streams | WebSocket or QUIC changes framing only |
+| Transport | JSON-RPC 2.0 over HTTP (plain or TLS), SSE for the event stream, binary chunk endpoints; [PROTOCOL.md](PROTOCOL.md) is normative | WebSocket or QUIC changes framing only |
+| MCP face | standard MCP on the same endpoint; tasks extension and MRTR for approvals, `approve` tool as the fallback | a client without MRTR or tasks uses the fallback paths only |
 | AgentAdapter | Codex via app server (JSON-RPC over WebSocket), events normalized | a Claude adapter (Agent SDK or ACP) adds resume and approval semantics; a third agent adds only the adapter |
 | CardStore | local signed file plus an in-memory fleet cache with TTL | a shared store (git, a directory service) changes refresh and invalidation only |
 | Policy | a declarative file, evaluated in-process | an external policy service changes the decision call; audit and plan binding stay |
 | Executor | local process | a container or sandbox changes cwd and resource limits, not the job model |
 | Transfer | bundle, chunked tar, fetch | a CAS or object store changes where chunks come from |
 
-Wire compatibility:
+Wire compatibility (summary; [PROTOCOL.md](PROTOCOL.md) is normative for the wire):
 
 | Reeve | A2A v1.0 | MCP |
 |---|---|---|
