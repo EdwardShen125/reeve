@@ -1,0 +1,22 @@
+# binaries
+/bin/
+/dist/
+/reeve
+*.exe
+*.test
+
+# build and test artifacts
+/coverage.out
+/coverage.html
+*.prof
+
+# local state: cards are signed per machine, never committed
+*.card.json
+*.card.sig
+/reeve.yaml
+/inbox/
+
+# editors and OS
+.DS_Store
+.idea/
+.vscode/
