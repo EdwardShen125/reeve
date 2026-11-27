@@ -1,5 +1,6 @@
 // Package policy is the four gates (DESIGN section "Four gates"): pairing,
-// command surface, node policy (allowlists over roots, commands, agents,
+// command surface (what the node offers, and what a paired caller was
+// granted), node policy (allowlists over roots, commands, agents,
 // durations and egress) and exec approval. An operation is prepared into a
 // Plan, the gates are evaluated on that plan, and the verdict is either a
 // denial that names the rule or an allowance that says whether a human must
@@ -24,6 +25,37 @@ const (
 	KindCommand = "command"
 	KindEgress  = "egress"
 )
+
+// Surfaces a pairing can grant (PROTOCOL section 8.8): what a node may call.
+const (
+	SurfaceExec     = "exec"
+	SurfaceDelegate = "delegate"
+	SurfaceTransfer = "transfer"
+)
+
+// SurfaceFor is the surface an operation needs: exec and delegate are
+// their own, a transfer needs transfer, and an operation no surface grants
+// needs none (the node-policy gates decide those).
+func SurfaceFor(op string) string {
+	switch op {
+	case wire.OpExec:
+		return SurfaceExec
+	case wire.OpDelegate:
+		return SurfaceDelegate
+	case wire.OpTransferPush, wire.OpTransferPull:
+		return SurfaceTransfer
+	}
+	return ""
+}
+
+// principalName is how a denial names the caller: its subject, or "the
+// caller" when it has none.
+func principalName(p wire.Principal) string {
+	if p.Subject == "" {
+		return "the caller"
+	}
+	return p.Subject
+}
 
 // Rules is the node policy as configured (ARCHITECTURE section 8, policy:).
 // Every list is a glob; an empty list allows nothing.
@@ -92,9 +124,14 @@ func (e *Engine) Evaluate(p wire.Principal, plan wire.Plan) Decision {
 	if !p.Owner && p.Subject == "" {
 		return deny("pairing", "the caller is not a known principal on this node")
 	}
-	// Gate 2, command surface: exec and delegate are what this node offers.
+	// Gate 2, command surface: exec and delegate are what this node offers,
+	// and a principal that is not the owner may call only the surfaces its
+	// pairing granted (PROTOCOL section 8.8). The owner may call both.
 	switch plan.Op {
-	case "exec", "delegate":
+	case wire.OpExec, wire.OpDelegate:
+		if !p.Owner && !slices.Contains(p.Surfaces, SurfaceFor(plan.Op)) {
+			return deny("surface.exec", "%s is not a surface granted to %s", SurfaceFor(plan.Op), principalName(p))
+		}
 	case "":
 		return deny("surface", "the plan names no operation")
 	default:

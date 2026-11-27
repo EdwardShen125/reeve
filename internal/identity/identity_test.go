@@ -6,6 +6,7 @@ import (
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"reflect"
 	"runtime"
 	"strings"
 	"testing"
@@ -24,7 +25,8 @@ func TestOwnerTravelsInTheRequestContext(t *testing.T) {
 	}
 	marked := WithOwner(r)
 	p, ok := FromContext(marked.Context())
-	if !ok || p != Owner {
+	// Principal carries a slice (Surfaces), so it is compared deeply.
+	if !ok || !reflect.DeepEqual(p, Owner) {
 		t.Fatalf("got ok=%v %+v, want the owner %+v", ok, p, Owner)
 	}
 	if !p.Owner || p.Source != "control" || p.Kind != "local" {
@@ -65,7 +67,7 @@ func TestChainStopsAtFirstMatch(t *testing.T) {
 	}
 	r := httptest.NewRequest(http.MethodPost, "/v1/rpc", nil)
 	p, ok, err := chain.Resolve(r)
-	if err != nil || !ok || p != first {
+	if err != nil || !ok || !reflect.DeepEqual(p, first) {
 		t.Fatalf("got ok=%v err=%v %+v, want the first resolver's answer", ok, err, p)
 	}
 	if firstCalls != 1 || secondCalls != 0 {
@@ -83,7 +85,7 @@ func TestChainStopsAtFirstMatch(t *testing.T) {
 		fixedResolver{p: second, claim: true, calls: &secondCalls},
 	}
 	secondCalls = 0
-	if p, ok, _ = chain.Resolve(r); !ok || p != second {
+	if p, ok, _ = chain.Resolve(r); !ok || !reflect.DeepEqual(p, second) {
 		t.Fatalf("got ok=%v %+v, want the second resolver's answer", ok, p)
 	}
 	if passCalls != 1 || secondCalls != 1 {

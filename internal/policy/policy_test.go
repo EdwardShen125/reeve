@@ -11,8 +11,13 @@ import (
 
 var owner = wire.Principal{Subject: "local", Kind: "local", Source: "control", Owner: true}
 
-// paired is a principal a network resolver recognized: known, not the owner.
-var paired = wire.Principal{Subject: "alice@corp", Kind: "tailscale", Source: "tailscale"}
+// paired is a principal with a reeve pairing: known, not the owner, and
+// allowed exactly the surfaces the owner granted (here: exec).
+var paired = wire.Principal{Subject: "ed19:0b77ccdd", Kind: "paired", Source: "pairing", Surfaces: []string{"exec"}}
+
+// known is a principal a network resolver recognized: known, not the owner,
+// and granted no surface.
+var known = wire.Principal{Subject: "alice@corp", Kind: "tailscale", Source: "tailscale"}
 
 func rules() Rules {
 	return Rules{
@@ -28,6 +33,10 @@ func rules() Rules {
 
 func execPlan(cmd, cwd string) wire.Plan {
 	return wire.Plan{Op: "exec", Target: "win11-pro", Exec: &wire.ExecPlan{Cmd: cmd, Cwd: cwd, TimeoutSec: 600}}
+}
+
+func delegatePlan() wire.Plan {
+	return wire.Plan{Op: "delegate", Target: "win11-pro", Delegate: &wire.DelegatePlan{Agent: "codex", Repo: "home://src/api"}}
 }
 
 func mustAllow(t *testing.T, d Decision) {
@@ -59,6 +68,62 @@ func TestAKnownPrincipalPassesThePairingGate(t *testing.T) {
 	e := New(rules())
 	mustAllow(t, e.Evaluate(owner, execPlan("go test ./...", "home://src/api")))
 	mustAllow(t, e.Evaluate(paired, execPlan("go test ./...", "home://src/api")))
+}
+
+// Gate 2, surfaces: a principal that is not the owner may call only the
+// surfaces its pairing grants; the owner may call both. The denial names
+// rule surface.exec and the surface that was not granted.
+func TestAPairedPrincipalMayCallOnlyItsGrantedSurfaces(t *testing.T) {
+	e := New(rules())
+	mustAllow(t, e.Evaluate(paired, execPlan("go test ./...", "home://src/api")))
+	d := e.Evaluate(paired, delegatePlan())
+	mustDeny(t, d, "surface.exec")
+	if !strings.Contains(d.Detail, "delegate") {
+		t.Errorf("detail %q does not name the surface", d.Detail)
+	}
+	// Nothing granted: nothing allowed.
+	none := paired
+	none.Surfaces = nil
+	for _, p := range []wire.Plan{execPlan("go test", "home://src"), delegatePlan()} {
+		d := e.Evaluate(none, p)
+		mustDeny(t, d, "surface.exec")
+		if !strings.Contains(d.Detail, p.Op) {
+			t.Errorf("detail %q does not name %s", d.Detail, p.Op)
+		}
+	}
+	if d := e.Evaluate(none, execPlan("go test", "home://private")); d.Rule != "surface.exec" {
+		t.Errorf("the surface gate did not stop a non-owner before the later gates: %+v", d)
+	}
+	// Both granted: both allowed.
+	both := paired
+	both.Surfaces = []string{"exec", "delegate"}
+	mustAllow(t, e.Evaluate(both, execPlan("go test", "home://src")))
+	mustAllow(t, e.Evaluate(both, delegatePlan()))
+	// The owner passes gate 2 whatever its surfaces say.
+	mustAllow(t, e.Evaluate(owner, execPlan("go test", "home://src")))
+	mustAllow(t, e.Evaluate(owner, delegatePlan()))
+}
+
+// Gate 2: a principal a network resolver recognized but that holds no
+// surface grant passes gate 1 and is stopped at gate 2, by the surface
+// rule and not by pairing.
+func TestAKnownPrincipalWithoutASurfaceIsStoppedAtTheSurfaceGate(t *testing.T) {
+	e := New(rules())
+	d := e.Evaluate(known, execPlan("go test", "home://src"))
+	mustDeny(t, d, "surface.exec")
+}
+
+// SurfaceFor names the surface an operation needs: exec and delegate are
+// their own; a transfer needs transfer; anything else needs none.
+func TestSurfaceForNamesTheSurfaceAnOperationNeeds(t *testing.T) {
+	for op, want := range map[string]string{
+		"exec": "exec", "delegate": "delegate", "transfer.push": "transfer", "transfer.pull": "transfer",
+		"setup": "", "agent.configure": "", "": "", "shell": "",
+	} {
+		if got := SurfaceFor(op); got != want {
+			t.Errorf("SurfaceFor(%q) = %q, want %q", op, got, want)
+		}
+	}
 }
 
 // Gate 2: an operation the surface does not offer is denied by name, even

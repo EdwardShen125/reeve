@@ -412,11 +412,15 @@ type ServerInfo struct {
 	Methods []string `json:"methods,omitempty"`
 }
 
-// Principal is the resolved caller identity (PROTOCOL section 3).
+// Principal is the resolved caller identity (PROTOCOL section 3). Surfaces
+// are what a paired principal may call (exec, delegate, transfer): the
+// grant the owner made at approval. Empty for the owner, who may call
+// everything the node offers, and for a principal without a pairing.
 type Principal struct {
 	Subject    string   `json:"subject"`
 	Kind       string   `json:"kind"`
 	Source     string   `json:"source"`
 	Owner      bool     `json:"owner"`
 	OnBehalfOf *Subject `json:"onBehalfOf,omitempty"`
+	Surfaces   []string `json:"surfaces,omitempty"`
 }
