@@ -106,6 +106,10 @@ func newExecServerAs(t *testing.T, res identity.Resolver, r policy.Rules, fr *fa
 	// run resolves the plan's cwd before anything starts, so the test home
 	// is the data root too and holds the directory the plans name.
 	t.Setenv("HOME", home)
+	if runtime.GOOS == "windows" {
+		// os.UserHomeDir reads USERPROFILE there, not HOME.
+		t.Setenv("USERPROFILE", home)
+	}
 	if err := os.MkdirAll(filepath.Join(home, "src"), 0o700); err != nil {
 		t.Fatal(err)
 	}
