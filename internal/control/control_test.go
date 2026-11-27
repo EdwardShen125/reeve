@@ -14,11 +14,15 @@ import (
 	"time"
 )
 
-// tempHome is a fresh reeve data root with no run directory. It lives under
-// /tmp rather than t.TempDir(): a unix socket path is capped at 104 bytes
-// on macOS, and the user's TMPDIR is longer than that on its own.
+// tempHome is a fresh reeve data root with no run directory. On unix it lives
+// under /tmp rather than t.TempDir(): a socket path is capped at 104 bytes
+// on macOS, and the user's TMPDIR is longer than that on its own. Windows has
+// no /tmp and no path limit for a pipe.
 func tempHome(t *testing.T) string {
 	t.Helper()
+	if runtime.GOOS == "windows" {
+		return t.TempDir()
+	}
 	home, err := os.MkdirTemp("/tmp", "reeve-ctl-")
 	if err != nil {
 		t.Fatal(err)
