@@ -63,8 +63,15 @@ func newRootCmd(out io.Writer) *cobra.Command {
 	root.SetOut(out)
 	root.SetVersionTemplate("reeve {{.Version}}\n")
 	root.AddCommand(newServeCmd(), newProbeCmd(), newHelloCmd(), newListCmd(), newExecCmd(), newJobsCmd(), newJobCmd(), newApprovalsCmd(), newApproveCmd(), newAuditCmd(), newPolicyCmd(), newVersionCmd())
+	for _, add := range extraCommands {
+		root.AddCommand(add())
+	}
 	return root
 }
+
+// extraCommands are verbs registered from their own files through init,
+// so a file per verb stays a file per command (ARCHITECTURE section 4).
+var extraCommands []func() *cobra.Command
 
 // logger is the daemon's logger: JSON on stderr (ARCHITECTURE section 2), so
 // another machine's agent can read it.
