@@ -48,7 +48,7 @@ jobs:
           grep -q '"trimmed":true' card.json
           # (M2.4 done-when) A pre-approved command runs through the gates as a
           # real process: a process group on unix, a job object on Windows.
-          ./reeve-bin exec --home "$RUNNER_TEMP/reeve-home" --cwd home:// --timeoutSec 60 -- 'go version' < /dev/null | tee exec.txt
+          ./reeve-bin exec --home "$RUNNER_TEMP/reeve-home" --cwd home:// --timeout-sec 60 -- go version < /dev/null | tee exec.txt
           grep -q 'go version go' exec.txt && grep -q 'exit 0' exec.txt
           ./reeve-bin jobs --home "$RUNNER_TEMP/reeve-home" completed | grep -q 'completed'
           ./reeve-bin audit verify --home "$RUNNER_TEMP/reeve-home" | tee audit.txt

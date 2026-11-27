@@ -57,14 +57,19 @@ func listen(home string) (net.Listener, error) {
 }
 
 // takeOver clears the way for listen: nothing to do when no file exists, a
-// dead socket (or a stray file) is removed, and a socket someone answers on
-// is a running daemon.
+// dead socket is removed, a socket someone answers on is a running daemon,
+// and anything else at the path (a regular file, a directory) is not the
+// daemon's to remove.
 func takeOver(p string) error {
-	if _, err := os.Lstat(p); err != nil {
+	info, err := os.Lstat(p)
+	if err != nil {
 		if errors.Is(err, fs.ErrNotExist) {
 			return nil
 		}
 		return fmt.Errorf("control: %w", err)
+	}
+	if info.Mode()&os.ModeSocket == 0 {
+		return fmt.Errorf("control: %s exists and is not a socket", p)
 	}
 	c, err := net.DialTimeout("unix", p, 250*time.Millisecond)
 	if err == nil {

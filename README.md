@@ -140,7 +140,7 @@ The first deliverable is a demo: an agent running a job on another machine withi
 - [x] M2.2: audit hash chain (`audit/YYYY-MM-DD.jsonl`) and `reeve audit verify` that names the first broken line
 - [x] M2.3: the four gates in `internal/policy` (default deny; every denial names its rule) and `reeve policy explain`
 - [x] M2.4: exec plans (hash-bound, approval-bound) run without a shell as a killable tree; jobs, events and approvals in bbolt; `reeve exec / jobs / job / approvals / approve`
-- [ ] exec mode, policy engine, pairing and network identity
+- [ ] M2.5: pairing and network identity (RFC 9421 request signing, per-principal surface grants)
 - [ ] MCP face with tool schemas and annotations; one-line registration into Claude Code and Codex
 - [ ] delegate mode: Codex (app server over stdio) and Claude (CLI `stream-json` with an approval bridge, or ACP) adapters
 - [ ] Approval routing into the orchestrator's native permission prompt

@@ -43,10 +43,10 @@ smoke: build
 	./$(BINARY) hello --home $$H | tee hello.json; \
 	grep -q '"owner": true' hello.json && grep -q '"source": "control"' hello.json; \
 	curl -sS http://127.0.0.1:4747/v1/card | grep -q '"trimmed":true'; \
-	./$(BINARY) exec --home $$H --cwd home:// --timeoutSec 60 -- 'go version' < /dev/null | tee exec.txt; \
-	grep -q 'go version go' exec.txt && grep -q 'exit 0' exec.txt; \
+	./$(BINARY) exec --home $$H --cwd home:// --timeout-sec 60 -- go version < /dev/null | tee $$H/exec.txt; \
+	grep -q 'go version go' $$H/exec.txt && grep -q 'exit 0' $$H/exec.txt; \
 	./$(BINARY) audit verify --home $$H | grep -q 'chain intact'; \
 	echo "SMOKE OK"
 
 clean:
-	rm -f $(BINARY) hello.json exec.txt
+	rm -f $(BINARY) hello.json

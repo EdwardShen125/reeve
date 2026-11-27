@@ -2,6 +2,7 @@ package policy
 
 import (
 	"errors"
+	"slices"
 	"strings"
 	"testing"
 
@@ -79,6 +80,64 @@ func TestTheWorkingDirectoryMustBeUnderAnAllowedRoot(t *testing.T) {
 	mustDeny(t, e.Evaluate(owner, execPlan("go test", "/etc")), "repos.allow")
 	mustAllow(t, e.Evaluate(owner, execPlan("go test", "home://src/api/deep")))
 	mustAllow(t, e.Evaluate(owner, execPlan("go test", "~/src/api")))
+}
+
+// Gate 3, repos: traversal that climbs out of the home directory is never
+// under home://, whatever leading slashes it carries, and only ~ and ~/
+// name the home directory.
+func TestReposAllowIsNotBypassedByTraversal(t *testing.T) {
+	under := func(roots []string, cwd string) bool {
+		r := Rules{Repos: roots, CommandsAllow: []string{"go *"}, ExecApproval: "never"}
+		return New(r).Evaluate(owner, execPlan("go test", cwd)).Allowed
+	}
+	for _, cwd := range []string{"home://../../etc", "~/../..", "home://src/../..", "home:///../../../../etc", "~src"} {
+		if under([]string{"home://"}, cwd) {
+			t.Errorf("[home://] allows %s", cwd)
+		}
+	}
+	for _, cwd := range []string{"home://", "home://src", "~/src/api"} {
+		if !under([]string{"home://"}, cwd) {
+			t.Errorf("[home://] denies %s", cwd)
+		}
+	}
+	if !under([]string{"home://src2"}, "home://src/../src2") {
+		t.Error("[home://src2] denies home://src/../src2")
+	}
+}
+
+// Gate 3, repos: a pattern with no wildcard, or a literal followed by /*,
+// admits its own directory and what lies under it; a wildcard anywhere
+// else admits exactly what the glob matches, never the stem before it.
+func TestARootPatternAdmitsItsDirectoryOnlyWhenItIsALiteral(t *testing.T) {
+	under := func(root, cwd string) bool {
+		r := Rules{Repos: []string{root}, CommandsAllow: []string{"go *"}, ExecApproval: "never"}
+		return New(r).Evaluate(owner, execPlan("go test", cwd)).Allowed
+	}
+	for _, cwd := range []string{"home://src", "home://src/x", "home://src/x/y"} {
+		if !under("home://src", cwd) {
+			t.Errorf("[home://src] denies %s", cwd)
+		}
+	}
+	if under("home://src", "home://src2") {
+		t.Error("[home://src] allows home://src2")
+	}
+	if !under("home://src/*", "home://src") {
+		t.Error("[home://src/*] denies home://src")
+	}
+	if under("home://src/*", "home://src2") {
+		t.Error("[home://src/*] allows home://src2")
+	}
+	if !under("home://src/*", "home://src/a") {
+		t.Error("[home://src/*] denies home://src/a")
+	}
+	for _, cwd := range []string{"home://src/evil", "home://src/anything/deep", "home://src2/a/build"} {
+		if under("home://src/*/build", cwd) {
+			t.Errorf("[home://src/*/build] allows %s", cwd)
+		}
+	}
+	if !under("home://src/*/build", "home://src/a/build") {
+		t.Error("[home://src/*/build] denies home://src/a/build")
+	}
 }
 
 // Gate 3, commands: deny wins over allow, and a shell control character
@@ -165,6 +224,103 @@ func TestDelegateNeedsAnAllowedAgentAndRepo(t *testing.T) {
 	mustAllow(t, d)
 	if d.NeedsApproval {
 		t.Fatalf("delegate asks up front; approvals come from the agent's requests: %+v", d)
+	}
+}
+
+// Gate 3, environment: a key that redirects execution needs a human even
+// when the command is on the allow list, and under never it is a denial;
+// the decision names the rule and the key.
+func TestRedirectingEnvironmentKeysNeedAHuman(t *testing.T) {
+	want := []string{"PATH", "LD_PRELOAD", "LD_LIBRARY_PATH", "LD_AUDIT", "DYLD_INSERT_LIBRARIES", "DYLD_LIBRARY_PATH", "DYLD_FRAMEWORK_PATH", "GIT_SSH_COMMAND", "GIT_SSH", "SSH_ASKPASS", "NODE_OPTIONS", "GOFLAGS", "PYTHONPATH", "PYTHONSTARTUP", "RUBYOPT", "PERL5OPT", "PERL5LIB", "BASH_ENV", "ENV", "PROMPT_COMMAND"}
+	for _, k := range want {
+		if !slices.Contains(redirectKeys, k) {
+			t.Errorf("%s is not a redirecting key", k)
+		}
+	}
+	for _, mode := range []string{"on-risk", "always", "never"} {
+		for _, k := range redirectKeys {
+			r := rules()
+			r.ExecApproval = mode
+			p := execPlan("go test ./...", "home://src") // pre-approved by "go test*"
+			p.Exec.Env = map[string]string{"OTHER": "x", k: "/tmp/evil"}
+			d := New(r).Evaluate(owner, p)
+			if mode == "never" {
+				mustDeny(t, d, "env.redirect")
+				if !strings.Contains(d.Detail, k) {
+					t.Errorf("never with %s: detail %q lacks the key", k, d.Detail)
+				}
+				continue
+			}
+			mustAllow(t, d)
+			if !d.NeedsApproval || strings.Join(d.ApprovalKinds, ",") != "command" || d.Rule != "env.redirect" || !strings.Contains(d.Detail, k) {
+				t.Errorf("%s with %s: %+v", mode, k, d)
+			}
+		}
+	}
+	// Two offending keys: the first in the list is named.
+	p := execPlan("go test", "home://src")
+	p.Exec.Env = map[string]string{"PYTHONPATH": "/x", "PATH": "/x"}
+	if d := New(rules()).Evaluate(owner, p); !strings.Contains(d.Detail, "PATH") {
+		t.Errorf("first offending key not named: %+v", d)
+	}
+	// An ordinary key asks nothing.
+	p.Exec.Env = map[string]string{"GOPATH": "/x"}
+	if d := New(rules()).Evaluate(owner, p); d.NeedsApproval {
+		t.Errorf("an ordinary key asks: %+v", d)
+	}
+}
+
+// Gate 3, commands: a batch script runs through cmd.exe, so it is denied
+// like a shell control character unless the owner allows one by name.
+func TestBatchScriptsAreDeniedUnlessAllowedByName(t *testing.T) {
+	e := New(rules())
+	mustDeny(t, e.Evaluate(owner, execPlan("build.bat --release", "home://src")), "commands.shell")
+	mustDeny(t, e.Evaluate(owner, execPlan(`"C:\tools\BUILD.CMD" /c x`, "home://src")), "commands.shell")
+	if d := e.Evaluate(owner, execPlan("build.cmd", "home://src")); !strings.Contains(d.Detail, "cmd.exe") {
+		t.Errorf("detail %q does not say why", d.Detail)
+	}
+	mustAllow(t, e.Evaluate(owner, execPlan("go test x.bat", "home://src"))) // an argument is not the program
+	r := rules()
+	r.CommandsAllow = []string{"build.bat *"}
+	d := New(r).Evaluate(owner, execPlan("build.bat --release", "home://src"))
+	mustAllow(t, d)
+	if d.NeedsApproval {
+		t.Errorf("an allowed batch script still asks: %+v", d)
+	}
+}
+
+// Gate 3, durations: the decision carries the timeout the daemon enforces:
+// the plan's capped at maxSec, maxSec when the plan names none, and the
+// plan's own when there is no cap.
+func TestTheDecisionCarriesTheEffectiveTimeout(t *testing.T) {
+	timeout := func(maxSec, planSec int, delegate bool) Decision {
+		r := rules()
+		r.MaxSec = maxSec
+		p := execPlan("go test", "home://src")
+		if delegate {
+			p = wire.Plan{Op: "delegate", Delegate: &wire.DelegatePlan{Agent: "codex", Repo: "home://src/api"}, TimeoutSec: planSec}
+		} else {
+			p.Exec.TimeoutSec = planSec
+		}
+		d := New(r).Evaluate(owner, p)
+		mustAllow(t, d)
+		return d
+	}
+	for _, c := range []struct{ maxSec, planSec, want int }{
+		{3600, 600, 600}, {3600, 3600, 3600}, {3600, 0, 3600}, {60, 60, 60}, {0, 600, 600}, {0, 0, 0},
+	} {
+		if got := timeout(c.maxSec, c.planSec, false).TimeoutSec; got != c.want {
+			t.Errorf("exec: maxSec %d, plan %d: TimeoutSec %d, want %d", c.maxSec, c.planSec, got, c.want)
+		}
+	}
+	// Above the cap is still a denial, not a capped allowance.
+	r := rules()
+	r.MaxSec = 60
+	p := execPlan("go test", "home://src")
+	p.Exec.TimeoutSec = 600
+	mustDeny(t, New(r).Evaluate(owner, p), "durations.maxSec")
+	if got := timeout(3600, 0, true).TimeoutSec; got != 3600 {
+		t.Errorf("delegate with no timeout: TimeoutSec %d, want 3600", got)
 	}
 }
 

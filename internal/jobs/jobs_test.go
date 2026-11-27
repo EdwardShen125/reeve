@@ -1,10 +1,12 @@
 package jobs
 
 import (
+	"encoding/json"
 	"errors"
 	"os"
 	"path/filepath"
 	"runtime"
+	"strings"
 	"testing"
 	"time"
 
@@ -178,6 +180,201 @@ func TestAnApprovalIsPendingUntilDecidedOnce(t *testing.T) {
 	}
 }
 
+// A batch lands in one write: the seqs are contiguous and in order, every
+// event carries the batch's one timestamp, and the job's cursor and
+// updatedAt move once, not once per event.
+func TestAppendEventsWritesABatchAsOne(t *testing.T) {
+	now := time.Unix(100, 0).UTC()
+	s := open(t)
+	s.now = func() time.Time { return now }
+	if err := s.PutJob(job("j-1", "p-1")); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := s.AppendEvent("j-1", wire.EvJobPhase, nil); err != nil {
+		t.Fatal(err)
+	}
+	now = now.Add(time.Second)
+	lines := []string{"a", "b", "c"}
+	payloads := make([]any, len(lines))
+	for i, l := range lines {
+		payloads[i] = map[string]string{"line": l}
+	}
+	evs, err := s.AppendEvents("j-1", wire.EvLogLine, payloads...)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(evs) != 3 {
+		t.Fatalf("events %d, want 3", len(evs))
+	}
+	for i, e := range evs {
+		if e.Seq != uint64(i+2) || e.Kind != wire.EvLogLine || !e.TS.Equal(now) {
+			t.Fatalf("event %d: %+v", i, e)
+		}
+	}
+	j, _, _ := s.Job("j-1")
+	if j.LastSeq != 4 || !j.UpdatedAt.Equal(now) {
+		t.Fatalf("job cursor: seq %d updated %v, want 4 %v", j.LastSeq, j.UpdatedAt, now)
+	}
+	stored, err := s.Events("j-1", 1, 0)
+	if err != nil || len(stored) != 3 {
+		t.Fatalf("stored: %+v %v", stored, err)
+	}
+	for i, e := range stored {
+		var p struct {
+			Line string `json:"line"`
+		}
+		if err := json.Unmarshal(e.Payload, &p); err != nil {
+			t.Fatal(err)
+		}
+		if e.Seq != uint64(i+2) || p.Line != lines[i] {
+			t.Fatalf("stored event %d out of order: %+v %q", i, e, p.Line)
+		}
+	}
+}
+
+// Nothing to append is no write at all: the cursor and updatedAt stay put.
+func TestAppendEventsWithNothingIsANoOp(t *testing.T) {
+	s := open(t)
+	if err := s.PutJob(job("j-1", "p-1")); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := s.AppendEvent("j-1", wire.EvJobPhase, nil); err != nil {
+		t.Fatal(err)
+	}
+	before, _, _ := s.Job("j-1")
+	evs, err := s.AppendEvents("j-1", wire.EvLogLine)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(evs) != 0 {
+		t.Fatalf("events %+v, want none", evs)
+	}
+	if after, _, _ := s.Job("j-1"); after.LastSeq != before.LastSeq || !after.UpdatedAt.Equal(before.UpdatedAt) {
+		t.Fatalf("an empty batch moved the job: %+v -> %+v", before, after)
+	}
+}
+
+// A batch is all or nothing: one payload that cannot be encoded fails the
+// call before anything is written, and an unknown job is ErrNotFound.
+func TestAppendEventsWritesAllOrNothing(t *testing.T) {
+	s := open(t)
+	if err := s.PutJob(job("j-1", "p-1")); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := s.AppendEvents("j-1", wire.EvLogLine, "ok", make(chan int)); err == nil || !strings.Contains(err.Error(), "payload") {
+		t.Fatalf("an unencodable payload was accepted: %v", err)
+	}
+	if j, _, _ := s.Job("j-1"); j.LastSeq != 0 {
+		t.Fatalf("half a batch landed: seq %d", j.LastSeq)
+	}
+	if _, err := s.AppendEvents("j-9", wire.EvLogLine, "x"); !errors.Is(err, ErrNotFound) {
+		t.Fatalf("a batch on an unknown job: %v", err)
+	}
+}
+
+// A daemon that dies leaves jobs non-terminal with approvals nobody will
+// answer. Reopening fails them with one job.phase event each and cancels
+// what was pending; a job already terminal is not touched, and a second
+// pass changes nothing.
+func TestReopenFailsTheJobsADeadDaemonLeftRunning(t *testing.T) {
+	home := t.TempDir()
+	s, err := Open(home)
+	if err != nil {
+		t.Fatal(err)
+	}
+	old := time.Unix(100, 0).UTC()
+	s.now = func() time.Time { return old }
+	running := job("j-1", "p-1")
+	running.State = wire.JobWorking
+	if err := s.PutJob(running); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := s.AppendEvent("j-1", wire.EvJobPhase, nil); err != nil {
+		t.Fatal(err)
+	}
+	decided := wire.ApprovalRequest{RequestID: "q-0", Kind: "command", Title: "go test"}
+	if err := s.PutApproval("j-1", decided); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.DecideApproval("j-1", "q-0", wire.ApprovalOutcome{Outcome: wire.ApprovalSelected, OptionID: "allow-once"}); err != nil {
+		t.Fatal(err)
+	}
+	pending := wire.ApprovalRequest{RequestID: "q-1", Kind: "command", Title: "rm -rf"}
+	if err := s.PutApproval("j-1", pending); err != nil {
+		t.Fatal(err)
+	}
+	done := job("j-2", "p-1")
+	done.State, done.LastSeq = wire.JobCompleted, 7
+	if err := s.PutJob(done); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.Close(); err != nil {
+		t.Fatal(err)
+	}
+
+	before := time.Now()
+	s, err = Open(home)
+	if err != nil {
+		t.Fatalf("reopen over a crashed daemon's store: %v", err)
+	}
+	defer s.Close()
+
+	j, ok, err := s.Job("j-1")
+	if err != nil || !ok {
+		t.Fatalf("job: ok=%v err=%v", ok, err)
+	}
+	if j.State != wire.JobFailed {
+		t.Fatalf("state %q, want failed", j.State)
+	}
+	if j.UpdatedAt.Before(before) || j.UpdatedAt.After(time.Now()) {
+		t.Fatalf("updatedAt %v was not stamped at reopen (around %v)", j.UpdatedAt, before)
+	}
+	evs, err := s.Events("j-1", 1, 0)
+	if err != nil || len(evs) != 2 || evs[0].Kind != wire.EvJobPhase {
+		t.Fatalf("events after the crash: %+v %v", evs, err)
+	}
+	var p PhasePayload
+	if evs[0].Kind != wire.EvJobPhase || json.Unmarshal(evs[0].Payload, &p) != nil {
+		t.Fatalf("reconcile event: %+v", evs[0])
+	}
+	if p.Phase != wire.JobFailed || p.Reason != "daemon restarted" {
+		t.Fatalf("reconcile payload: %+v", p)
+	}
+	a, ok, err := s.Approval("j-1", "q-1")
+	if err != nil || !ok || !a.Decided() || a.Outcome.Outcome != wire.ApprovalCancelled || a.ResolvedAt.IsZero() {
+		t.Fatalf("pending approval after reopen: ok=%v %+v %v", ok, a, err)
+	}
+	if a, _, _ = s.Approval("j-1", "q-0"); a.Outcome.Outcome != wire.ApprovalSelected {
+		t.Fatalf("a decided approval was rewritten: %+v", a)
+	}
+	if list, err := s.Approvals(""); err != nil || len(list) != 0 {
+		t.Fatalf("still pending after reopen: %+v %v", list, err)
+	}
+	// The cancellation is in the job's event log too, where a client that
+	// was waiting for a decision reads it.
+	if evs, err = s.Events("j-1", 0, 0); err != nil || len(evs) != 3 || evs[2].Kind != wire.EvApprovalResolved {
+		t.Fatalf("events after reopen: %+v %v", evs, err)
+	}
+	var rp struct {
+		RequestID string               `json:"requestId"`
+		Outcome   wire.ApprovalOutcome `json:"outcome"`
+		Kind      string               `json:"kind"`
+	}
+	if err := json.Unmarshal(evs[2].Payload, &rp); err != nil || rp.RequestID != "q-1" || rp.Outcome.Outcome != wire.ApprovalCancelled || rp.Kind != "command" {
+		t.Fatalf("resolved event: %+v %v", rp, err)
+	}
+	j2, _, _ := s.Job("j-2")
+	if j2.State != wire.JobCompleted || j2.LastSeq != 7 || !j2.UpdatedAt.IsZero() {
+		t.Fatalf("a terminal job was touched: %+v", j2)
+	}
+	if err := s.Reconcile("daemon restarted"); err != nil {
+		t.Fatal(err)
+	}
+	if j, _, _ = s.Job("j-1"); j.LastSeq != 3 {
+		t.Fatalf("a second pass appended again: seq %d", j.LastSeq)
+	}
+}
+
 // What is on disk survives a reopen.
 func TestTheStoreSurvivesAReopen(t *testing.T) {
 	home := t.TempDir()
@@ -188,7 +385,9 @@ func TestTheStoreSurvivesAReopen(t *testing.T) {
 	if err := s.PutPlan(plan("p-1", "go test")); err != nil {
 		t.Fatal(err)
 	}
-	if err := s.PutJob(job("j-1", "p-1")); err != nil {
+	j := job("j-1", "p-1")
+	j.State = wire.JobCompleted
+	if err := s.PutJob(j); err != nil {
 		t.Fatal(err)
 	}
 	if _, err := s.AppendEvent("j-1", wire.EvJobPhase, nil); err != nil {
@@ -203,7 +402,7 @@ func TestTheStoreSurvivesAReopen(t *testing.T) {
 	if p, ok, _ := s.Plan("p-1"); !ok || p.Plan.Exec.Cmd != "go test" {
 		t.Fatalf("plan after reopen: %+v", p)
 	}
-	if j, ok, _ := s.Job("j-1"); !ok || j.LastSeq != 1 {
+	if j, ok, _ := s.Job("j-1"); !ok || j.State != wire.JobCompleted || j.LastSeq != 1 {
 		t.Fatalf("job after reopen: %+v", j)
 	}
 }

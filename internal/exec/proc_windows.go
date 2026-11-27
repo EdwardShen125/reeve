@@ -5,6 +5,7 @@ package exec
 import (
 	"fmt"
 	"os/exec"
+	"syscall"
 	"unsafe"
 
 	"golang.org/x/sys/windows"
@@ -23,6 +24,9 @@ type killer struct {
 }
 
 func prepare(cmd *exec.Cmd) (*killer, error) {
+	// No console window flashes for a child started from a terminal-less
+	// daemon (ARCHITECTURE section 7).
+	cmd.SysProcAttr = &syscall.SysProcAttr{HideWindow: true}
 	return &killer{cmd: cmd}, nil
 }
 

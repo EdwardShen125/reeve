@@ -1,6 +1,7 @@
 package audit
 
 import (
+	"encoding/json"
 	"errors"
 	"os"
 	"path/filepath"
@@ -123,7 +124,7 @@ func TestWriterResumesFromTheLastRow(t *testing.T) {
 }
 
 // A writer never extends a chain whose last row does not verify: the chain
-// is refused, not silently restarted.
+// is refused, not silently restarted, and the line is named.
 func TestWriterRefusesACorruptTail(t *testing.T) {
 	home := t.TempDir()
 	c := &clock{now: day(27)}
@@ -137,8 +138,120 @@ func TestWriterRefusesACorruptTail(t *testing.T) {
 	if err := os.WriteFile(file, []byte(strings.Replace(string(data), "allowed", "allowdd", 1)), 0o600); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := Open(home, "ed19:9c1a7f04", c.Now); err == nil || !strings.Contains(err.Error(), "does not verify") {
+	_, err := Open(home, "ed19:9c1a7f04", c.Now)
+	var br *Broken
+	if !errors.As(err, &br) || br.Line != 1 || br.Why != "hash does not match the row" {
 		t.Fatalf("a corrupt tail was extended: %v", err)
+	}
+}
+
+// rehash rewrites a line's detail and recomputes its hash, so the row is
+// self-consistent: only the row after it, which still carries the old hash
+// as prev, can tell.
+func rehash(t *testing.T, line, detail string) string {
+	t.Helper()
+	var m map[string]json.RawMessage
+	if err := json.Unmarshal([]byte(line), &m); err != nil {
+		t.Fatal(err)
+	}
+	d, err := json.Marshal(detail)
+	if err != nil {
+		t.Fatal(err)
+	}
+	m["detail"] = d
+	delete(m, "hash")
+	body, err := json.Marshal(m)
+	if err != nil {
+		t.Fatal(err)
+	}
+	h, err := hashOf(body)
+	if err != nil {
+		t.Fatal(err)
+	}
+	m["hash"], _ = json.Marshal(h)
+	out, err := json.Marshal(m)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return string(out)
+}
+
+// Open verifies the whole chain, not only the tail's own hash. In every case
+// below the last row still hashes to its content, so a check of the tail
+// alone would resume from it; the break is in the link behind it.
+func TestOpenRefusesABrokenChainBehindAnIntactTail(t *testing.T) {
+	cases := []struct {
+		name string
+		// tamper rewrites the lines of a three-row chain.
+		tamper func(t *testing.T, lines []string) []string
+		line   int
+	}{
+		{"re-hashed row before the tail", func(t *testing.T, lines []string) []string {
+			lines[1] = rehash(t, lines[1], "edited")
+			return lines
+		}, 3},
+		{"removed second-to-last row", func(t *testing.T, lines []string) []string {
+			return append(append([]string{}, lines[0]), lines[2])
+		}, 2},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			home := t.TempDir()
+			c := &clock{now: day(27)}
+			w := open(t, home, c)
+			for _, d := range []string{"one", "two", "three"} {
+				if _, err := w.Append(Row{Kind: "decision", Outcome: "allowed", Principal: "local", Detail: d}); err != nil {
+					t.Fatal(err)
+				}
+			}
+			_ = w.Close()
+			file := filepath.Join(home, "audit", "2026-11-27.jsonl")
+			data, err := os.ReadFile(file)
+			if err != nil {
+				t.Fatal(err)
+			}
+			lines := tc.tamper(t, strings.Split(strings.TrimSpace(string(data)), "\n"))
+			if err := os.WriteFile(file, []byte(strings.Join(lines, "\n")+"\n"), 0o600); err != nil {
+				t.Fatal(err)
+			}
+			tail := lines[len(lines)-1]
+			r, err := parseLine([]byte(tail))
+			if err != nil {
+				t.Fatal(err)
+			}
+			if h, err := hashOf([]byte(tail)); err != nil || h != r.Hash {
+				t.Fatalf("test setup: the tail's own hash does not match (%v)", err)
+			}
+
+			_, err = Open(home, "ed19:9c1a7f04", c.Now)
+			var br *Broken
+			if !errors.As(err, &br) {
+				t.Fatalf("Open resumed a broken chain: %v", err)
+			}
+			if br.File != "audit/2026-11-27.jsonl" || br.Line != tc.line || !strings.Contains(br.Why, "prev") {
+				t.Fatalf("broken: %+v", *br)
+			}
+		})
+	}
+}
+
+// An empty log, or none at all, is not a broken one.
+func TestOpenAcceptsAnEmptyLog(t *testing.T) {
+	home := t.TempDir()
+	c := &clock{now: day(27)}
+	if err := os.MkdirAll(filepath.Join(home, "audit"), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(home, "audit", "2026-11-27.jsonl"), nil, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	w := open(t, home, c)
+	r, err := w.Append(Row{Kind: "decision", Outcome: "allowed", Principal: "local"})
+	if err != nil || r.Seq != 1 || r.Prev != Genesis {
+		t.Fatalf("first row after an empty log: %+v %v", r, err)
+	}
+	if _, err := Verify(home); err != nil {
+		t.Fatal(err)
 	}
 }
 

@@ -48,4 +48,14 @@ func TestPolicyExplainEvaluatesAPlanAgainstTheConfiguredRules(t *testing.T) {
 	if err == nil || !strings.Contains(err.Error(), "policy denied: repos.allow") || !strings.Contains(err.Error(), "home://private") {
 		t.Fatalf("a root outside the allow list is not explained as denied: %v", err)
 	}
+
+	// The plan's timeout is --timeout-sec, and it is the plan's.
+	out, err = runRoot(t, "policy", "explain", "--home", home, "--cmd", "go test ./...", "--cwd", "home://src/api", "--timeout-sec", "600")
+	if err != nil || !strings.Contains(out, "allowed") {
+		t.Fatalf("--timeout-sec: %v\n%s", err, out)
+	}
+	_, err = runRoot(t, "policy", "explain", "--home", home, "--cmd", "go test", "--timeoutSec", "600")
+	if err == nil || !strings.Contains(err.Error(), "unknown flag: --timeoutSec") {
+		t.Fatalf("the old spelling still parses: %v", err)
+	}
 }

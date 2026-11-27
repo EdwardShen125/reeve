@@ -1,7 +1,9 @@
-// Package daemon is the node's long-running process. In M0/M1 it answers
-// reeve.hello, reeve.describe and reeve.fleet, serves the card in the caller's
-// tier, re-probes itself on the TTL cadence, and publishes the well-known
-// document. Everything else arrives with its milestone.
+// Package daemon is the node's long-running process. It answers reeve.hello,
+// reeve.describe and reeve.fleet, serves the card in the caller's tier,
+// re-probes itself on the TTL cadence, publishes the well-known document and,
+// over the control endpoint only, runs exec plans as jobs (reeve.exec.*,
+// reeve.jobs.*, reeve.approvals.*) behind the policy gates, recording every
+// decision in the audit chain. Everything else arrives with its milestone.
 package daemon
 
 import (
@@ -44,7 +46,7 @@ type Options struct {
 	// Card is the starting card; SetCard signs it when a key is present.
 	Card wire.Card
 	// Probe produces a fresh unsigned card for this machine. With a positive
-	// RefreshInterval, Run calls it on that cadence; a failed or cancelled
+	// RefreshInterval, Run calls it on that cadence; a failed or canceled
 	// probe keeps the last card.
 	Probe           func(ctx context.Context) (wire.Card, error)
 	RefreshInterval time.Duration
@@ -146,9 +148,16 @@ func NewHTTPServer(h http.Handler) *http.Server {
 }
 
 // SetCard is the one way a card enters the server, so a card is signed exactly
-// once, here, when a key is present.
+// once, here, when a key is present. It is also where an unsigned card stops
+// describing the probe and starts describing this daemon: policy.exec is
+// true exactly when a job store and a runner are wired in, whatever the
+// probe said, set before the signature covers it. A signed card is served
+// as it came; editing it would void its signature.
 func (s *Server) SetCard(c wire.Card) {
-	if c.Sig == nil && s.opt.Key != nil {
+	if c.Sig == nil {
+		c.Policy.Exec = s.opt.Jobs != nil && s.opt.Runner != nil
+	}
+	if s.opt.Key != nil {
 		signed, err := card.Sign(c, s.opt.Key)
 		if err != nil {
 			s.log.Error("sign card", "err", err.Error())
@@ -196,7 +205,7 @@ func peerView(p wire.Principal, c wire.Card) wire.Card {
 }
 
 // Run re-probes this machine on the refresh cadence until ctx ends. A failed
-// probe, a cancelled one included, keeps the last card; staleness is left to
+// probe, a canceled one included, keeps the last card; staleness is left to
 // the card's own expiry.
 func (s *Server) Run(ctx context.Context) error {
 	interval := s.opt.RefreshInterval

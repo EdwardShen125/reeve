@@ -295,14 +295,14 @@ Internal: proxy to daemon, daemon to daemon. Orchestrators never see this table;
 | `reeve.describe` | `target?`, `includeStale?` | Card |
 | `reeve.fleet` | `filter?`, `depth?` (default 1; above 1 is `-32602`) | Card[] (depth 1 max) |
 | `reeve.place` | `filter`, `limit?` | `{targets:[{card, reason}]}` |
-| `reeve.exec.prepare` | `target, cmd, cwd, env?, timeoutSec?, stdin?, egress?` | Plan |
+| `reeve.exec.prepare` | `target, cmd, cwd, env?, timeoutSec?, stdin?, egress?` | Plan; a `target` that is another node is `-32003 target_unavailable` |
 | `reeve.exec.run` | `planId` | Job |
 | `reeve.delegate` | `target, task, agent?, profile?, repo?, sync?, sessionId?, timeoutSec?` | Job; `agent` defaults to `policy.delegate.default` |
 | `reeve.jobs.get` | `jobId` | Job |
-| `reeve.jobs.list` | `state?`, `limit?` | Job summary[] |
+| `reeve.jobs.list` | `state?`, `limit?` | Job[] (a summary projection arrives with delegate) |
 | `reeve.jobs.cancel` | `jobId` | Job |
 | `reeve.jobs.events` | `jobId, cursor, limit?, waitMs?` | `{events, nextCursor, state}` |
-| `reeve.approvals.list` | `jobId?` | Approval request[] |
+| `reeve.approvals.list` | `jobId?` | `{jobId, request, decided, outcome?}[]` |
 | `reeve.approvals.decide` | `jobId, requestId, outcome` | Job |
 | `reeve.transfer.manifest` | `target, manifest` | `{txId, uploadBase, needsConfirm}` |
 | `reeve.transfer.status` | `txId` | `{received: [...], missing: [...]}` |
@@ -330,8 +330,11 @@ Rules:
 - `place` with an explicit `target` skips the filter but still passes the policy gates.
 - `jobs.events` answers at once when the job is terminal, whether or not `waitMs` has elapsed: nothing more will arrive. While the job runs, it waits for an event or `waitMs`.
 - `approvals.decide` validates the outcome before anything else: an option that was not offered is `-32010` even on a request that was decided already, and a decided request cannot be decided twice (`-32602`).
-- `jobs.events` answers at once when the job is terminal, whether or not `waitMs` has elapsed: nothing more will arrive. While the job runs, it waits for an event or `waitMs`.
-- `approvals.decide` validates the outcome before anything else: an option that was not offered is `-32010` even on a request that was decided already, and a decided request cannot be decided twice (`-32602`).
+- `exec.run` re-evaluates the policy against the symlink-resolved `cwd` before the process starts, under the rules in force now: a rule that changed since `prepare`, or a directory whose `..` or symlinks leave the allowed root, ends the job `rejected` with `policy_denied` and the rule.
+- A job that waits for an approval is `auth-required`; cancelling it then ends the job `canceled`, and every pending request is recorded as `cancelled` with an `approval.resolved` event. A daemon that dies fails its non-terminal jobs at the next start (`daemon restarted`), with the same events.
+- The approval request's `subject` echoes the whole exec plan (command, cwd, env, stdin, timeout, egress): the human approves exactly what the plan hash binds.
+- `jobs.events` `cursor` and `nextCursor` are JSON numbers (the event `seq`); `waitMs` is capped at 30 000, and one answer carries at most 500 events and about half of `MaxBody`: a client reads a long log with the cursor.
+- An output line longer than 64 KiB arrives as several `log.line` events, and lines are written in batches, so a terminal `job.phase` is never followed by late lines. For an exec job the terminal `job.phase` payload is `{phase, reason?, exitCode?, durationMs?, stdoutTail?, stderrTail?}`, the tails being the last 4 KiB of each stream (the 1 MiB tails and the full streams are in the job's artifact files); `payload.summary` arrives with the job summary (M6).
 - `jobs.events` with `waitMs` long-polls up to that many milliseconds for new events; it is how `job_events` implements waiting without a stream.
 
 ## 8. Flows
@@ -562,12 +565,16 @@ All three map to `approval.requested{kind: command | file-write | egress, option
 | SSE heartbeat | 15 s | no |
 | approval window | 10 min | yes; raise it when the human may be away, since the orchestrator's own UI is the only approval path |
 | exec approval | `on-risk`: a `commands.allow` match is the owner's pre-approval, anything else asks; `always` asks for every command; `never` runs only `commands.allow` and asks for nothing. `egress: ask` asks on its own, whatever exec approval says | yes |
-| policy lists | empty allows nothing. A `repos.allow` pattern also allows the directory it descends from (`home://src/*` allows `home://src`), traversal is resolved before matching, and a command containing a shell control character (`;`, `|`, `&`, backtick, `$`, `<`, `>`, newline) is denied unless a `commands.allow` pattern containing that same character matches it | yes |
+| policy lists | empty allows nothing. A `repos.allow` pattern of the form `<literal>/*` also allows the directory it descends from (`home://src/*` allows `home://src`; `home://src/*/build` allows only what matches), `home://` and `~` name the user's home (`~src` is not a home form), traversal is resolved before matching and a cwd that climbs out of the home or, through a symlink, out of its allowed root is denied at `prepare` and again at `run` against the resolved path, and a command containing a shell control character (`;`, `|`, `&`, backtick, `$`, `<`, `>`, newline) is denied unless a `commands.allow` pattern containing that same character matches it | yes |
+| environment that redirects execution | a plan whose `env` sets `PATH`, `LD_PRELOAD`, `LD_LIBRARY_PATH`, `LD_AUDIT`, `DYLD_INSERT_LIBRARIES`, `DYLD_LIBRARY_PATH`, `DYLD_FRAMEWORK_PATH`, `GIT_SSH_COMMAND`, `GIT_SSH`, `SSH_ASKPASS`, `NODE_OPTIONS`, `GOFLAGS`, `PYTHONPATH`, `PYTHONSTARTUP`, `RUBYOPT`, `PERL5OPT`, `PERL5LIB`, `BASH_ENV`, `ENV` or `PROMPT_COMMAND` needs approval whatever `commands.allow` says (rule `env.redirect`); under `execApproval: never` it is denied | yes |
+| batch scripts | a program ending in `.bat` or `.cmd` runs through `cmd.exe`, so it is denied (`commands.shell`) unless a `commands.allow` pattern names one | yes |
+| duration cap | `durations.maxSec` caps every plan, including one with no `timeoutSec`, for which it is the timeout | yes |
 | profile verify call | one model request, 60 s cap | no |
 | signature nonce and clock window | 5 min | no |
 | pending pairing expiry | 1 h | yes |
 | artifact and worktree retention | 7 days | yes |
-| single event | 64 KiB | no |
+| single event | 64 KiB; an output line longer than that arrives as several `log.line` events | no |
+| events per `jobs.events` answer | 500 events and about 512 KiB (half of `MaxBody`); the rest is the next page | no |
 | stdout tail kept inline | 1 MiB | yes |
 | inline artifact in `resources/read` | 1 MiB | no |
 | chunk size | 4 MiB | no |
@@ -600,7 +607,7 @@ A server MUST:
 - roll a profile back when its verify call fails and keep the previous profile on the card;
 - verify an RFC 9421 signature with a fresh nonce and a matching `Content-Digest` on every request from a paired principal, and treat a reused nonce as `principal_unknown`;
 - deliver a pairing token only sealed to the requesting node's encryption key, never in the clear and never in a log;
-- write audit rows as a hash chain, `hash = sha256(JCS(row with prev))` with `prev` the previous row's hash, and make `reeve audit verify` fail on any edited, removed or reordered row;
+- write audit rows as a hash chain, `hash = sha256(JCS(row with prev))` with `prev` the previous row's hash, serialize appends so concurrent requests cannot interleave rows, refuse to open a chain that does not verify, and make `reeve audit verify` fail on any edited, removed or reordered row;
 - verify the release manifest signature and the asset sha256 before swapping a binary, keep `reeve.prev`, and keep the previous binary running on any failure;
 - ignore event kinds it does not know;
 - listen on loopback by default, and refuse a non-loopback plaintext listener unless the network is marked trusted or encrypted by an overlay.

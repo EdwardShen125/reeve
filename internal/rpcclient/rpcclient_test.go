@@ -117,6 +117,28 @@ func TestAnRPCErrorIsReturnedAsTheWireError(t *testing.T) {
 	}
 }
 
+// An answer larger than wire.MaxBody is named, not reported as a truncated
+// JSON: the daemon bounds its pages, so this means a peer that is not one.
+func TestAnAnswerOverMaxBodyIsNamed(t *testing.T) {
+	h := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Reeve-Protocol-Version", wire.ProtocolVersion)
+		w.Header().Set("Content-Type", "application/json")
+		w.Write([]byte(`{"jsonrpc":"2.0","id":"reeve.describe","result":"`))
+		w.Write([]byte(strings.Repeat("x", int(wire.MaxBody)+16)))
+		_, _ = w.Write([]byte(`"}`))
+	})
+	ts := httptest.NewServer(h)
+	defer ts.Close()
+	c, err := New(ts.URL)
+	if err != nil {
+		t.Fatal(err)
+	}
+	err = c.Call(context.Background(), "reeve.describe", nil, nil)
+	if err == nil || !strings.Contains(err.Error(), "exceeds MaxBody") {
+		t.Fatalf("got %v", err)
+	}
+}
+
 // Every answer carries the protocol version header; an answer without it
 // is not a reeve daemon and must not be read as one.
 func TestAnAnswerWithoutTheProtocolHeaderIsRefused(t *testing.T) {

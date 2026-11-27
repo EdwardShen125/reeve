@@ -57,12 +57,18 @@ func New(r Rules) *Engine { return &Engine{r: r} }
 type Decision struct {
 	Allowed bool
 	// Rule is the rule that denied, e.g. "repos.allow": what the owner edits.
+	// On an allowed plan that needs approval, it is the rule that asks.
 	Rule string
 	// Detail says what was wrong in terms of the plan.
-	Detail        string
+	Detail string
+	// NeedsApproval says a human must approve before the plan runs.
 	NeedsApproval bool
 	// ApprovalKinds names what a human approves: "command", "egress".
 	ApprovalKinds []string
+	// TimeoutSec is the timeout the daemon enforces on an allowed plan: the
+	// plan's own, capped at durations.maxSec, which also bounds a plan that
+	// names none. 0 = neither the plan nor the policy sets one.
+	TimeoutSec int
 }
 
 func deny(rule, format string, args ...any) Decision {
@@ -94,14 +100,30 @@ func (e *Engine) Evaluate(p wire.Principal, plan wire.Plan) Decision {
 	default:
 		return deny("surface", "%q is not an operation this node offers", plan.Op)
 	}
-	if timeout := planTimeout(plan); e.r.MaxSec > 0 && timeout > e.r.MaxSec {
+	timeout := planTimeout(plan)
+	if e.r.MaxSec > 0 && timeout > e.r.MaxSec {
 		return deny("durations.maxSec", "timeoutSec %d exceeds policy.durations.maxSec %d", timeout, e.r.MaxSec)
 	}
 	// Gate 3 and 4, on the operation.
+	var d Decision
 	if plan.Op == "exec" {
-		return e.exec(plan.Exec)
+		d = e.exec(plan.Exec)
+	} else {
+		d = e.delegate(plan.Delegate)
 	}
-	return e.delegate(plan.Delegate)
+	if d.Allowed {
+		d.TimeoutSec = e.timeoutCap(timeout)
+	}
+	return d
+}
+
+// timeoutCap is the timeout the daemon enforces: the plan's own, unless
+// durations.maxSec is lower or the plan names none.
+func (e *Engine) timeoutCap(planSec int) int {
+	if e.r.MaxSec > 0 && (planSec == 0 || planSec > e.r.MaxSec) {
+		return e.r.MaxSec
+	}
+	return planSec
 }
 
 func (e *Engine) exec(x *wire.ExecPlan) Decision {
@@ -121,6 +143,9 @@ func (e *Engine) exec(x *wire.ExecPlan) Decision {
 	if c := shellControl(x.Cmd); c != "" && !matchWith(x.Cmd, e.r.CommandsAllow, c) {
 		return deny("commands.shell", "the command contains %q, a shell control character; allow this exact shape in policy.commands.allow or run the steps as separate commands", c)
 	}
+	if p := program(x.Cmd); isBatch(p) && !allowsBatch(e.r.CommandsAllow) {
+		return deny("commands.shell", "%s is a batch script, which cmd.exe runs with its own parsing of the whole line; allow it by name in policy.commands.allow if the owner wants it", p)
+	}
 	d := Decision{Allowed: true}
 	switch e.r.Egress {
 	case "deny":
@@ -133,16 +158,27 @@ func (e *Engine) exec(x *wire.ExecPlan) Decision {
 		}
 	}
 	preApproved := matchAny(x.Cmd, e.r.CommandsAllow) != ""
+	redirect := redirectKey(x.Env)
+	if redirect != "" && e.r.ExecApproval == "never" {
+		return deny("env.redirect", "policy.execApproval is never, so no plan may set %s, which redirects what the command runs or loads", redirect)
+	}
+	needsCommand := redirect != ""
 	switch e.r.ExecApproval {
 	case "always":
-		d.ApprovalKinds = append([]string{KindCommand}, d.ApprovalKinds...)
+		needsCommand = true
 	case "never":
 		if !preApproved {
 			return deny("commands.allow", "policy.execApproval is never, so only policy.commands.allow runs; %q is not in it", x.Cmd)
 		}
 	default: // on-risk
 		if !preApproved {
-			d.ApprovalKinds = append([]string{KindCommand}, d.ApprovalKinds...)
+			needsCommand = true
+		}
+	}
+	if needsCommand {
+		d.ApprovalKinds = append([]string{KindCommand}, d.ApprovalKinds...)
+		if redirect != "" {
+			d.Rule, d.Detail = "env.redirect", fmt.Sprintf("the plan sets %s, which redirects what the command runs or loads; a human approves that", redirect)
 		}
 	}
 	d.NeedsApproval = len(d.ApprovalKinds) > 0
@@ -171,6 +207,84 @@ func shellControl(cmd string) string {
 	const controls = "\n;|&`$<>"
 	if i := strings.IndexAny(cmd, controls); i >= 0 {
 		return cmd[i : i+1]
+	}
+	return ""
+}
+
+// program is the first word of a command, without the quotes that keep it
+// together: what the runner would execute.
+func program(cmd string) string {
+	s := strings.TrimLeft(cmd, " 	")
+	if s == "" {
+		return ""
+	}
+	if q := s[0]; q == '"' || q == '\'' {
+		if i := strings.IndexByte(s[1:], q); i >= 0 {
+			return s[1 : 1+i]
+		}
+		return s[1:]
+	}
+	if i := strings.IndexAny(s, " 	"); i >= 0 {
+		return s[:i]
+	}
+	return s
+}
+
+// isBatch reports whether a program is a batch script, which cmd.exe
+// runs, parsing the whole command line again on its own rules.
+func isBatch(prog string) bool {
+	return strings.HasSuffix(strings.ToLower(prog), ".bat") || strings.HasSuffix(strings.ToLower(prog), ".cmd")
+}
+
+// allowsBatch reports whether an allow pattern names a batch script: the
+// owner allowed that one on purpose, so the normal rules apply to it.
+func allowsBatch(patterns []string) bool {
+	for _, p := range patterns {
+		if isBatch(program(p)) {
+			return true
+		}
+	}
+	return false
+}
+
+// redirectKeys are environment keys that change what a command runs or
+// loads: the dynamic loader, an interpreter's startup files, the ssh a
+// git uses. A plan that sets one needs a human even when its command is
+// on the allow list. PATH is first: it is the one to name when several
+// are set.
+var redirectKeys = []string{
+	"PATH",
+	"LD_PRELOAD",
+	"LD_LIBRARY_PATH",
+	"LD_AUDIT",
+	"DYLD_INSERT_LIBRARIES",
+	"DYLD_LIBRARY_PATH",
+	"DYLD_FRAMEWORK_PATH",
+	"GIT_SSH_COMMAND",
+	"GIT_SSH",
+	"SSH_ASKPASS",
+	"NODE_OPTIONS",
+	"GOFLAGS",
+	"PYTHONPATH",
+	"PYTHONSTARTUP",
+	"RUBYOPT",
+	"PERL5OPT",
+	"PERL5LIB",
+	"BASH_ENV",
+	"ENV",
+	"PROMPT_COMMAND",
+}
+
+// redirectKey returns the first key in the plan's environment that
+// redirects execution, in redirectKeys order, or "". Windows environment
+// names are case-insensitive, so there the comparison is too.
+func redirectKey(env map[string]string) string {
+	for _, k := range redirectKeys {
+		for name := range env {
+			if name == k || (runtime.GOOS == "windows" && strings.EqualFold(name, k)) {
+				return k
+			}
+		}
 	}
 	return ""
 }
@@ -230,15 +344,17 @@ func underAnyRoot(p string, roots []string) bool {
 	}
 }
 
-// underPattern: cur matches the glob, or cur is the pattern's literal stem
-// (the part before its first wildcard) or lies under it.
+// underPattern: cur matches the glob; or, when the pattern is a literal
+// (with no wildcard, or exactly a literal followed by /*), cur is that
+// literal or lies under it. Any other pattern admits only what its glob
+// matches: the part before its first wildcard is not a root.
 func underPattern(cur, pattern string) bool {
 	if glob(pattern, cur) {
 		return true
 	}
-	stem := pattern
-	if i := strings.IndexAny(pattern, "*?"); i >= 0 {
-		stem = pattern[:i]
+	stem := strings.TrimSuffix(pattern, "/*")
+	if strings.ContainsAny(stem, "*?") {
+		return false
 	}
 	stem = strings.TrimRight(stem, "/")
 	if stem == "" || stem == cur {
@@ -247,25 +363,33 @@ func underPattern(cur, pattern string) bool {
 	return strings.HasPrefix(cur, stem+"/")
 }
 
+// slashPath is the form paths are matched in: forward slashes, ~ as
+// home://, traversal resolved. A path that climbs out of its root comes
+// back as "/" plus the cleaned tail, which no home-relative and no
+// absolute pattern matches: path.Clean would otherwise clamp it at the
+// root and home://../../etc would read as home://etc.
 func slashPath(p string) string {
 	p = strings.ReplaceAll(p, "\\", "/")
 	switch {
 	case strings.HasPrefix(p, "home://"):
-		p = "home://" + p[len("home://"):]
-	case strings.HasPrefix(p, "~"):
-		p = "home://" + strings.TrimPrefix(strings.TrimPrefix(p, "~"), "/")
+	case p == "~" || strings.HasPrefix(p, "~/"):
+		// Only ~ and ~/ name the home directory; ~src is a plain name.
+		p = "home://" + strings.TrimPrefix(p[1:], "/")
 	}
 	// path.Clean would collapse home:// to home:, so clean the tail only.
 	scheme := ""
 	if i := strings.Index(p, "://"); i >= 0 {
-		scheme, p = p[:i+3], p[i+3:]
+		scheme, p = p[:i+3], strings.TrimLeft(p[i+3:], "/")
 	} else if strings.HasPrefix(p, "/") {
 		scheme = "/"
 	}
-	cleaned := path.Clean("/" + p) // a leading slash keeps rooted paths rooted and relative ones relative
-	cleaned = strings.TrimPrefix(cleaned, "/")
-	if scheme == "/" && cleaned != "" {
-		cleaned = "/" + cleaned
+	cleaned := path.Clean(p)
+	switch {
+	case scheme == "/": // already rooted, and clamped at / is where it belongs
+	case cleaned == ".":
+		cleaned = ""
+	case cleaned == ".." || strings.HasPrefix(cleaned, "../"):
+		cleaned, scheme = "/"+cleaned, ""
 	}
 	p = scheme + cleaned
 	if runtime.GOOS == "windows" {

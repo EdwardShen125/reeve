@@ -7,7 +7,9 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"io"
+	"log/slog"
 	"os"
 	"path/filepath"
 	"slices"
@@ -75,9 +77,60 @@ func newID(prefix string) string {
 	return prefix + "-" + hex.EncodeToString(b[:])
 }
 
+// cancelGrace is how long jobs.cancel waits for the job's goroutine to stop
+// before it answers that it did not; a variable for the tests.
+var cancelGrace = 30 * time.Second
+
+// maxWaitMs caps how long jobs.events may hold a connection open.
+const maxWaitMs = 30000
+
+// clampWaitMs bounds a waitMs to [0, maxWaitMs].
+func clampWaitMs(ms int) int { return min(max(ms, 0), maxWaitMs) }
+
+// eventPage is the most events one jobs.events answer carries when the
+// caller names no limit; an answer also stays under half of wire.MaxBody,
+// the most a client reads.
+const eventPage = 500
+
+// withinBudget cuts a fetched page to the caller's limit (or eventPage) and
+// to the byte budget: the events are whole, the cursor moves to the last
+// one kept, and the rest is the next page.
+func withinBudget(evs []wire.Event, limit int) []wire.Event {
+	maxEvents := limit
+	if maxEvents <= 0 || maxEvents > eventPage {
+		maxEvents = eventPage
+	}
+	budget := wire.MaxBody / 2
+	kept := evs[:0]
+	for _, e := range evs {
+		if len(kept) == maxEvents || budget-len(e.Payload) <= 0 {
+			break
+		}
+		budget -= len(e.Payload) + len(e.Kind) + 96
+		kept = append(kept, e)
+	}
+	// A single event larger than the budget is still delivered alone: the
+	// store caps a payload below it, and a stuck cursor would be worse.
+	if len(kept) == 0 && len(evs) > 0 && limit != 0 {
+		return evs[:1]
+	}
+	return kept
+}
+
+// ownersOnly reports whether the method is on the owner's surface only: a
+// paired peer may read jobs, never run a plan or approve one.
+func ownersOnly(method string) bool {
+	return strings.HasPrefix(method, "reeve.exec.") || strings.HasPrefix(method, "reeve.approvals.")
+}
+
 // handleJobMethod serves exec.* , jobs.* and approvals.*. The caller has
 // already resolved the principal.
 func (s *Server) handleJobMethod(ctx context.Context, req *wire.Request, principal wire.Principal) (any, *wire.Error) {
+	// exec.* and approvals.* are the owner's surface (PROTOCOL section 3);
+	// the check is before any dispatch, so nothing is stored for a peer.
+	if ownersOnly(req.Method) && !principal.Owner {
+		return nil, wire.Errf(wire.CodePolicyDenied, "surface.exec", "exec and approvals are the owner's surface")
+	}
 	switch req.Method {
 	case "reeve.exec.prepare":
 		var p struct {
@@ -205,7 +258,9 @@ func (s *Server) execPrepare(principal wire.Principal, target string, x wire.Exe
 	switch target {
 	case "", name, s.Card().NodeID:
 	default:
-		return wire.Plan{}, wire.Errf(wire.CodeInvalidParams, "invalid_params", "this daemon runs on %q; %q is another node's", name, target)
+		// Another node's job is not a malformed request: the target is
+		// well-formed and simply not served here (PROTOCOL section 3).
+		return wire.Plan{}, wire.Errf(wire.CodeTargetUnavailable, "target_unavailable", "this daemon runs on %q; %q is another node's", name, target)
 	}
 	plan := wire.Plan{Op: "exec", Target: name, Exec: &x}
 	d := s.opt.Policy.Evaluate(principal, plan)
@@ -262,7 +317,7 @@ func (s *Server) execRun(ctx context.Context, principal wire.Principal, planID s
 	jctx, cancel := context.WithCancel(context.Background())
 	rr := &run{cancel: cancel, wake: make(chan struct{}, 1), done: make(chan struct{})}
 	s.runs.add(j.JobID, rr)
-	go s.runJob(jctx, rr, j, plan)
+	go s.runJob(jctx, rr, j, plan, sp.Principal)
 	return j, nil
 }
 
@@ -284,12 +339,67 @@ func tail4k(s string) string {
 	return s
 }
 
-// runJob is the job's goroutine: approval wait, then the process, then
-// the terminal record.
-func (s *Server) runJob(ctx context.Context, rr *run, j wire.Job, plan wire.Plan) {
+// recheck evaluates the plan again for the principal that prepared it,
+// with the cwd replaced by the directory it resolves to. A rule may have
+// changed since prepare, and a symlink inside an allowed root must not
+// lead out of it: the policy matched the path, not where it points. The
+// decision's TimeoutSec is the effective cap on the run.
+func (s *Server) recheck(principal wire.Principal, plan wire.Plan) (policy.Decision, error) {
+	real, err := exec.ResolveDir(plan.Exec.Cwd)
+	if err != nil {
+		return policy.Decision{}, err
+	}
+	cwd, err := policyCwd(real)
+	if err != nil {
+		return policy.Decision{}, err
+	}
+	x := *plan.Exec
+	x.Cwd = cwd
+	rechecked := plan
+	rechecked.Exec = &x
+	return s.opt.Policy.Evaluate(principal, rechecked), nil
+}
+
+// policyCwd names a real directory the way the policy spells it: a
+// directory under the real home is home://<rel>, anything else is itself.
+func policyCwd(real string) (string, error) {
+	home, err := os.UserHomeDir()
+	if err != nil {
+		return "", fmt.Errorf("exec: home directory: %w", err)
+	}
+	realHome, err := filepath.EvalSymlinks(home)
+	if err != nil {
+		return "", fmt.Errorf("exec: home directory: %w", err)
+	}
+	rel, err := filepath.Rel(realHome, real)
+	if err == nil && rel != ".." && !strings.HasPrefix(rel, ".."+string(filepath.Separator)) {
+		if rel == "." {
+			return "home://", nil
+		}
+		return "home://" + filepath.ToSlash(rel), nil
+	}
+	return filepath.ToSlash(real), nil
+}
+
+// runJob is the job's goroutine: the policy recheck, the approval wait,
+// then the process, then the terminal record.
+func (s *Server) runJob(ctx context.Context, rr *run, j wire.Job, plan wire.Plan, principal wire.Principal) {
 	defer close(rr.done)
 	defer s.runs.remove(j.JobID)
 	defer rr.cancel()
+	// Before a human is asked and before anything starts, the plan goes
+	// through the policy again against its resolved directory.
+	d, derr := s.recheck(principal, plan)
+	if derr != nil {
+		s.auditDecision(principal, "exec.run", plan.Exec.Cmd, policy.Decision{Rule: "cwd", Detail: derr.Error()})
+		s.finish(j, wire.JobRejected, "policy_denied", exec.Result{}, derr)
+		return
+	}
+	if !d.Allowed {
+		s.auditDecision(principal, "exec.run", plan.Exec.Cmd, d)
+		s.finish(j, wire.JobRejected, "policy_denied", exec.Result{}, nil)
+		return
+	}
 	if plan.NeedsApproval {
 		// awaitApprovals answers with the terminal state when the plan
 		// must not run (rejected, canceled), or "" when it was approved.
@@ -301,6 +411,13 @@ func (s *Server) runJob(ctx context.Context, rr *run, j wire.Job, plan wire.Plan
 	} else if ctx.Err() != nil {
 		s.finish(j, wire.JobCanceled, "canceled", exec.Result{}, nil)
 		return
+	}
+	// The effective timeout: the plan's, capped at durations.maxSec, which
+	// also bounds a plan that names none.
+	if d.TimeoutSec > 0 {
+		var cancel context.CancelFunc
+		ctx, cancel = context.WithTimeout(ctx, time.Duration(d.TimeoutSec)*time.Second)
+		defer cancel()
 	}
 	s.setPhase(j.JobID, wire.JobWorking, phasePayload{Phase: wire.JobWorking})
 	dir := filepath.Join(s.opt.Home, "artifacts", j.JobID)
@@ -323,12 +440,24 @@ func (s *Server) runJob(ctx context.Context, rr *run, j wire.Job, plan wire.Plan
 		return
 	}
 	defer func() { _ = errF.Close() }()
-	res, rerr := s.opt.Runner(ctx, *plan.Exec, exec.Options{
-		Lines:  func(line string) { _, _ = s.opt.Jobs.AppendEvent(j.JobID, wire.EvLogLine, logLine{Line: line}) },
+	lines := s.lineSink(j.JobID)
+	opts := exec.Options{
+		Lines:  lines.add,
 		Stdout: outF,
 		Stderr: errF,
-	})
+	}
+	if plan.Exec.Stdin != nil {
+		opts.Stdin = strings.NewReader(*plan.Exec.Stdin)
+	}
+	res, rerr := s.opt.Runner(ctx, *plan.Exec, opts)
+	// Every line the runner emitted is in the log before the terminal
+	// event, whatever the runner returned.
+	lines.stop()
 	if rerr != nil && ctx.Err() != nil {
+		if errors.Is(ctx.Err(), context.DeadlineExceeded) {
+			s.finish(j, wire.JobFailed, "timeout", res, nil)
+			return
+		}
 		s.finish(j, wire.JobCanceled, "canceled", res, nil)
 		return
 	}
@@ -343,6 +472,85 @@ func (s *Server) runJob(ctx context.Context, rr *run, j wire.Job, plan wire.Plan
 		s.finish(j, wire.JobCompleted, "", res, nil)
 	default:
 		s.finish(j, wire.JobFailed, "exit_code", res, nil)
+	}
+}
+
+// Output lines are batched: one fsync per line is one transaction per
+// line, and a chatty command spends the run in the store.
+const (
+	lineBatch = 64
+	lineFlush = 100 * time.Millisecond
+)
+
+// lineSink is the job's Lines sink with its flush ticker running: one
+// goroutine per run. The caller calls stop once the runner returned.
+func (s *Server) lineSink(jobID string) *lineBuffer {
+	l := &lineBuffer{store: s.opt.Jobs, jobID: jobID, log: s.opt.Log, halt: make(chan struct{})}
+	l.wg.Add(1)
+	go func() {
+		defer l.wg.Done()
+		t := time.NewTicker(lineFlush)
+		defer t.Stop()
+		for {
+			select {
+			case <-t.C:
+				l.flush()
+			case <-l.halt:
+				return
+			}
+		}
+	}()
+	return l
+}
+
+// lineBuffer is one job's pending output lines. Flushes are serialized
+// through flushMu, so batches land in the order they were taken even when
+// the ticker and a full buffer flush at once.
+type lineBuffer struct {
+	store   *jobs.Store
+	jobID   string
+	log     *slog.Logger
+	halt    chan struct{}
+	wg      sync.WaitGroup
+	mu      sync.Mutex
+	pending []logLine
+	flushMu sync.Mutex
+}
+
+func (l *lineBuffer) add(line string) {
+	l.mu.Lock()
+	l.pending = append(l.pending, logLine{Line: line})
+	full := len(l.pending) >= lineBatch
+	l.mu.Unlock()
+	if full {
+		l.flush()
+	}
+}
+
+// stop ends the ticker, waits for it, and writes what is left. After it
+// returns no line can land late, behind a terminal event.
+func (l *lineBuffer) stop() {
+	close(l.halt)
+	l.wg.Wait()
+	l.flush()
+}
+
+func (l *lineBuffer) flush() {
+	l.flushMu.Lock()
+	defer l.flushMu.Unlock()
+	l.mu.Lock()
+	batch := l.pending
+	l.pending = nil
+	l.mu.Unlock()
+	if len(batch) == 0 {
+		return
+	}
+	payloads := make([]any, len(batch))
+	for i := range batch {
+		payloads[i] = batch[i]
+	}
+	if _, err := l.store.AppendEvents(l.jobID, wire.EvLogLine, payloads...); err != nil {
+		l.log.Error("job", "id", l.jobID, "err", err)
 	}
 }
 
@@ -367,8 +575,10 @@ func (s *Server) awaitApprovals(ctx context.Context, rr *run, j wire.Job, plan w
 		reqs = append(reqs, req)
 	}
 	// The state is published once the requests are readable, so a client
-	// that sees input-required finds them.
-	s.updateJob(j.JobID, func(stored *wire.Job) { stored.State, stored.UpdatedAt = wire.JobInputRequired, s.opt.Now().UTC() })
+	// that sees auth-required finds them.
+	s.updateJob(j.JobID, func(stored *wire.Job) {
+		stored.State, stored.UpdatedAt, stored.Phase = wire.JobAuthRequired, s.opt.Now().UTC(), ""
+	})
 	window := s.opt.ApprovalWindow
 	if window <= 0 {
 		window = time.Duration(s.opt.Config.Policy.ApprovalWindowSec) * time.Second
@@ -390,7 +600,7 @@ func (s *Server) awaitApprovals(ctx context.Context, rr *run, j wire.Job, plan w
 			// only the job's consequence. A cancelled request with no
 			// other work pending ends the job canceled (PROTOCOL section 5).
 			if a.Outcome.Outcome == wire.ApprovalCancelled {
-				return wire.JobCanceled, "cancelled"
+				return wire.JobCanceled, "canceled"
 			}
 			if opt, offered := offeredOption(req, a.Outcome.OptionID); offered && strings.HasPrefix(opt.Kind, "reject") {
 				return wire.JobRejected, "rejected"
@@ -402,7 +612,7 @@ func (s *Server) awaitApprovals(ctx context.Context, rr *run, j wire.Job, plan w
 		select {
 		case <-ctx.Done():
 			s.cancelPending(j, reqs)
-			return wire.JobRejected, "canceled"
+			return wire.JobCanceled, "canceled"
 		case <-timer.C:
 			s.timeoutPending(j, reqs)
 			return wire.JobRejected, "approval_timeout"
@@ -413,19 +623,47 @@ func (s *Server) awaitApprovals(ctx context.Context, rr *run, j wire.Job, plan w
 }
 
 func approvalRequest(kind string, plan wire.Plan) wire.ApprovalRequest {
-	subject, _ := json.Marshal(map[string]any{"kind": "command", "command": plan.Exec.Cmd, "cwd": plan.Exec.Cwd})
-	req := wire.ApprovalRequest{RequestID: newID("q"), Kind: kind, PlanID: plan.PlanID, Subject: subject}
+	var cmd, cwd string
+	if plan.Exec != nil {
+		cmd, cwd = plan.Exec.Cmd, plan.Exec.Cwd
+	}
+	req := wire.ApprovalRequest{RequestID: newID("q"), Kind: kind, PlanID: plan.PlanID, Subject: approvalSubject(kind, plan.Exec)}
 	switch kind {
 	case policy.KindEgress:
-		req.Title, req.Description = "Network access", "The plan needs egress for: "+plan.Exec.Cmd
+		req.Title, req.Description = "Network access", "The plan needs egress for: "+cmd
 	default:
-		req.Title, req.Description = plan.Exec.Cmd, "Run this command in "+plan.Exec.Cwd
+		req.Title, req.Description = cmd, "Run this command in "+cwd
 	}
 	req.Options = []wire.ApprovalOption{
 		{OptionID: "allow-once", Name: "Allow once", Kind: wire.ApprovalKindAllowOnce},
 		{OptionID: "reject-once", Name: "Reject", Kind: wire.ApprovalKindRejectOnce},
 	}
 	return req
+}
+
+// approvalSubject is the whole exec plan the hash binds, so the human
+// approves what will run: the command, where, with which environment and
+// stdin, not only its first line. The kind is the request's.
+func approvalSubject(kind string, x *wire.ExecPlan) json.RawMessage {
+	m := map[string]any{"kind": kind}
+	if x != nil {
+		m["command"], m["cwd"] = x.Cmd, x.Cwd
+		if len(x.Env) > 0 {
+			m["env"] = x.Env // encoded with its keys sorted
+		}
+		if x.Stdin != nil {
+			m["stdin"] = *x.Stdin
+		}
+		if x.TimeoutSec > 0 {
+			m["timeoutSec"] = x.TimeoutSec
+		}
+		if x.Egress {
+			m["egress"] = true
+		}
+	}
+	// json.Marshal of a map of plan fields cannot fail.
+	b, _ := json.Marshal(m)
+	return b
 }
 
 func offeredOption(req wire.ApprovalRequest, id string) (wire.ApprovalOption, bool) {
@@ -439,7 +677,7 @@ func offeredOption(req wire.ApprovalRequest, id string) (wire.ApprovalOption, bo
 
 // resolved records the outcome on the request's event and in the audit
 // chain; kind is what the outcome amounts to (the option kind, or
-// cancelled / timeout when no option was chosen).
+// canceled / timeout when no option was chosen).
 func (s *Server) resolved(j wire.Job, req wire.ApprovalRequest, o wire.ApprovalOutcome, kind string) {
 	if _, err := s.opt.Jobs.AppendEvent(j.JobID, wire.EvApprovalResolved, approvalResolved{RequestID: req.RequestID, Outcome: o, Kind: kind}); err != nil {
 		s.opt.Log.Error("approval", "err", err)
@@ -453,24 +691,37 @@ type approvalResolved struct {
 	Kind      string               `json:"kind"`
 }
 
+// cancelPending decides every undecided request on a canceled job as
+// cancelled, so no approval can land on a job that will not run.
 func (s *Server) cancelPending(j wire.Job, reqs []wire.ApprovalRequest) {
 	for _, req := range reqs {
-		if a, ok, _ := s.opt.Jobs.Approval(j.JobID, req.RequestID); ok && !a.Decided() {
-			o := wire.ApprovalOutcome{Outcome: wire.ApprovalCancelled}
-			_ = s.opt.Jobs.DecideApproval(j.JobID, req.RequestID, o)
-			s.resolved(j, req, o, "cancelled")
-		}
+		s.decidePending(j, req, "canceled")
 	}
 }
 
+// timeoutPending is cancelPending for the approval window's end.
 func (s *Server) timeoutPending(j wire.Job, reqs []wire.ApprovalRequest) {
 	for _, req := range reqs {
-		if a, ok, _ := s.opt.Jobs.Approval(j.JobID, req.RequestID); ok && !a.Decided() {
-			o := wire.ApprovalOutcome{Outcome: wire.ApprovalCancelled}
-			_ = s.opt.Jobs.DecideApproval(j.JobID, req.RequestID, o)
-			s.resolved(j, req, o, "timeout")
-		}
+		s.decidePending(j, req, "timeout")
 	}
+}
+
+// decidePending decides an undecided request on the job's behalf. The
+// event and the audit row follow only when this call decided it: a human's
+// decision that landed in the race window already recorded its own, and a
+// row over it would contradict the stored outcome.
+func (s *Server) decidePending(j wire.Job, req wire.ApprovalRequest, kind string) {
+	if a, ok, _ := s.opt.Jobs.Approval(j.JobID, req.RequestID); !ok || a.Decided() {
+		return
+	}
+	o := wire.ApprovalOutcome{Outcome: wire.ApprovalCancelled}
+	if err := s.opt.Jobs.DecideApproval(j.JobID, req.RequestID, o); err != nil {
+		if !errors.Is(err, jobs.ErrAlreadyDecided) {
+			s.opt.Log.Error("approval", "id", req.RequestID, "err", err)
+		}
+		return
+	}
+	s.resolved(j, req, o, kind)
 }
 
 // finish writes the terminal state, the artifacts and the summary event.
@@ -501,7 +752,7 @@ func (s *Server) finish(j wire.Job, state, reason string, res exec.Result, err e
 		s.opt.Log.Error("job", "id", j.JobID, "err", aerr)
 	}
 	s.updateJob(j.JobID, func(stored *wire.Job) {
-		stored.State, stored.UpdatedAt, stored.Artifacts = state, now, artifacts
+		stored.State, stored.UpdatedAt, stored.Artifacts, stored.Phase = state, now, artifacts, phaseFor(state)
 	})
 }
 
@@ -545,11 +796,24 @@ func rank(name string) int {
 }
 
 // setPhase appends a job.phase event and then makes the state visible.
+// The event payload's phase is the state the job entered, as before.
 func (s *Server) setPhase(jobID, state string, pp phasePayload) {
 	if _, err := s.opt.Jobs.AppendEvent(jobID, wire.EvJobPhase, pp); err != nil {
 		s.opt.Log.Error("job", "id", jobID, "err", err)
 	}
-	s.updateJob(jobID, func(stored *wire.Job) { stored.State, stored.UpdatedAt = state, s.opt.Now().UTC() })
+	s.updateJob(jobID, func(stored *wire.Job) {
+		stored.State, stored.UpdatedAt, stored.Phase = state, s.opt.Now().UTC(), phaseFor(state)
+	})
+}
+
+// phaseFor is Job.phase for a state: running while the process works,
+// empty while the job is paused for a human or has reached a terminal
+// state.
+func phaseFor(state string) string {
+	if state == wire.JobWorking {
+		return "running"
+	}
+	return ""
 }
 
 // updateJob changes a stored job in place. The goroutine's copy of the job
@@ -576,8 +840,11 @@ func (s *Server) jobCancel(principal wire.Principal, jobID string) (wire.Job, *w
 		rr.cancel()
 		select {
 		case <-rr.done:
-		case <-time.After(30 * time.Second):
-			return wire.Job{}, s.internal(errors.New("the job did not stop within 30s"))
+		case <-time.After(cancelGrace):
+			// The store is fine; the job's goroutine is what did not
+			// stop, and the client is told so.
+			s.opt.Log.Error("jobs", "id", jobID, "err", "did not stop within 30s")
+			return wire.Job{}, wire.Errf(wire.CodeInternalError, "internal_error", "job %s did not stop within 30s", jobID)
 		}
 	}
 	j, _, _ = s.opt.Jobs.Job(jobID)
@@ -593,7 +860,9 @@ type eventsResult struct {
 // jobEvents reads after a cursor; with waitMs it waits for an event or a
 // terminal state before answering.
 func (s *Server) jobEvents(ctx context.Context, jobID string, cursor uint64, limit, waitMs int) (any, *wire.Error) {
-	deadline := time.Now().Add(time.Duration(waitMs) * time.Millisecond)
+	// A long poll is capped, silently: no caller holds a connection for
+	// longer than 30 s and asks again for the rest.
+	deadline := time.Now().Add(time.Duration(clampWaitMs(waitMs)) * time.Millisecond)
 	for {
 		j, ok, err := s.opt.Jobs.Job(jobID)
 		if err != nil {
@@ -602,10 +871,18 @@ func (s *Server) jobEvents(ctx context.Context, jobID string, cursor uint64, lim
 		if !ok {
 			return nil, wire.Errf(wire.CodeInvalidParams, "invalid_params", "unknown job %q", jobID)
 		}
-		evs, err := s.opt.Jobs.Events(jobID, cursor, limit)
+		// Read one page past the bound, then cut to it: a chatty job is
+		// read with the cursor, never in one answer the client's MaxBody
+		// reader would cut off.
+		fetch := limit
+		if fetch <= 0 || fetch > eventPage {
+			fetch = eventPage + 1
+		}
+		evs, err := s.opt.Jobs.Events(jobID, cursor, fetch)
 		if err != nil {
 			return nil, s.internal(err)
 		}
+		evs = withinBudget(evs, limit)
 		if len(evs) > 0 || terminal(j.State) || (!deadline.After(time.Now())) {
 			next := cursor
 			if len(evs) > 0 {
@@ -618,7 +895,7 @@ func (s *Server) jobEvents(ctx context.Context, jobID string, cursor uint64, lim
 		}
 		select {
 		case <-ctx.Done():
-			return nil, wire.NewError(wire.CodeInternalError, "internal_error", "the request was cancelled")
+			return nil, wire.NewError(wire.CodeInternalError, "internal_error", "the request was canceled")
 		case <-time.After(50 * time.Millisecond):
 		}
 	}
@@ -667,15 +944,20 @@ func (s *Server) approvalDecide(principal wire.Principal, jobID, requestID strin
 		return wire.Job{}, wire.Errf(wire.CodeApprovalOutcomeInvalid, "approval_outcome_invalid", "outcome %q is neither selected nor cancelled", o.Outcome)
 	}
 	if a.Decided() {
-		return wire.Job{}, wire.Errf(wire.CodeInvalidParams, "invalid_params", "request %q was decided already", requestID)
+		return wire.Job{}, wire.Errf(wire.CodeInvalidParams, "invalid_params", "request %s is already decided", requestID)
 	}
 	if err := s.opt.Jobs.DecideApproval(jobID, requestID, o); err != nil {
+		// A decision that landed between the check above and this write
+		// is the caller's race to lose, not a store failure.
+		if errors.Is(err, jobs.ErrAlreadyDecided) {
+			return wire.Job{}, wire.Errf(wire.CodeInvalidParams, "invalid_params", "request %s is already decided", requestID)
+		}
 		return wire.Job{}, s.internal(err)
 	}
 	if opt, offered := offeredOption(a.Request, o.OptionID); o.Outcome == wire.ApprovalSelected && offered {
 		s.resolved(j, a.Request, o, opt.Kind)
 	} else {
-		s.resolved(j, a.Request, o, "cancelled")
+		s.resolved(j, a.Request, o, "canceled")
 	}
 	if rr := s.runs.get(jobID); rr != nil {
 		select {
@@ -708,15 +990,21 @@ func toWireError(err error) *wire.Error {
 	return wire.NewError(wire.CodeInternalError, "internal_error", "policy evaluation failed")
 }
 
+// auditDecision records a policy decision. Every row names who the
+// principal acted for, and the rule names what asked on an allowed plan
+// that needs approval (env.redirect) as well as what denied.
 func (s *Server) auditDecision(p wire.Principal, op, detail string, d policy.Decision) {
 	if s.opt.Audit == nil {
 		return
 	}
-	row := audit.Row{Kind: "decision", Op: op, Principal: p.Subject, Target: s.opt.Config.Node.Name, Detail: detail}
+	row := audit.Row{Kind: "decision", Op: op, Principal: p.Subject, OnBehalfOf: p.OnBehalfOf, Target: s.opt.Config.Node.Name, Detail: detail, Rule: d.Rule}
 	if d.Allowed {
 		row.Outcome = "allowed"
 	} else {
-		row.Outcome, row.Rule = "denied", d.Rule
+		row.Outcome = "denied"
+	}
+	if d.Detail != "" {
+		row.Detail = detail + ": " + d.Detail
 	}
 	if _, err := s.opt.Audit.Append(row); err != nil {
 		s.opt.Log.Error("audit", "err", err)
@@ -727,7 +1015,7 @@ func (s *Server) auditApproval(j wire.Job, req wire.ApprovalRequest, outcome str
 	if s.opt.Audit == nil {
 		return
 	}
-	if _, err := s.opt.Audit.Append(audit.Row{Kind: "approval", Op: "exec", JobID: j.JobID, Principal: j.Principal, Target: j.Target, Rule: req.Kind, Outcome: outcome, Detail: req.Title}); err != nil {
+	if _, err := s.opt.Audit.Append(audit.Row{Kind: "approval", Op: "exec", JobID: j.JobID, Principal: j.Principal, OnBehalfOf: j.OnBehalfOf, Target: j.Target, Rule: req.Kind, Outcome: outcome, Detail: req.Title}); err != nil {
 		s.opt.Log.Error("audit", "err", err)
 	}
 }

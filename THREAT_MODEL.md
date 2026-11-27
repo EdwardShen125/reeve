@@ -63,10 +63,10 @@ means reeve relies on something it does not provide.
 | Threat | Control | Status |
 |---|---|---|
 | See profiles, models, endpoints | those three fields are in the owner tier only; a paired principal gets the full card re-signed without them | landed |
-| Run anything | pairing grants identity, not permission: policy gates apply per principal; `policy.execApproval`, command allow/deny, repo allow, sensitive-path deny, egress `ask`, duration cap; a command carrying a shell control character cannot ride in behind an allowed prefix; a plan runs only for the principal that prepared it and only if it still hashes to what was approved (`-32006`); the command runs without a shell, in its own process group / job object, under the plan's timeout | landed (M2.3 policy, M2.4 exec); sensitive-path deny and per-principal surface grants with pairing (M2.5) |
-| Approve with an option that was never offered | `approvals.decide` matches `optionId` against the offered options before anything else; an unoffered id or unknown outcome is `-32010` and never reads as approval; a decision is recorded once; no answer within `approvalWindowSec` rejects | landed (M2.4) |
+| Run anything | pairing grants identity, not permission: policy gates apply per principal; `policy.execApproval`, command allow/deny, repo allow, sensitive-path deny, egress `ask`, duration cap; a command carrying a shell control character cannot ride in behind an allowed prefix; a plan runs only for the principal that prepared it and only if it still hashes to what was approved (`-32006`); the command runs without a shell, in its own process group / job object, under the plan's timeout; a cwd that climbs out of the home or leaves its allowed root through a symlink is refused, and environment that redirects execution (`PATH`, `LD_PRELOAD`, ...) needs approval whatever the allowlist says | landed (M2.3 policy, M2.4 exec); sensitive-path deny and per-principal surface grants with pairing (M2.5) |
+| Approve with an option that was never offered | `approvals.decide` matches `optionId` against the offered options before anything else; an unoffered id or unknown outcome is `-32010` and never reads as approval; a decision is recorded once and only by the owner (a peer gets `-32002 surface.exec`); no answer within `approvalWindowSec` rejects | landed (M2.4) |
 | Edit the plan after approval | `exec.run` recomputes `sha256(JCS(plan without planId and hash))` over the stored plan and refuses with `-32006`; the approval requirement itself is inside the hash | landed (M2.4) |
-| Outlive a cancel | the child runs in its own process group (unix) or job object with kill-on-close (Windows); a timeout or cancel kills the tree | landed (M2.4; the unix tree kill is tested, the Windows job object is compiled and run by CI's exec tests only) |
+| Outlive a cancel | the child runs in its own process group (unix) or job object with kill-on-close (Windows); a timeout or cancel kills the tree | landed (M2.4; the unix tree kill is tested, the Windows job object runs in CI's exec step on a real Windows runner, its kill path has no Windows test yet) |
 | Relay a card as if verified | a pulled signature is verified against the key pinned by pairing and dropped when no key is pinned | landed (drop), M2 (pinned keys) |
 | Keep access after being removed | `revoke`; tokens are per pairing, not per node | designed (M2) |
 
@@ -74,7 +74,7 @@ means reeve relies on something it does not provide.
 
 | Threat | Control | Status |
 |---|---|---|
-| Run something the human never saw | every plan is hashed (`JCS(plan without planId and hash)`); the approval binds to that hash; `run` recomputes and fails with `-32006 approval_mismatch` | designed (M2) |
+| Run something the human never saw | every plan is hashed (`JCS(plan without planId and hash)`); the approval binds to that hash; `run` recomputes and fails with `-32006 approval_mismatch`; the approval request echoes the whole plan (command, cwd, env, stdin) | landed (M2.4) |
 | Approve on the human's behalf | approvals render in the orchestrator's own permission UI; reeve has no page, no channel, no way to say yes | landed as a non-goal; routing in M3 |
 | Skip approvals | `--dangerously-skip-permissions`, bare mode and `--strict-mcp-config` are never used by the adapters; headless Claude runs with the approve bridge | designed (M5) |
 | Read secrets through tool arguments | secret values never enter cards, events, logs or tool params; `secret_set` is deliberately not an MCP tool | designed (M5) |
@@ -83,19 +83,19 @@ means reeve relies on something it does not provide.
 
 | Threat | Control | Status |
 |---|---|---|
-| Escape the job | each job works in its own worktree under `~/reeve/worktrees/`; repos are restricted to the `repos.allow` globs | designed (M2) |
-| Exfiltrate | `policy.egress` defaults to `ask`; transfers need a manifest and are capped by `transferMaxBytes`; `denyGlobs` and the secret scan refuse files | designed (M2, M4) |
-| Run forever | `policy.durations.maxSec` and per-plan `timeoutSec`; `maxSec` and `approvalWindowSec` below 1 are startup errors | landed (config), designed (enforcement, M2) |
+| Escape the job | each job works in its own worktree under `~/reeve/worktrees/`; repos are restricted to the `repos.allow` globs; an exec cwd is resolved (symlinks included) and checked against them at prepare and again at run | landed for the exec cwd (M2.3/M2.4); worktrees with delegate (M5) |
+| Exfiltrate | `policy.egress` defaults to `ask`; transfers need a manifest and are capped by `transferMaxBytes`; `denyGlobs` and the secret scan refuse files | egress landed (M2.3), transfers designed (M4) |
+| Run forever | `policy.durations.maxSec` and per-plan `timeoutSec`; `maxSec` and `approvalWindowSec` below 1 are startup errors | landed (M2.3/M2.4: `maxSec` caps every plan, also one without a `timeoutSec`, and a timeout kills the tree) |
 
 ### E. Another local user or process
 
 | Threat | Control | Status |
 |---|---|---|
 | Read the node key | `node.key` is 0600 under a 0700 directory; on Windows the profile ACL is the protection | landed |
-| Take over the control endpoint | a live daemon is detected before its socket is touched (a second start is refused); a socket left by a dead daemon is taken over; the socket is never reachable by others even while it is created, because the directory is 0700 first | landed |
+| Take over the control endpoint | a live daemon is detected before its socket is touched (a second start is refused); a socket left by a dead daemon is taken over while a file that is not a socket is refused, never removed; the socket is never reachable by others even while it is created, because the directory is 0700 first | landed |
 | Race the node key at first start | the key is written to a temp file, fsynced and published with an atomic link (`O_EXCL` fallback where hard links are unsupported), then always re-read from disk: two concurrent starts end on one key, and a corrupt file is an error, never a regeneration | landed |
 | Use loopback as the owner | resolved in M2.1: the owner is whoever reached the daemon over the control endpoint, a unix socket at 0600 under a 0700 directory whose peer uid is read (`SO_PEERCRED`, `LOCAL_PEERCRED`) and closed if it is not the daemon's, or on Windows a named pipe with an owner, SYSTEM and Administrators ACL; a TCP caller from 127.0.0.1 is a stranger like any other | landed |
-| Tamper with the audit log | hash chain (`sha256(JCS(row with prev))`, genesis-anchored first row, fsynced 0600 files in a 0700 directory); `reeve audit verify` names the first edited, removed, reordered or unparsable line, and the daemon refuses to extend a chain whose tail does not verify. A truncated tail is not detectable without anchoring the head elsewhere (PROTOCOL section 18) | landed (M2.2), designed (anchoring) |
+| Tamper with the audit log | hash chain (`sha256(JCS(row with prev))`, genesis-anchored first row, fsynced 0600 files in a 0700 directory); `reeve audit verify` names the first edited, removed, reordered or unparsable line, appends are serialized so concurrent requests cannot interleave rows, and the daemon refuses to open a chain that does not verify. A truncated tail is not detectable without anchoring the head elsewhere (PROTOCOL section 18) | landed (M2.2, hardened in the M2 review), designed (anchoring) |
 
 ### F. Man in the middle
 
@@ -121,7 +121,7 @@ A verified card signature proves two things: the card was produced by the holder
 ## 6. Residual risks and assumptions
 
 - **The daemon runs as the user.** Anything the user can do, a compromised daemon can do. Reeve adds no privilege and removes none; the controls are approval gates, policy and the audit log, not a sandbox.
-- **Single-user loopback** (section E) is an assumption until M2.
+- **Jobs do not resume.** A daemon that dies fails its running jobs at the next start (`daemon restarted`); a client that needs the work prepares the plan again.
 - **The trimmed projection is unsigned by design** and rests on transport trust; signed per-principal projections are an open question in the protocol.
 - **Approvals depend on a human** who may be away or may click through; the approval window is the lever, and the consequence of absence is `rejected`, never silent approval.
 - **Side channels, physical access and a compromised vendor agent binary** are out of scope.

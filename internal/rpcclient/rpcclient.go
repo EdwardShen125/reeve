@@ -107,8 +107,12 @@ func (c *Client) Call(ctx context.Context, method string, params, out any) error
 		return err
 	}
 	defer func() { _ = resp.Body.Close() }()
+	raw, err := readAnswer(resp.Body)
+	if err != nil {
+		return fmt.Errorf("%s: not a JSON-RPC answer (status %d): %w", c.target, resp.StatusCode, err)
+	}
 	var rpc wire.Response
-	if err := json.NewDecoder(io.LimitReader(resp.Body, wire.MaxBody)).Decode(&rpc); err != nil {
+	if err := json.Unmarshal(raw, &rpc); err != nil {
 		return fmt.Errorf("%s: not a JSON-RPC answer (status %d): %w", c.target, resp.StatusCode, err)
 	}
 	if rpc.Error != nil {
@@ -117,7 +121,7 @@ func (c *Client) Call(ctx context.Context, method string, params, out any) error
 	if out == nil {
 		return nil
 	}
-	raw, err := json.Marshal(rpc.Result)
+	raw, err = json.Marshal(rpc.Result)
 	if err != nil {
 		return err
 	}
@@ -137,10 +141,29 @@ func (c *Client) Get(ctx context.Context, path string, out any) error {
 	if resp.StatusCode != http.StatusOK {
 		return fmt.Errorf("%s: GET %s: status %d", c.target, path, resp.StatusCode)
 	}
-	if err := json.NewDecoder(io.LimitReader(resp.Body, wire.MaxBody)).Decode(out); err != nil {
+	raw, err := readAnswer(resp.Body)
+	if err != nil {
+		return fmt.Errorf("%s: GET %s: %w", c.target, path, err)
+	}
+	if err := json.Unmarshal(raw, out); err != nil {
 		return fmt.Errorf("%s: GET %s: %w", c.target, path, err)
 	}
 	return nil
+}
+
+// readAnswer reads a whole answer, up to wire.MaxBody. An answer past that
+// is named: the daemon bounds its pages (events come 500 at a time, the
+// tails in a terminal event are 4 KiB), so a larger one is not a reeve
+// daemon, and a truncated read would only look like broken JSON.
+func readAnswer(r io.Reader) ([]byte, error) {
+	raw, err := io.ReadAll(io.LimitReader(r, wire.MaxBody+1))
+	if err != nil {
+		return nil, err
+	}
+	if len(raw) > wire.MaxBody {
+		return nil, fmt.Errorf("the answer exceeds MaxBody (%d bytes)", int64(wire.MaxBody))
+	}
+	return raw, nil
 }
 
 // do sends one request and refuses an answer that does not carry the

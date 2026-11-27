@@ -1,5 +1,6 @@
-// Command reeve is the one binary. M0/M1 ship serve, probe, hello, list and
-// version; the proxy, the approve bridge and the rest arrive with their
+// Command reeve is the one binary. It ships serve, probe, hello, list,
+// version, exec, jobs, job, approvals, approve, policy explain and audit
+// verify; the proxy, the approve bridge and the rest arrive with their
 // milestones. One file per verb (ARCHITECTURE section 4); this file holds
 // main, the root command, config loading and the client the one-shot verbs
 // share.
@@ -30,9 +31,26 @@ func main() {
 	defer stop()
 	if err := root.ExecuteContext(ctx); err != nil {
 		fmt.Fprintln(os.Stderr, "reeve:", err)
+		// The exec verb's exit is the job's (ARCHITECTURE section 4);
+		// anything else is exit 1.
+		var xe *exitError
+		if errors.As(err, &xe) {
+			os.Exit(xe.code)
+		}
 		os.Exit(1)
 	}
 }
+
+// exitError is a failed job with a known exit code: the verb's exit is
+// the job's, which main reads off the error.
+type exitError struct {
+	code int
+	err  error
+}
+
+func (e *exitError) Error() string { return e.err.Error() }
+
+func (e *exitError) Unwrap() error { return e.err }
 
 func newRootCmd(out io.Writer) *cobra.Command {
 	root := &cobra.Command{

@@ -2,15 +2,24 @@ package daemon
 
 import (
 	"context"
+	"crypto/ed25519"
+	"crypto/rand"
 	"encoding/json"
+	"fmt"
 	"io"
+	"log/slog"
+	"net/http"
 	"os"
 	"path/filepath"
+	"runtime"
+	"strconv"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
 	"github.com/EdwardShen125/reeve/internal/audit"
+	"github.com/EdwardShen125/reeve/internal/card"
 	"github.com/EdwardShen125/reeve/internal/config"
 	"github.com/EdwardShen125/reeve/internal/exec"
 	"github.com/EdwardShen125/reeve/internal/identity"
@@ -20,19 +29,29 @@ import (
 )
 
 // fakeRunner is a runner that never spawns anything: it emits lines and
-// returns a fixed result, or blocks until cancelled.
+// returns a fixed result, or blocks until canceled. stdin, when set,
+// receives what the daemon fed the child.
 type fakeRunner struct {
-	result  exec.Result
-	lines   []string
-	block   bool
-	started chan struct{}
-	calls   int
+	result   exec.Result
+	lines    []string
+	block    bool
+	started  chan struct{}
+	calls    int
+	stdin    *string
+	sawStdin *bool
 }
 
 func (f *fakeRunner) run(ctx context.Context, _ wire.ExecPlan, o exec.Options) (exec.Result, error) {
 	f.calls++
 	if f.started != nil {
 		close(f.started)
+	}
+	if f.sawStdin != nil {
+		*f.sawStdin = o.Stdin != nil
+	}
+	if f.stdin != nil && o.Stdin != nil {
+		b, _ := io.ReadAll(o.Stdin)
+		*f.stdin = string(b)
 	}
 	for _, l := range f.lines {
 		if o.Stdout != nil {
@@ -45,6 +64,14 @@ func (f *fakeRunner) run(ctx context.Context, _ wire.ExecPlan, o exec.Options) (
 		return exec.Result{ExitCode: -1, FailReason: "canceled"}, ctx.Err()
 	}
 	return f.result, nil
+}
+
+// pairResolver admits every network caller as a paired principal who is
+// not the owner.
+type pairResolver struct{}
+
+func (pairResolver) Resolve(*http.Request) (wire.Principal, bool, error) {
+	return wire.Principal{Subject: "pair:ed19:aaaa", Kind: "paired", Source: "pairing"}, true, nil
 }
 
 // execSrv is a daemon with the job machinery wired: a store and an audit
@@ -68,8 +95,20 @@ func onRisk() policy.Rules {
 
 func newExecServer(t *testing.T, r policy.Rules, fr *fakeRunner, window time.Duration) execSrv {
 	t.Helper()
-	ts := newServerWith(t, identity.Chain{})
+	return newExecServerAs(t, identity.Chain{}, r, fr, window)
+}
+
+// newExecServerAs is newExecServer with the network face's resolver.
+func newExecServerAs(t *testing.T, res identity.Resolver, r policy.Rules, fr *fakeRunner, window time.Duration) execSrv {
+	t.Helper()
+	ts := newServerWith(t, res)
 	home := t.TempDir()
+	// run resolves the plan's cwd before anything starts, so the test home
+	// is the data root too and holds the directory the plans name.
+	t.Setenv("HOME", home)
+	if err := os.MkdirAll(filepath.Join(home, "src"), 0o700); err != nil {
+		t.Fatal(err)
+	}
 	store, err := jobs.Open(home)
 	if err != nil {
 		t.Fatal(err)
@@ -160,16 +199,30 @@ func waitTerminal(t *testing.T, ts execSrv, id string) wire.Job {
 	}
 }
 
+// events reads the job's whole event log, page by page: one answer is
+// bounded (see TestEventsAnswersAreBoundedAndPageThrough).
 func events(t *testing.T, ts execSrv, id string) []wire.Event {
 	t.Helper()
-	_, resp := rpc(t, ts.ctl, "", "reeve.jobs.events", map[string]any{"jobId": id}, nil)
-	var r struct {
-		Events []wire.Event `json:"events"`
+	var all []wire.Event
+	var cursor uint64
+	for {
+		_, resp := rpc(t, ts.ctl, "", "reeve.jobs.events", map[string]any{"jobId": id, "cursor": cursor}, nil)
+		var r struct {
+			Events     []wire.Event `json:"events"`
+			NextCursor uint64       `json:"nextCursor"`
+		}
+		if err := json.Unmarshal(okResult(t, resp), &r); err != nil {
+			t.Fatal(err)
+		}
+		if len(r.Events) == 0 {
+			return all
+		}
+		all = append(all, r.Events...)
+		if r.NextCursor <= cursor {
+			t.Fatalf("cursor did not advance past %d", cursor)
+		}
+		cursor = r.NextCursor
 	}
-	if err := json.Unmarshal(okResult(t, resp), &r); err != nil {
-		t.Fatal(err)
-	}
-	return r.Events
 }
 
 func auditRows(t *testing.T, home string) []audit.Row {
@@ -212,10 +265,15 @@ func TestPrepareRunsTheGatesAndHashesTheVerdictIntoThePlan(t *testing.T) {
 	if d, _ := p.Digest(); d != p.Hash {
 		t.Fatal("the approval requirement is not inside the hash")
 	}
-	// A target that is not this node is not this daemon's to run.
+	// A target that is not this node is not this daemon's to run: that is
+	// target_unavailable (-32003), while a malformed request stays -32602.
 	_, resp := rpc(t, ts.ctl, "", "reeve.exec.prepare", map[string]any{"cmd": "go test", "cwd": "home://src", "target": "other"}, nil)
-	if e := wantError(t, resp, nil); e.Code != wire.CodeInvalidParams || !strings.Contains(e.Message, "win11-pro") {
+	if e := wantError(t, resp, nil); e.Code != wire.CodeTargetUnavailable || e.Data.Reason != "target_unavailable" || !strings.Contains(e.Message, "win11-pro") || !strings.Contains(e.Message, "another node's") {
 		t.Fatalf("other target: %+v", e)
+	}
+	_, resp = rpcRaw(t, ts.ctl, "", `{"jsonrpc":"2.0","id":"t-1","method":"reeve.exec.prepare","params":{"cmd":5}}`)
+	if e := wantError(t, resp, nil); e.Code != wire.CodeInvalidParams {
+		t.Fatalf("malformed params: %+v", e)
 	}
 }
 
@@ -305,9 +363,9 @@ func TestRunCompletesWithEventsAndArtifacts(t *testing.T) {
 	}
 }
 
-// A plan that needs approval waits in input-required; an unoffered option
-// or an unknown outcome is never read as approval; a cancel rejects; an
-// offered allow runs the stored plan.
+// A plan that needs approval waits in auth-required (it needs a permission,
+// not a clarification); an unoffered option or an unknown outcome is never
+// read as approval; a cancel cancels; an offered allow runs the stored plan.
 func TestApprovalWaitsAndOnlyAnOfferedOptionRuns(t *testing.T) {
 	r := onRisk()
 	r.ExecApproval = "always"
@@ -315,7 +373,10 @@ func TestApprovalWaitsAndOnlyAnOfferedOptionRuns(t *testing.T) {
 	ts := newExecServer(t, r, fr, time.Minute)
 	p := prepareOK(t, ts, map[string]any{"cmd": "go test ./...", "cwd": "home://src"})
 	j := runOK(t, ts, p.PlanID)
-	j = waitState(t, ts, j.JobID, wire.JobInputRequired)
+	j = waitState(t, ts, j.JobID, wire.JobAuthRequired)
+	if j.Phase != "" {
+		t.Fatalf("a job paused for a human carries phase %q", j.Phase)
+	}
 	if ts.runner.calls != 0 {
 		t.Fatal("the plan ran before approval")
 	}
@@ -342,7 +403,7 @@ func TestApprovalWaitsAndOnlyAnOfferedOptionRuns(t *testing.T) {
 	if e := decide(wire.ApprovalOutcome{Outcome: "approved"}); e == nil || e.Code != wire.CodeApprovalOutcomeInvalid {
 		t.Fatalf("unknown outcome: %+v", e)
 	}
-	if ts.runner.calls != 0 || getJob(t, ts, j.JobID).State != wire.JobInputRequired {
+	if ts.runner.calls != 0 || getJob(t, ts, j.JobID).State != wire.JobAuthRequired {
 		t.Fatal("an invalid outcome changed the job")
 	}
 	if e := decide(wire.ApprovalOutcome{Outcome: wire.ApprovalSelected, OptionID: "allow-once"}); e != nil {
@@ -361,13 +422,14 @@ func TestApprovalWaitsAndOnlyAnOfferedOptionRuns(t *testing.T) {
 	if strings.Join(kinds, "|") != strings.Join([]string{wire.EvJobPhase, wire.EvApprovalRequested, wire.EvApprovalResolved, wire.EvJobPhase, wire.EvArtifactCreated, wire.EvArtifactCreated, wire.EvJobPhase}, "|") {
 		t.Fatalf("kinds %v", kinds)
 	}
-	// A second decision on the same request is refused.
-	if e := decide(wire.ApprovalOutcome{Outcome: wire.ApprovalCancelled}); e == nil {
-		t.Fatal("a decided request was decided again")
+	// A second decision on the same request is invalid_params, never a
+	// store failure.
+	if e := decide(wire.ApprovalOutcome{Outcome: wire.ApprovalCancelled}); e == nil || e.Code != wire.CodeInvalidParams || e.Message != "request "+req.RequestID+" is already decided" {
+		t.Fatalf("a decided request: %+v", e)
 	}
-	// Cancelling the request rejects the job and the plan never runs.
+	// Cancelling the request cancels the job and the plan never runs.
 	p = prepareOK(t, ts, map[string]any{"cmd": "go test ./...", "cwd": "home://src"})
-	j = waitState(t, ts, runOK(t, ts, p.PlanID).JobID, wire.JobInputRequired)
+	j = waitState(t, ts, runOK(t, ts, p.PlanID).JobID, wire.JobAuthRequired)
 	_, resp = rpc(t, ts.ctl, "", "reeve.approvals.list", map[string]any{"jobId": j.JobID}, nil)
 	_ = json.Unmarshal(okResult(t, resp), &list)
 	_, resp = rpc(t, ts.ctl, "", "reeve.approvals.decide", map[string]any{"jobId": j.JobID, "requestId": list[0].Request.RequestID, "outcome": wire.ApprovalOutcome{Outcome: wire.ApprovalCancelled}}, nil)
@@ -377,14 +439,15 @@ func TestApprovalWaitsAndOnlyAnOfferedOptionRuns(t *testing.T) {
 	if j = waitTerminal(t, ts, j.JobID); j.State != wire.JobCanceled || fr.calls != 1 {
 		t.Fatalf("after cancel: %s calls %d", j.State, fr.calls)
 	}
-	// Both decisions are in the audit chain.
+	// Both decisions are in the audit chain; the free-text outcome spells
+	// canceled with one l, like the job state.
 	var outcomes []string
 	for _, row := range auditRows(t, ts.home) {
 		if row.Kind == "approval" {
 			outcomes = append(outcomes, row.Outcome)
 		}
 	}
-	if strings.Join(outcomes, ",") != "requested,allow_once,requested,cancelled" {
+	if strings.Join(outcomes, ",") != "requested,allow_once,requested,canceled" {
 		t.Fatalf("approval audit rows %v", outcomes)
 	}
 }
@@ -505,6 +568,620 @@ func waitState(t *testing.T, ts execSrv, id, state string) wire.Job {
 			t.Fatalf("job %s never reached %s (is %s)", id, state, j.State)
 		}
 		time.Sleep(10 * time.Millisecond)
+	}
+}
+
+// exec.* and approvals.* are the owner's surface: a paired peer that the
+// resolver admits is refused with surface.exec and nothing is stored.
+func TestExecAndApprovalsAreTheOwnersSurface(t *testing.T) {
+	ts := newExecServerAs(t, pairResolver{}, onRisk(), &fakeRunner{result: exec.Result{ExitCode: 0}}, time.Minute)
+	calls := []struct {
+		method string
+		params map[string]any
+	}{
+		{"reeve.exec.prepare", map[string]any{"cmd": "go test", "cwd": "home://src"}},
+		{"reeve.exec.run", map[string]any{"planId": "p-x"}},
+		{"reeve.approvals.list", map[string]any{"jobId": "j-x"}},
+		{"reeve.approvals.decide", map[string]any{"jobId": "j-x", "requestId": "q-x", "outcome": wire.ApprovalOutcome{Outcome: wire.ApprovalCancelled}}},
+	}
+	for _, c := range calls {
+		_, resp := rpc(t, ts.h, "127.0.0.1:9", c.method, c.params, nil)
+		if e := wantError(t, resp, nil); e.Code != wire.CodePolicyDenied || e.Data.Reason != "surface.exec" {
+			t.Fatalf("%s: %+v", c.method, e)
+		}
+	}
+	// Nothing was stored: no job, no audit row.
+	if js, _ := ts.s.opt.Jobs.Jobs(""); len(js) != 0 {
+		t.Fatalf("jobs %v", js)
+	}
+	if rows := auditRows(t, ts.home); len(rows) != 0 {
+		t.Fatalf("audit rows %+v", rows)
+	}
+	// The owner still gets through.
+	p := prepareOK(t, ts, map[string]any{"cmd": "go test", "cwd": "home://src"})
+	if j := waitTerminal(t, ts, runOK(t, ts, p.PlanID).JobID); j.State != wire.JobCompleted {
+		t.Fatalf("owner: %s", j.State)
+	}
+}
+
+// The approval request shows the whole plan the hash binds: command, cwd,
+// env with sorted keys, stdin, timeout and egress; its kind is the
+// request's kind, so an egress request does not say command.
+func TestTheApprovalSubjectCarriesTheWholePlan(t *testing.T) {
+	ts := newExecServer(t, onRisk(), &fakeRunner{result: exec.Result{ExitCode: 0}}, time.Minute)
+	// Not pre-approved and with egress: one command request and one egress
+	// request, both showing the whole plan.
+	p := prepareOK(t, ts, map[string]any{"cmd": "make build", "cwd": "home://src", "env": map[string]string{"B": "2", "A": "1"}, "stdin": "hello\n", "timeoutSec": 30, "egress": true})
+	j := waitState(t, ts, runOK(t, ts, p.PlanID).JobID, wire.JobAuthRequired)
+	_, resp := rpc(t, ts.ctl, "", "reeve.approvals.list", map[string]any{"jobId": j.JobID}, nil)
+	var list []struct {
+		Request wire.ApprovalRequest `json:"request"`
+	}
+	if err := json.Unmarshal(okResult(t, resp), &list); err != nil || len(list) != 2 {
+		t.Fatalf("approvals %v %v", resp.Result, err)
+	}
+	kinds := map[string]bool{}
+	for _, a := range list {
+		var subj struct {
+			Kind       string            `json:"kind"`
+			Command    string            `json:"command"`
+			Cwd        string            `json:"cwd"`
+			Env        map[string]string `json:"env"`
+			Stdin      string            `json:"stdin"`
+			TimeoutSec int               `json:"timeoutSec"`
+			Egress     bool              `json:"egress"`
+		}
+		if err := json.Unmarshal(a.Request.Subject, &subj); err != nil {
+			t.Fatalf("subject %s: %v", a.Request.Subject, err)
+		}
+		if subj.Kind != a.Request.Kind || subj.Command != "make build" || subj.Cwd != "home://src" || subj.Env["A"] != "1" || subj.Env["B"] != "2" || subj.Stdin != "hello\n" || subj.TimeoutSec != 30 || !subj.Egress {
+			t.Fatalf("subject %s", a.Request.Subject)
+		}
+		if strings.Index(string(a.Request.Subject), `"A"`) > strings.Index(string(a.Request.Subject), `"B"`) {
+			t.Fatalf("env keys not sorted: %s", a.Request.Subject)
+		}
+		kinds[a.Request.Kind] = true
+	}
+	if !kinds[policy.KindCommand] || !kinds[policy.KindEgress] {
+		t.Fatalf("kinds %v", kinds)
+	}
+}
+
+// A plan's stdin reaches the child; a plan without one leaves it unset.
+func TestRunFeedsThePlansStdinToTheChild(t *testing.T) {
+	var got string
+	var saw bool
+	fr := &fakeRunner{result: exec.Result{ExitCode: 0}, stdin: &got, sawStdin: &saw}
+	ts := newExecServer(t, onRisk(), fr, time.Minute)
+	p := prepareOK(t, ts, map[string]any{"cmd": "go test", "cwd": "home://src", "stdin": "echo this\n"})
+	if j := waitTerminal(t, ts, runOK(t, ts, p.PlanID).JobID); j.State != wire.JobCompleted {
+		t.Fatalf("%s", j.State)
+	}
+	if got != "echo this\n" || !saw {
+		t.Fatalf("the child read %q (stdin set: %v)", got, saw)
+	}
+	saw = true
+	p = prepareOK(t, ts, map[string]any{"cmd": "go test", "cwd": "home://src"})
+	waitTerminal(t, ts, runOK(t, ts, p.PlanID).JobID)
+	if saw {
+		t.Fatal("a plan without stdin got a stdin")
+	}
+}
+
+// jobs.cancel while the job waits for approval ends the job canceled: no
+// other work is pending (PROTOCOL section 5).
+func TestCancelDuringTheApprovalWaitCancelsTheJob(t *testing.T) {
+	r := onRisk()
+	r.ExecApproval = "always"
+	fr := &fakeRunner{}
+	ts := newExecServer(t, r, fr, time.Minute)
+	p := prepareOK(t, ts, map[string]any{"cmd": "go test", "cwd": "home://src"})
+	j := waitState(t, ts, runOK(t, ts, p.PlanID).JobID, wire.JobAuthRequired)
+	_, resp := rpc(t, ts.ctl, "", "reeve.jobs.cancel", map[string]any{"jobId": j.JobID}, nil)
+	var canceled wire.Job
+	if err := json.Unmarshal(okResult(t, resp), &canceled); err != nil || canceled.State != wire.JobCanceled {
+		t.Fatalf("cancel returned %s (%v)", canceled.State, err)
+	}
+	if j = waitTerminal(t, ts, j.JobID); j.State != wire.JobCanceled || j.Phase != "" {
+		t.Fatalf("%s phase %q", j.State, j.Phase)
+	}
+	evs := events(t, ts, j.JobID)
+	last := evs[len(evs)-1]
+	if last.Kind != wire.EvJobPhase || !strings.Contains(string(last.Payload), `"reason":"canceled"`) {
+		t.Fatalf("last event %s %s", last.Kind, last.Payload)
+	}
+	if fr.calls != 0 {
+		t.Fatal("the plan ran")
+	}
+	// The pending request was decided cancelled (the wire outcome keeps two
+	// l's) and its resolution is an event and an audit row.
+	var resolved bool
+	for _, e := range evs {
+		if e.Kind == wire.EvApprovalResolved && strings.Contains(string(e.Payload), `"kind":"canceled"`) && strings.Contains(string(e.Payload), `"outcome":"cancelled"`) {
+			resolved = true
+		}
+	}
+	if !resolved {
+		t.Fatalf("no resolution event: %+v", evs)
+	}
+	audited := false
+	for _, row := range auditRows(t, ts.home) {
+		if row.Kind == "approval" && row.Outcome == "canceled" {
+			audited = true
+		}
+	}
+	if !audited {
+		t.Fatal("no audit row for the canceled request")
+	}
+}
+
+// A human's decision that reached the store before the job's cancel (or
+// the window's end) is the stored outcome: the daemon records no
+// contradicting approval.resolved event and no audit row over it.
+func TestAPendingResolutionIsRecordedOnlyWhenTheDecisionLands(t *testing.T) {
+	r := onRisk()
+	r.ExecApproval = "always"
+	ts := newExecServer(t, r, &fakeRunner{}, time.Minute)
+	p := prepareOK(t, ts, map[string]any{"cmd": "go test", "cwd": "home://src"})
+	j := waitState(t, ts, runOK(t, ts, p.PlanID).JobID, wire.JobAuthRequired)
+	reqs, err := ts.s.opt.Jobs.Approvals(j.JobID)
+	if err != nil || len(reqs) != 1 {
+		t.Fatalf("approvals %v %v", reqs, err)
+	}
+	req := reqs[0].Approval.Request
+	// The human's decision reaches the store first, without the daemon
+	// seeing it: a cancel or a timeout after that finds nothing to decide.
+	allow := wire.ApprovalOutcome{Outcome: wire.ApprovalSelected, OptionID: "allow-once"}
+	if err := ts.s.opt.Jobs.DecideApproval(j.JobID, req.RequestID, allow); err != nil {
+		t.Fatal(err)
+	}
+	ts.s.cancelPending(j, []wire.ApprovalRequest{req})
+	ts.s.timeoutPending(j, []wire.ApprovalRequest{req})
+	for _, e := range events(t, ts, j.JobID) {
+		if e.Kind == wire.EvApprovalResolved {
+			t.Fatalf("a resolution was recorded over the human's decision: %s", e.Payload)
+		}
+	}
+	for _, row := range auditRows(t, ts.home) {
+		if row.Kind == "approval" && row.Outcome != "requested" {
+			t.Fatalf("audit row over the human's decision: %+v", row)
+		}
+	}
+	a, ok, _ := ts.s.opt.Jobs.Approval(j.JobID, req.RequestID)
+	if !ok || a.Outcome.OptionID != "allow-once" {
+		t.Fatalf("the stored outcome %+v", a.Outcome)
+	}
+}
+
+// Two decisions on one request at once: one lands and the other is
+// invalid_params, whichever path it took, never internal_error.
+func TestADecisionThatLostTheRaceIsInvalidParams(t *testing.T) {
+	ts := newExecServer(t, onRisk(), &fakeRunner{}, time.Minute)
+	for i := range 20 {
+		jobID := "j-race-" + strconv.Itoa(i)
+		if err := ts.s.opt.Jobs.PutJob(wire.Job{JobID: jobID, State: wire.JobAuthRequired}); err != nil {
+			t.Fatal(err)
+		}
+		req := approvalRequest(policy.KindCommand, wire.Plan{PlanID: "p-race"})
+		if err := ts.s.opt.Jobs.PutApproval(jobID, req); err != nil {
+			t.Fatal(err)
+		}
+		o := wire.ApprovalOutcome{Outcome: wire.ApprovalSelected, OptionID: "allow-once"}
+		errs := make(chan *wire.Error, 2)
+		start := make(chan struct{})
+		var wg sync.WaitGroup
+		for range 2 {
+			wg.Add(1)
+			go func() {
+				defer wg.Done()
+				<-start
+				_, e := ts.s.approvalDecide(identity.Owner, jobID, req.RequestID, o)
+				errs <- e
+			}()
+		}
+		close(start)
+		wg.Wait()
+		close(errs)
+		won := 0
+		for e := range errs {
+			if e == nil {
+				won++
+				continue
+			}
+			if e.Code != wire.CodeInvalidParams || e.Message != "request "+req.RequestID+" is already decided" {
+				t.Fatalf("loser: %+v", e)
+			}
+		}
+		if won != 1 {
+			t.Fatalf("iteration %d: %d winners", i, won)
+		}
+	}
+}
+
+// Every audit row names who the principal acted for, and an allowed plan
+// that still needs approval is audited as allowed, with the rule that asks.
+func TestAuditRowsCarryOnBehalfOfAndAnAllowedVerdictsRule(t *testing.T) {
+	ts := newExecServer(t, onRisk(), &fakeRunner{result: exec.Result{ExitCode: 0}}, time.Minute)
+	alice := wire.Subject{Subject: "user:alice", Kind: "human", Name: "Alice"}
+	p := wire.Principal{Subject: "local", Kind: "local", Source: "control", Owner: true, OnBehalfOf: &alice}
+	plan, werr := ts.s.execPrepare(p, "", wire.ExecPlan{Cmd: "go test", Cwd: "home://src", Env: map[string]string{"PATH": "/tmp/bin"}})
+	if werr != nil {
+		t.Fatalf("prepare: %+v", werr)
+	}
+	if !plan.NeedsApproval {
+		t.Fatal("a redirecting env key does not ask")
+	}
+	rows := auditRows(t, ts.home)
+	last := rows[len(rows)-1]
+	if last.Kind != "decision" || last.Outcome != "allowed" || last.Rule != "env.redirect" || !strings.Contains(last.Detail, "PATH") || last.OnBehalfOf == nil || last.OnBehalfOf.Subject != "user:alice" {
+		t.Fatalf("decision row %+v", last)
+	}
+	j, werr := ts.s.execRun(context.Background(), p, plan.PlanID)
+	if werr != nil {
+		t.Fatalf("run: %+v", werr)
+	}
+	waitState(t, ts, j.JobID, wire.JobAuthRequired)
+	for _, row := range auditRows(t, ts.home) {
+		if row.Kind == "approval" && (row.OnBehalfOf == nil || row.OnBehalfOf.Subject != "user:alice") {
+			t.Fatalf("approval row without onBehalfOf: %+v", row)
+		}
+	}
+	// A denial is still denied, with its rule.
+	if _, werr := ts.s.execPrepare(p, "", wire.ExecPlan{Cmd: "go test", Cwd: "home://private"}); werr == nil {
+		t.Fatal("a denied plan prepared")
+	}
+	rows = auditRows(t, ts.home)
+	last = rows[len(rows)-1]
+	if last.Outcome != "denied" || last.Rule != "repos.allow" || last.OnBehalfOf == nil {
+		t.Fatalf("denied row %+v", last)
+	}
+}
+
+// The card advertises exec exactly when the daemon has a job store and a
+// runner (the default runner counts); the signed card says so too, and a
+// refreshed card keeps it.
+func TestTheCardAdvertisesExecExactlyWhenTheDaemonRunsJobs(t *testing.T) {
+	store, err := jobs.Open(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = store.Close() })
+	_, priv, err := ed25519.GenerateKey(rand.Reader)
+	if err != nil {
+		t.Fatal(err)
+	}
+	opts := func(j *jobs.Store, r Runner) Options {
+		return Options{
+			Config: &config.Config{Node: config.Node{Name: "win11-pro"}}, Key: priv, Card: builtCard(time.Now().UTC()),
+			Jobs: j, Runner: r, Log: slog.New(slog.NewTextHandler(io.Discard, nil)),
+		}
+	}
+	with := New(opts(store, (&fakeRunner{}).run))
+	if !with.Card().Policy.Exec {
+		t.Fatal("a daemon with a store and a runner advertises exec:false")
+	}
+	if err := card.Verify(with.Card(), priv.Public().(ed25519.PublicKey)); err != nil {
+		t.Fatalf("the flag broke the signature: %v", err)
+	}
+	with.SetCard(builtCard(time.Now().UTC()))
+	if !with.Card().Policy.Exec {
+		t.Fatal("a refreshed card lost exec:true")
+	}
+	if New(opts(nil, (&fakeRunner{}).run)).Card().Policy.Exec {
+		t.Fatal("a daemon without a store advertises exec:true")
+	}
+	if !New(opts(store, nil)).Card().Policy.Exec {
+		t.Fatal("a daemon with a store and the default runner advertises exec:false")
+	}
+}
+
+// durations.maxSec bounds a plan that names no timeout: the job fails with
+// reason timeout within the cap.
+func TestMaxSecBoundsAPlanWithoutATimeout(t *testing.T) {
+	r := onRisk()
+	r.MaxSec = 1
+	fr := &fakeRunner{block: true}
+	ts := newExecServer(t, r, fr, time.Minute)
+	p := prepareOK(t, ts, map[string]any{"cmd": "go test", "cwd": "home://src"})
+	began := time.Now()
+	j := waitTerminal(t, ts, runOK(t, ts, p.PlanID).JobID)
+	if took := time.Since(began); took > 3*time.Second {
+		t.Fatalf("the cap took %v to land", took)
+	}
+	if j.State != wire.JobFailed {
+		t.Fatalf("%s; events %+v", j.State, events(t, ts, j.JobID))
+	}
+	evs := events(t, ts, j.JobID)
+	if !strings.Contains(string(evs[len(evs)-1].Payload), `"reason":"timeout"`) {
+		t.Fatalf("last event %s", evs[len(evs)-1].Payload)
+	}
+}
+
+// realTemp is a temp dir with its symlinks resolved: on macOS a temp dir
+// sits under /var, which is a link, and the policy must name the real path.
+func realTemp(t *testing.T) string {
+	t.Helper()
+	p, err := filepath.EvalSymlinks(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	return p
+}
+
+// A repos.allow root that is an absolute path cannot be left through a
+// symlink: prepare matches the path as written, run matches where it
+// resolves before anything starts.
+func TestRunRechecksThePolicyAgainstTheResolvedDirectory(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("a symlink needs a privilege on windows")
+	}
+	root, outside := realTemp(t), realTemp(t)
+	if err := os.Symlink(outside, filepath.Join(root, "link")); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Mkdir(filepath.Join(root, "real"), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	r := onRisk()
+	r.Repos = []string{root}
+	fr := &fakeRunner{result: exec.Result{ExitCode: 0}}
+	ts := newExecServer(t, r, fr, time.Minute)
+	p := prepareOK(t, ts, map[string]any{"cmd": "go test", "cwd": filepath.Join(root, "link")})
+	j := waitTerminal(t, ts, runOK(t, ts, p.PlanID).JobID)
+	if j.State != wire.JobRejected || fr.calls != 0 {
+		t.Fatalf("%s calls %d; events %+v", j.State, fr.calls, events(t, ts, j.JobID))
+	}
+	evs := events(t, ts, j.JobID)
+	if evs[len(evs)-1].Kind != wire.EvJobPhase || !strings.Contains(string(evs[len(evs)-1].Payload), `"reason":"policy_denied"`) {
+		t.Fatalf("last event %s", evs[len(evs)-1].Payload)
+	}
+	rows := auditRows(t, ts.home)
+	if last := rows[len(rows)-1]; last.Kind != "decision" || last.Outcome != "denied" || last.Rule != "repos.allow" {
+		t.Fatalf("audit row %+v", last)
+	}
+	// A directory that resolves under the root still runs.
+	p = prepareOK(t, ts, map[string]any{"cmd": "go test", "cwd": filepath.Join(root, "real")})
+	if j = waitTerminal(t, ts, runOK(t, ts, p.PlanID).JobID); j.State != wire.JobCompleted || fr.calls != 1 {
+		t.Fatalf("under the root: %s calls %d; events %+v", j.State, fr.calls, events(t, ts, j.JobID))
+	}
+}
+
+// A rule change between prepare and run is honored: the plan is evaluated
+// again before the process starts.
+func TestRunHonorsARuleChangedAfterPrepare(t *testing.T) {
+	fr := &fakeRunner{result: exec.Result{ExitCode: 0}}
+	ts := newExecServer(t, onRisk(), fr, time.Minute)
+	p := prepareOK(t, ts, map[string]any{"cmd": "go test", "cwd": "home://src"})
+	changed := onRisk()
+	changed.CommandsDeny = []string{"go test*"}
+	ts.s.opt.Policy = policy.New(changed)
+	j := waitTerminal(t, ts, runOK(t, ts, p.PlanID).JobID)
+	if j.State != wire.JobRejected || fr.calls != 0 {
+		t.Fatalf("%s calls %d; events %+v", j.State, fr.calls, events(t, ts, j.JobID))
+	}
+	rows := auditRows(t, ts.home)
+	if last := rows[len(rows)-1]; last.Outcome != "denied" || last.Rule != "commands.deny" || last.Op != "exec.run" {
+		t.Fatalf("audit row %+v", last)
+	}
+}
+
+// A cwd that no longer resolves is rejected with rule cwd before anything
+// starts.
+func TestRunRejectsACwdThatNoLongerResolves(t *testing.T) {
+	root := realTemp(t)
+	r := onRisk()
+	r.Repos = []string{root}
+	fr := &fakeRunner{result: exec.Result{ExitCode: 0}}
+	ts := newExecServer(t, r, fr, time.Minute)
+	missing := filepath.Join(root, "missing")
+	p := prepareOK(t, ts, map[string]any{"cmd": "go test", "cwd": missing})
+	j := waitTerminal(t, ts, runOK(t, ts, p.PlanID).JobID)
+	if j.State != wire.JobRejected || fr.calls != 0 {
+		t.Fatalf("%s calls %d", j.State, fr.calls)
+	}
+	rows := auditRows(t, ts.home)
+	if last := rows[len(rows)-1]; last.Outcome != "denied" || last.Rule != "cwd" || !strings.Contains(last.Detail, missing) {
+		t.Fatalf("audit row %+v", last)
+	}
+}
+
+// Output lines are batched into transactions but reach the event log in
+// order, with contiguous seqs, and every one of them before the terminal
+// event.
+func TestOutputLinesAreBatchedAndLandBeforeTheTerminalEvent(t *testing.T) {
+	lines := make([]string, 300)
+	for i := range lines {
+		lines[i] = fmt.Sprintf("l-%03d", i)
+	}
+	fr := &fakeRunner{lines: lines, result: exec.Result{ExitCode: 0}}
+	ts := newExecServer(t, onRisk(), fr, time.Minute)
+	p := prepareOK(t, ts, map[string]any{"cmd": "go test", "cwd": "home://src"})
+	j := waitTerminal(t, ts, runOK(t, ts, p.PlanID).JobID)
+	if j.State != wire.JobCompleted {
+		t.Fatalf("%s", j.State)
+	}
+	evs := events(t, ts, j.JobID)
+	var got []string
+	for i, e := range evs {
+		if e.Seq != uint64(i+1) {
+			t.Fatalf("event %d has seq %d", i, e.Seq)
+		}
+		if e.Kind == wire.EvLogLine {
+			var l logLine
+			_ = json.Unmarshal(e.Payload, &l)
+			got = append(got, l.Line)
+		}
+	}
+	if len(got) != len(lines) {
+		t.Fatalf("%d lines became %d events", len(lines), len(got))
+	}
+	for i := range lines {
+		if got[i] != lines[i] {
+			t.Fatalf("line %d is %q", i, got[i])
+		}
+	}
+	last := evs[len(evs)-1]
+	if last.Kind != wire.EvJobPhase || !strings.Contains(string(last.Payload), `"phase":"completed"`) {
+		t.Fatalf("the terminal event is not last: %s %s", last.Kind, last.Payload)
+	}
+	if j = getJob(t, ts, j.JobID); j.LastSeq != last.Seq {
+		t.Fatalf("lastEventSeq %d, last event %d", j.LastSeq, last.Seq)
+	}
+}
+
+// One answer is bounded: at most 500 events and about half of wire.MaxBody,
+// whatever the job produced. A chatty job is read with the cursor; the
+// client's MaxBody reader never sees an answer it would cut off.
+func TestEventsAnswersAreBoundedAndPageThrough(t *testing.T) {
+	lines := make([]string, 1200)
+	for i := range lines {
+		lines[i] = strings.Repeat("x", 2000) // 1200 x 2 KiB: 2.4 MB of payloads alone
+	}
+	fr := &fakeRunner{lines: lines, result: exec.Result{ExitCode: 0}}
+	ts := newExecServer(t, onRisk(), fr, time.Minute)
+	p := prepareOK(t, ts, map[string]any{"cmd": "go test", "cwd": "home://src"})
+	j := waitTerminal(t, ts, runOK(t, ts, p.PlanID).JobID)
+	total, pages := 0, 0
+	var cursor uint64
+	for {
+		_, resp := rpc(t, ts.ctl, "", "reeve.jobs.events", map[string]any{"jobId": j.JobID, "cursor": cursor}, nil)
+		raw := okResult(t, resp)
+		var r struct {
+			Events     []wire.Event `json:"events"`
+			NextCursor uint64       `json:"nextCursor"`
+			State      string       `json:"state"`
+		}
+		if err := json.Unmarshal(raw, &r); err != nil {
+			t.Fatal(err)
+		}
+		if len(r.Events) == 0 {
+			break
+		}
+		pages++
+		if len(r.Events) > 500 {
+			t.Fatalf("page %d carries %d events", pages, len(r.Events))
+		}
+		if len(raw) > wire.MaxBody/2 {
+			t.Fatalf("page %d is %d bytes, over half of MaxBody", pages, len(raw))
+		}
+		total += len(r.Events)
+		if r.NextCursor <= cursor {
+			t.Fatalf("cursor did not advance past %d", cursor)
+		}
+		cursor = r.NextCursor
+	}
+	if total != int(j.LastSeq) {
+		t.Fatalf("paged through %d of %d events", total, j.LastSeq)
+	}
+	if pages < 3 {
+		t.Fatalf("%d events came in %d pages: the bound is not applied", total, pages)
+	}
+	if r := events(t, ts, j.JobID); len(r) != total {
+		t.Fatalf("events() read %d of %d", len(r), total)
+	}
+}
+
+// The terminal job.phase event carries the output tails; with 1 MiB tails
+// on both streams it would be the one answer a client cannot read.
+func TestTheTerminalEventFitsOneAnswer(t *testing.T) {
+	fr := &fakeRunner{result: exec.Result{ExitCode: 0, StdoutTail: strings.Repeat("x", 1<<20), StderrTail: strings.Repeat("y", 1<<20)}}
+	ts := newExecServer(t, onRisk(), fr, time.Minute)
+	p := prepareOK(t, ts, map[string]any{"cmd": "go test", "cwd": "home://src"})
+	j := waitTerminal(t, ts, runOK(t, ts, p.PlanID).JobID)
+	evs := events(t, ts, j.JobID)
+	last := evs[len(evs)-1]
+	var phase struct {
+		StdoutTail string `json:"stdoutTail"`
+		StderrTail string `json:"stderrTail"`
+	}
+	if err := json.Unmarshal(last.Payload, &phase); err != nil {
+		t.Fatal(err)
+	}
+	if size := len(last.Payload); size > wire.MaxBody/2 {
+		t.Fatalf("the terminal event is %d bytes, over half of MaxBody", size)
+	}
+	if phase.StdoutTail == "" || phase.StderrTail == "" {
+		t.Fatalf("the tails vanished from the terminal event: %d %d", len(phase.StdoutTail), len(phase.StderrTail))
+	}
+}
+
+// A job whose goroutine does not stop answers an internal_error that names
+// the job, not the store.
+func TestCancelOfAJobThatDoesNotStopIsADistinctError(t *testing.T) {
+	ts := newExecServer(t, onRisk(), &fakeRunner{}, time.Minute)
+	j := wire.Job{JobID: "j-stuck", State: wire.JobWorking}
+	if err := ts.s.opt.Jobs.PutJob(j); err != nil {
+		t.Fatal(err)
+	}
+	ts.s.runs.add(j.JobID, &run{cancel: func() {}, wake: make(chan struct{}, 1), done: make(chan struct{})})
+	old := cancelGrace
+	cancelGrace = 20 * time.Millisecond
+	t.Cleanup(func() { cancelGrace = old })
+	_, resp := rpc(t, ts.ctl, "", "reeve.jobs.cancel", map[string]any{"jobId": j.JobID}, nil)
+	if e := wantError(t, resp, nil); e.Code != wire.CodeInternalError || e.Message != "job j-stuck did not stop within 30s" {
+		t.Fatalf("%+v", e)
+	}
+}
+
+// jobs.events never holds a connection longer than 30 s.
+func TestEventsWaitMsIsCapped(t *testing.T) {
+	if clampWaitMs(600000) != 30000 || clampWaitMs(500) != 500 || clampWaitMs(-1) != 0 {
+		t.Fatal("waitMs is not clamped to [0, 30000]")
+	}
+}
+
+// Job.phase is running while the process works and empty once the job is
+// terminal; the job.phase payload keeps the state the job entered.
+func TestTheJobCarriesItsPhaseWhileWorking(t *testing.T) {
+	fr := &fakeRunner{block: true, started: make(chan struct{})}
+	ts := newExecServer(t, onRisk(), fr, time.Minute)
+	p := prepareOK(t, ts, map[string]any{"cmd": "go test", "cwd": "home://src"})
+	j := runOK(t, ts, p.PlanID)
+	select {
+	case <-fr.started:
+	case <-time.After(5 * time.Second):
+		t.Fatal("the runner never started")
+	}
+	if j = getJob(t, ts, j.JobID); j.State != wire.JobWorking || j.Phase != "running" {
+		t.Fatalf("%s phase %q", j.State, j.Phase)
+	}
+	_, resp := rpc(t, ts.ctl, "", "reeve.jobs.cancel", map[string]any{"jobId": j.JobID}, nil)
+	var done wire.Job
+	if err := json.Unmarshal(okResult(t, resp), &done); err != nil || done.State != wire.JobCanceled || done.Phase != "" {
+		t.Fatalf("%s phase %q (%v)", done.State, done.Phase, err)
+	}
+	var working bool
+	for _, e := range events(t, ts, j.JobID) {
+		if e.Kind == wire.EvJobPhase && strings.Contains(string(e.Payload), `"phase":"working"`) {
+			working = true
+		}
+	}
+	if !working {
+		t.Fatal("the working phase is not an event")
+	}
+}
+
+// Free text spells canceled with one l, like the job state; only the
+// approval outcome keeps two.
+func TestEventsCanceledByTheCallerSayCanceled(t *testing.T) {
+	ts := newExecServer(t, onRisk(), &fakeRunner{}, time.Minute)
+	if err := ts.s.opt.Jobs.PutJob(wire.Job{JobID: "j-idle", State: wire.JobWorking}); err != nil {
+		t.Fatal(err)
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	errc := make(chan *wire.Error, 1)
+	go func() {
+		_, e := ts.s.jobEvents(ctx, "j-idle", 0, 0, 5000)
+		errc <- e
+	}()
+	cancel()
+	select {
+	case e := <-errc:
+		if e == nil || e.Code != wire.CodeInternalError || e.Message != "the request was canceled" {
+			t.Fatalf("%+v", e)
+		}
+	case <-time.After(3 * time.Second):
+		t.Fatal("a canceled events call did not return")
 	}
 }
 

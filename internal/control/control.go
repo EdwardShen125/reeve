@@ -25,7 +25,8 @@ func Path(home string) string {
 }
 
 // Listen opens the control endpoint for a daemon. The parent directory is
-// created 0700, the endpoint is 0600 (unix) or owner-only by ACL (Windows).
+// created 0700, the endpoint is 0600 (unix) or, on Windows, a named pipe
+// whose ACL admits the owner, SYSTEM and Administrators.
 // A socket file left by a daemon that died is taken over; a live one is
 // ErrRunning, and the listener behind it is left alone.
 func Listen(home string) (net.Listener, error) {

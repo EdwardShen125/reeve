@@ -87,21 +87,45 @@ func Run(ctx context.Context, x wire.ExecPlan, o Options) (Result, error) {
 	lines := make(chan string, 256)
 	var tailOut, tailErr tail
 	var wg sync.WaitGroup
-	pump := func(r io.Reader, t *tail, full io.Writer) {
+	pump := func(r *io.PipeReader, t *tail, full io.Writer) {
 		defer wg.Done()
-		sc := bufio.NewScanner(r)
-		sc.Buffer(make([]byte, 0, 64*1024), 1<<20)
-		for sc.Scan() {
-			l := sc.Text()
-			t.add(l)
-			if full != nil {
-				_, _ = io.WriteString(full, l+"\n")
+		// Closing the reader releases os/exec's copy goroutine wherever it
+		// is blocked in Write, so Wait can return.
+		defer func() { _ = r.Close() }()
+		br := bufio.NewReaderSize(r, pieceCap)
+		continuing := false // the previous piece was cut off by the buffer
+		for {
+			piece, ended, rerr := nextPiece(br)
+			// A newline that ends a line cut in pieces is not a line of
+			// its own.
+			if piece != "" || (ended && !continuing) {
+				t.add(piece)
+				if full != nil {
+					_, _ = io.WriteString(full, piece)
+				}
+				if ctx.Err() == nil {
+					select {
+					case lines <- piece:
+					case <-ctx.Done():
+					}
+				}
 			}
-			select {
-			case lines <- l:
-			case <-ctx.Done():
-				return
+			if full != nil && ended {
+				_, _ = io.WriteString(full, "\n")
 			}
+			// After ctx is done the pump keeps reading, only without
+			// forwarding: the child must never block on output nobody
+			// takes, and Wait must never wait on us.
+			if rerr == nil {
+				continuing = false
+				continue
+			}
+			if errors.Is(rerr, bufio.ErrBufferFull) {
+				continuing = true
+				continue
+			}
+			// EOF, a closed pipe or a read error: the stream is over.
+			return
 		}
 	}
 	wg.Add(2)
@@ -116,11 +140,24 @@ func Run(ctx context.Context, x wire.ExecPlan, o Options) (Result, error) {
 		}
 		close(done)
 	}()
+	// Every exit path from here ends the pumps, closes the lines channel
+	// and lets the consumer go: a run leaves no goroutine behind.
+	var once sync.Once
+	release := func() {
+		once.Do(func() {
+			// os/exec closes its own pipes after the copy, not the writers
+			// we handed it; the pumps see EOF only once we do.
+			_ = outW.Close()
+			_ = errW.Close()
+			wg.Wait()
+			close(lines)
+			<-done
+		})
+	}
+	defer release()
 
 	start := time.Now()
 	if err := cmd.Start(); err != nil {
-		_ = outW.Close()
-		_ = errW.Close()
 		return res, fmt.Errorf("exec: start %s: %w", argv[0], err)
 	}
 	if err := k.started(); err != nil {
@@ -130,14 +167,8 @@ func Run(ctx context.Context, x wire.ExecPlan, o Options) (Result, error) {
 	}
 	defer k.close()
 	waitErr := cmd.Wait()
-	// os/exec closes its own pipes after the copy, not the writers we handed
-	// it; the pumps see EOF only once we do.
-	_ = outW.Close()
-	_ = errW.Close()
+	release()
 	res.Duration = time.Since(start)
-	wg.Wait()
-	close(lines)
-	<-done
 	res.StdoutTail, res.StderrTail, res.Truncated = tailOut.String(), tailErr.String(), tailOut.truncated || tailErr.truncated
 	if ctxErr := ctx.Err(); ctxErr != nil {
 		// Running out of time is a result, like a non-zero exit; only a
@@ -150,6 +181,13 @@ func Run(ctx context.Context, x wire.ExecPlan, o Options) (Result, error) {
 		res.FailReason = "canceled"
 		return res, ctxErr
 	}
+	if errors.Is(waitErr, exec.ErrWaitDelay) && cmd.ProcessState != nil {
+		// The process exited; something it left behind still held the
+		// pipes after WaitDelay. That is the process's result, not a
+		// runner failure.
+		res.ExitCode = cmd.ProcessState.ExitCode()
+		return res, nil
+	}
 	if waitErr != nil {
 		var ee *exec.ExitError
 		if errors.As(waitErr, &ee) {
@@ -161,6 +199,27 @@ func Run(ctx context.Context, x wire.ExecPlan, o Options) (Result, error) {
 	}
 	res.ExitCode = 0
 	return res, nil
+}
+
+// pieceCap is the read buffer of an output pump, and so the longest piece
+// a line is cut into.
+const pieceCap = 64 * 1024
+
+// nextPiece reads the next piece of a stream through br: a line without
+// its newline (and without the carriage return before it), or a full
+// buffer of a line that is longer. ended says the piece ends at a
+// newline. The error is bufio.ErrBufferFull when the line goes on, io.EOF
+// or a read error when the stream is over, nil otherwise.
+func nextPiece(br *bufio.Reader) (piece string, ended bool, err error) {
+	b, err := br.ReadSlice('\n')
+	if len(b) > 0 && b[len(b)-1] == '\n' {
+		ended = true
+		b = b[:len(b)-1]
+		if len(b) > 0 && b[len(b)-1] == '\r' {
+			b = b[:len(b)-1]
+		}
+	}
+	return string(b), ended, err
 }
 
 // tail keeps the last Cap bytes of a stream.
@@ -191,9 +250,14 @@ func (t *tail) String() string {
 	return s
 }
 
-// ResolveDir turns a plan's cwd into a directory path: home:// and ~ are
-// the user's home; a relative path is under it; an absolute one is itself.
-// A directory that does not exist is an error before anything starts.
+// ResolveDir turns a plan's cwd into the real directory the child runs
+// in, agreeing with the policy's view of it: home://, ~, home://x, ~/x and
+// a relative path are under the user's home directory, and a symlink on
+// the way must not lead out of it (the policy matched the path, not where
+// it points). An absolute path is resolved through its symlinks and must
+// be a directory; whether it is allowed is the policy's business. The
+// path returned is the real one, and a directory that does not exist is
+// an error before anything starts.
 func ResolveDir(cwd string) (string, error) {
 	home, err := os.UserHomeDir()
 	if err != nil {
@@ -202,20 +266,60 @@ func ResolveDir(cwd string) (string, error) {
 	p := strings.ReplaceAll(cwd, "\\", "/")
 	switch {
 	case p == "" || p == "home://" || p == "~":
-		p = home
+		p = ""
 	case strings.HasPrefix(p, "home://"):
-		p = filepath.Join(home, filepath.FromSlash(p[len("home://"):]))
+		p = strings.TrimLeft(p[len("home://"):], "/")
 	case strings.HasPrefix(p, "~/"):
-		p = filepath.Join(home, filepath.FromSlash(p[2:]))
+		p = p[2:]
+	case strings.HasPrefix(p, "~"):
+		// ~src is a plain name here, not the home directory.
+		return "", fmt.Errorf("exec: working directory %s: only ~ and ~/ name the home directory", cwd)
 	case filepath.IsAbs(p):
+		return realDir(cwd, filepath.FromSlash(p))
 	default:
-		p = filepath.Join(home, filepath.FromSlash(p))
+		// A relative path is under the home directory.
 	}
-	st, err := os.Stat(p)
+	abs := filepath.Join(home, filepath.FromSlash(p))
+	if escapes(home, abs) {
+		return "", outsideHome(cwd)
+	}
+	real, err := realDir(cwd, abs)
+	if err != nil {
+		return "", err
+	}
+	// The policy matched the path, not where its symlinks point.
+	realHome, err := filepath.EvalSymlinks(home)
+	if err != nil {
+		return "", fmt.Errorf("exec: home directory: %w", err)
+	}
+	if escapes(realHome, real) {
+		return "", outsideHome(cwd)
+	}
+	return real, nil
+}
+
+func outsideHome(cwd string) error {
+	return fmt.Errorf("exec: working directory %s resolves outside the home directory", cwd)
+}
+
+// escapes reports whether p is not under root: filepath.Rel gives a path
+// that climbs, or none at all.
+func escapes(root, p string) bool {
+	rel, err := filepath.Rel(root, p)
+	return err != nil || rel == ".." || strings.HasPrefix(rel, ".."+string(filepath.Separator))
+}
+
+// realDir resolves p through its symlinks and checks it is a directory.
+func realDir(cwd, p string) (string, error) {
+	real, err := filepath.EvalSymlinks(p)
+	if err != nil {
+		return "", fmt.Errorf("exec: working directory %s: %w", cwd, err)
+	}
+	st, err := os.Stat(real)
 	if err != nil || !st.IsDir() {
 		return "", fmt.Errorf("exec: working directory %s: not a directory", cwd)
 	}
-	return p, nil
+	return real, nil
 }
 
 func environ(overrides map[string]string) ([]string, error) {
@@ -233,8 +337,9 @@ func environ(overrides map[string]string) ([]string, error) {
 }
 
 // splitArgs splits a command line into words without a shell: spaces
-// separate, single and double quotes keep words together, a backslash
-// escapes the next character outside single quotes.
+// separate, single and double quotes keep words together, and a backslash
+// escapes the next character only inside double quotes (everywhere else
+// it is itself).
 func splitArgs(s string) ([]string, error) {
 	var args []string
 	var cur strings.Builder
@@ -275,3 +380,31 @@ func splitArgs(s string) ([]string, error) {
 	}
 	return args, nil
 }
+
+// JoinArgs is the inverse of splitArgs: it joins an argv into the one
+// string a plan carries, quoting each argument exactly as splitArgs
+// parses it, so `reeve exec -- sh -c "exit 3"` reaches the daemon as
+// sh -c 'exit 3' and not as sh -c exit 3. An argument that needs quotes
+// and holds no single quote goes in single quotes, where nothing is
+// escaped; one that holds a single quote goes in double quotes, with
+// its backslashes and double quotes escaped (the shell's way of ending a
+// single-quoted word, backslash, quote, reopening cannot be used here:
+// outside double quotes a backslash is itself, to this splitter).
+func JoinArgs(args []string) string {
+	parts := make([]string, len(args))
+	for i, a := range args {
+		switch {
+		case a == "" || (strings.ContainsAny(a, " 	\"") && !strings.Contains(a, "'")):
+			parts[i] = "'" + a + "'"
+		case strings.ContainsAny(a, " 	'"):
+			parts[i] = `"` + quoted.Replace(a) + `"`
+		default:
+			parts[i] = a
+		}
+	}
+	return strings.Join(parts, " ")
+}
+
+// quoted escapes what a double quote escapes, for an argument inside
+// double quotes.
+var quoted = strings.NewReplacer(`\`, `\\`, `"`, `\"`)

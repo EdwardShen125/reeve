@@ -13,6 +13,7 @@ import (
 	"github.com/spf13/cobra"
 	"golang.org/x/term"
 
+	"github.com/EdwardShen125/reeve/internal/exec"
 	"github.com/EdwardShen125/reeve/internal/rpcclient"
 	"github.com/EdwardShen125/reeve/internal/wire"
 )
@@ -54,11 +55,25 @@ func newExecCmd() *cobra.Command {
 	cmd := &cobra.Command{
 		Use:   "exec [flags] -- <command>",
 		Short: "Run a command on this machine through its daemon, after the policy gates",
-		Args:  cobra.ArbitraryArgs,
+		Long: "Run a command on this machine through its daemon, after the policy gates.\n" +
+			"<command> is the words after --, each kept whole, or one quoted command line:\n" +
+			"  reeve exec -- go test ./...\n" +
+			"  reeve exec \"sh -c 'exit 3'\"\n" +
+			"The verb streams the job's events and exits with the job's exit code; a command\n" +
+			"that needs a human waits for `reeve approve` from another terminal.",
+		Args: cobra.ArbitraryArgs,
 		RunE: func(cmd *cobra.Command, args []string) error {
-			command := strings.Join(args, " ")
-			if command == "" {
+			if len(args) == 0 {
 				return fmt.Errorf("give the command after --")
+			}
+			// The shell already split the command line; quote each
+			// argument so the daemon splits it the same way. One
+			// argument with whitespace in it is a command line the
+			// shell was asked to keep whole (reeve exec "go test ./..."),
+			// and the daemon splits that.
+			command := exec.JoinArgs(args)
+			if len(args) == 1 && strings.ContainsAny(args[0], " \t") {
+				command = args[0]
 			}
 			c, root, err := clientFor("", home)
 			if err != nil {
@@ -92,7 +107,7 @@ func newExecCmd() *cobra.Command {
 	f.StringVar(&home, "home", "", "data root whose daemon to ask (default $REEVE_HOME or ~/reeve)")
 	f.StringVar(&cwd, "cwd", "", "working directory (home:// is the user's home)")
 	f.StringSliceVar(&env, "env", nil, "KEY=VALUE for the child (repeatable)")
-	f.IntVar(&timeoutSec, "timeoutSec", 0, "kill the command after this many seconds")
+	f.IntVar(&timeoutSec, "timeout-sec", 0, "kill the command after this many seconds")
 	f.BoolVar(&egress, "egress", false, "the command needs network egress")
 	return cmd
 }
@@ -160,7 +175,7 @@ func finish(out io.Writer, id, state string, p phase) error {
 		return nil
 	case p.ExitCode != nil && *p.ExitCode >= 0:
 		fmt.Fprintf(out, "job %s  %s  exit %d  %dms\n", id, state, *p.ExitCode, deref(p.DurationMs))
-		return fmt.Errorf("job %s %s: exit %d", id, state, *p.ExitCode)
+		return &exitError{code: *p.ExitCode, err: fmt.Errorf("job %s %s: exit %d", id, state, *p.ExitCode)}
 	default:
 		fmt.Fprintf(out, "job %s  %s  %s\n", id, state, p.Reason)
 		return fmt.Errorf("job %s %s: %s", id, state, p.Reason)
@@ -265,15 +280,26 @@ func newJobCmd() *cobra.Command {
 				return err
 			}
 			if withEvents {
-				var r eventsResult
-				if err := c.Call(cmd.Context(), "reeve.jobs.events", map[string]any{"jobId": args[0]}, &r); err != nil {
-					return explain(err, root)
-				}
 				enc.SetIndent("", "")
-				for _, e := range r.Events {
-					if err := enc.Encode(e); err != nil {
-						return err
+				// Pages, until the log is read: one answer is bounded.
+				var cursor uint64
+				for {
+					var r eventsResult
+					if err := c.Call(cmd.Context(), "reeve.jobs.events", map[string]any{"jobId": args[0], "cursor": cursor}, &r); err != nil {
+						return explain(err, root)
 					}
+					if len(r.Events) == 0 {
+						break
+					}
+					for _, e := range r.Events {
+						if err := enc.Encode(e); err != nil {
+							return err
+						}
+					}
+					if r.NextCursor <= cursor {
+						return fmt.Errorf("the daemon's event cursor did not move past %d", cursor)
+					}
+					cursor = r.NextCursor
 				}
 			}
 			return nil

@@ -18,7 +18,14 @@ func prepare(cmd *exec.Cmd) (*killer, error) {
 
 func (k *killer) started() error { return nil }
 
-func (k *killer) close() {}
+// close is what the Windows job's kill-on-close does on unix: once the
+// leader has exited, anything it left in its process group (a grandchild
+// holding the pipes) is killed too, so nothing outlives the run.
+func (k *killer) close() {
+	if p := k.cmd.Process; p != nil {
+		_ = syscall.Kill(-p.Pid, syscall.SIGKILL)
+	}
+}
 
 func (k *killer) kill() error {
 	p := k.cmd.Process

@@ -1,11 +1,15 @@
 package main
 
 import (
+	"bytes"
+	"errors"
+	"fmt"
 	"io"
 	"log/slog"
 	"os"
 	"path/filepath"
 	"runtime"
+	"strconv"
 	"strings"
 	"testing"
 	"time"
@@ -15,9 +19,11 @@ import (
 	"github.com/EdwardShen125/reeve/internal/config"
 	"github.com/EdwardShen125/reeve/internal/control"
 	"github.com/EdwardShen125/reeve/internal/daemon"
+	"github.com/EdwardShen125/reeve/internal/exec"
 	"github.com/EdwardShen125/reeve/internal/identity"
 	"github.com/EdwardShen125/reeve/internal/jobs"
 	"github.com/EdwardShen125/reeve/internal/policy"
+	"github.com/EdwardShen125/reeve/internal/wire"
 )
 
 // shortHome is a data root with a short path (the unix socket cap).
@@ -87,20 +93,34 @@ func allowPolicy(execApproval string) string {
 	return "node: { name: testbox }\npolicy:\n  repos: { allow: [home://] }\n  commands: { allow: [\"" + os.Args[0] + " *\"] }\n  execApproval: " + execApproval + "\n"
 }
 
-// TestHelperProcessCLI is the child of the exec tests.
+// TestHelperProcessCLI is the child of the exec tests. Its extra
+// arguments come back on one line, joined with |, so a test can see
+// where the argument boundaries were.
 func TestHelperProcessCLI(t *testing.T) {
 	if os.Getenv("REEVE_CLI_HELPER") != "1" {
 		return
 	}
 	_, _ = io.WriteString(os.Stdout, "helper-line\n")
 	_, _ = io.WriteString(os.Stderr, "helper-err\n")
+	if n, _ := strconv.Atoi(os.Getenv("REEVE_CLI_LINES")); n > 0 {
+		// A chatty child: more lines than one jobs.events page carries.
+		for i := range n {
+			fmt.Fprintf(os.Stdout, "line-%03d\n", i)
+		}
+	}
+	if len(os.Args) > 2 {
+		_, _ = io.WriteString(os.Stdout, "args:"+strings.Join(os.Args[2:], "|")+"\n")
+	}
 	if os.Getenv("REEVE_CLI_EXIT") == "3" {
 		os.Exit(3)
 	}
 	os.Exit(0)
 }
 
-func helperCmd() string { return os.Args[0] + " -test.run=TestHelperProcessCLI" }
+// helperArgv is the helper as the shell would pass it: one argv.
+func helperArgv(extra ...string) []string {
+	return append([]string{"--", os.Args[0], "-test.run=TestHelperProcessCLI"}, extra...)
+}
 
 // `reeve exec` prepares, runs and streams a command through the daemon over
 // the control endpoint; a pre-approved command needs no human, and a
@@ -110,7 +130,7 @@ func TestExecRunsACommandThroughTheDaemon(t *testing.T) {
 		t.Skip("the helper is the test binary, whose path on Windows carries spaces and backslashes the glob does not expect")
 	}
 	home := startExecDaemon(t, allowPolicy("on-risk"))
-	out, err := runRoot(t, "exec", "--home", home, "--cwd", "home://", "--env", "REEVE_CLI_HELPER=1", "--timeoutSec", "30", "--", helperCmd())
+	out, err := runRoot(t, append([]string{"exec", "--home", home, "--cwd", "home://", "--env", "REEVE_CLI_HELPER=1", "--timeout-sec", "30"}, helperArgv()...)...)
 	if err != nil {
 		t.Fatalf("%v\n%s", err, out)
 	}
@@ -124,11 +144,124 @@ func TestExecRunsACommandThroughTheDaemon(t *testing.T) {
 	if err != nil || !strings.Contains(out, "completed") || !strings.Contains(out, "exec") {
 		t.Fatalf("jobs: %v\n%s", err, out)
 	}
-	// A failing command: the verb exits with the job's code and says so.
+	// A failing command: the verb fails with the job's exit code and says so.
 	t.Setenv("REEVE_CLI_EXIT", "3")
-	out, err = runRoot(t, "exec", "--home", home, "--cwd", "home://", "--env", "REEVE_CLI_HELPER=1", "--", helperCmd())
+	out, err = runRoot(t, append([]string{"exec", "--home", home, "--cwd", "home://", "--env", "REEVE_CLI_HELPER=1"}, helperArgv()...)...)
 	if err == nil || !strings.Contains(err.Error(), "exit 3") || !strings.Contains(out, "failed") {
 		t.Fatalf("exit 3: %v\n%s", err, out)
+	}
+	var xe *exitError
+	if !errors.As(err, &xe) || xe.code != 3 {
+		t.Fatalf("the verb's error does not carry the job's exit code: %v", err)
+	}
+}
+
+// The command line the shell split reaches the daemon with its argument
+// boundaries: an argument with spaces in it is one argument, not two.
+func TestExecKeepsArgumentBoundaries(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("see TestExecRunsACommandThroughTheDaemon")
+	}
+	home := startExecDaemon(t, allowPolicy("on-risk"))
+	out, err := runRoot(t, append([]string{"exec", "--home", home, "--cwd", "home://", "--env", "REEVE_CLI_HELPER=1", "--timeout-sec", "30"}, helperArgv("two words", "c", "", `it's`)...)...)
+	if err != nil {
+		t.Fatalf("%v\n%s", err, out)
+	}
+	if !strings.Contains(out, "args:two words|c||it's\n") {
+		t.Fatalf("argument boundaries lost:\n%s", out)
+	}
+}
+
+// One argument with whitespace in it is a command line the shell kept
+// whole (`reeve exec "sh -c 'exit 3'"`), not a word: the daemon splits it.
+func TestExecTakesOneQuotedCommandLine(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("see TestExecRunsACommandThroughTheDaemon")
+	}
+	// Under `never` a command that is not split to the helper's name is
+	// denied at once, so the test fails fast instead of waiting on a human.
+	home := startExecDaemon(t, allowPolicy("never"))
+	argv := helperArgv("two words", "c")
+	line := exec.JoinArgs(argv[1:]) // helperArgv's leading -- is cobra's separator, not a word
+	out, err := runRoot(t, "exec", "--home", home, "--cwd", "home://", "--env", "REEVE_CLI_HELPER=1", "--timeout-sec", "30", "--", line)
+	if err != nil {
+		t.Fatalf("%v\n%s", err, out)
+	}
+	if !strings.Contains(out, "args:two words|c\n") {
+		t.Fatalf("a quoted command line was not split:\n%s", out)
+	}
+}
+
+// `reeve job --events` reads the whole log page by page: a job with more
+// lines than one answer carries still shows every event, terminal last.
+func TestJobEventsReadsTheWholeLogPageByPage(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("see TestExecRunsACommandThroughTheDaemon")
+	}
+	home := startExecDaemon(t, allowPolicy("on-risk"))
+	out, err := runRoot(t, append([]string{"exec", "--home", home, "--cwd", "home://", "--env", "REEVE_CLI_HELPER=1", "--env", "REEVE_CLI_LINES=600", "--timeout-sec", "30"}, helperArgv()...)...)
+	if err != nil {
+		t.Fatalf("%v\n%s", err, out)
+	}
+	id := strings.Fields(strings.Split(out, "job ")[1])[0]
+	out, err = runRoot(t, "job", "--home", home, id, "--events")
+	if err != nil {
+		t.Fatalf("%v\n%s", err, out)
+	}
+	// 600 lines plus the helper's own "helper-line" and "args:" lines.
+	if n := strings.Count(out, wire.EvLogLine); n != 602 {
+		t.Fatalf("%d log.line events, want 602", n)
+	}
+	if !strings.Contains(out, "line-599") || strings.Contains(out, "line-600") {
+		t.Fatalf("the last lines are missing or the count is off:\n%s", out[len(out)-300:])
+	}
+	if i := strings.LastIndex(out, wire.EvJobPhase); i < strings.LastIndex(out, wire.EvLogLine) {
+		t.Fatalf("the terminal event is not last:\n%s", out[len(out)-300:])
+	}
+}
+
+// The timeout flag is --timeout-sec, like --log-level; the camelCase
+// name is gone from both verbs that take it.
+func TestTheTimeoutFlagIsSpelledWithAHyphen(t *testing.T) {
+	for _, verb := range []string{"exec", "policy"} {
+		root := newRootCmd(io.Discard)
+		c, _, err := root.Find([]string{verb})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if verb == "policy" {
+			c = c.Commands()[0]
+		}
+		if c.Flags().Lookup("timeout-sec") == nil {
+			t.Errorf("`reeve %s` has no --timeout-sec flag", verb)
+		}
+		if c.Flags().Lookup("timeoutSec") != nil {
+			t.Errorf("`reeve %s` still has --timeoutSec", verb)
+		}
+	}
+	// The policy verb's help names the new spelling.
+	out, err := runRoot(t, "policy", "explain", "--help")
+	if err != nil || !strings.Contains(out, "--timeout-sec") {
+		t.Errorf("policy explain --help: %v\n%s", err, out)
+	}
+}
+
+// finish turns a failed job into an error that carries the job's exit
+// code, for main to exit with; a completed job is no error.
+func TestFinishCarriesTheJobsExitCode(t *testing.T) {
+	three, ms := 3, int64(12)
+	var out bytes.Buffer
+	err := finish(&out, "j-1", wire.JobFailed, phase{ExitCode: &three, DurationMs: &ms})
+	var xe *exitError
+	if !errors.As(err, &xe) || xe.code != 3 || !errors.Is(err, xe.err) || xe.Error() != xe.err.Error() {
+		t.Fatalf("finish: %v", err)
+	}
+	if err := finish(&out, "j-2", wire.JobCompleted, phase{DurationMs: &ms}); err != nil {
+		t.Fatalf("a completed job is an error: %v", err)
+	}
+	// No exit code known: an ordinary error, exit 1.
+	if err := finish(&out, "j-3", wire.JobRejected, phase{Reason: "approval_timeout"}); errors.As(err, &xe) || !strings.Contains(err.Error(), "approval_timeout") {
+		t.Fatalf("a job without an exit code: %v", err)
 	}
 }
 
@@ -162,7 +295,7 @@ func TestExecWaitsForApprovalGivenFromAnotherTerminal(t *testing.T) {
 	}
 	done := make(chan result, 1)
 	go func() {
-		out, err := runRoot(t, "exec", "--home", home, "--cwd", "home://", "--env", "REEVE_CLI_HELPER=1", "--timeoutSec", "30", "--", helperCmd())
+		out, err := runRoot(t, append([]string{"exec", "--home", home, "--cwd", "home://", "--env", "REEVE_CLI_HELPER=1", "--timeout-sec", "30"}, helperArgv()...)...)
 		done <- result{out, err}
 	}()
 	// The pending request is listable, with the option a human picks.

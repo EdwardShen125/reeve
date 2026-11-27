@@ -20,6 +20,7 @@ import (
 	"path/filepath"
 	"sort"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/EdwardShen125/reeve/internal/wire"
@@ -43,9 +44,15 @@ type Row struct {
 	Target  string `json:"target,omitempty"`
 	JobID   string `json:"jobId,omitempty"`
 	TraceID string `json:"traceId,omitempty"`
-	// Outcome is allowed | denied | approved | rejected | revoked | failed.
+	// Outcome depends on Kind. Outside approvals it is allowed | denied |
+	// approved | rejected | revoked | failed. An approval row is written
+	// when the request is made (requested) and when it is resolved: then it
+	// is the option kind the human picked (allow_once | allow_always |
+	// reject_once | reject_always) or cancelled | timeout when no option was
+	// chosen.
 	Outcome string `json:"outcome"`
-	// Rule is the policy rule that decided, when one did.
+	// Rule is the policy rule that decided a decision, when one did. On an
+	// approval row it is not a rule but the approval kind: command or egress.
 	Rule   string `json:"rule,omitempty"`
 	Detail string `json:"detail,omitempty"`
 	Prev   string `json:"prev"`
@@ -55,8 +62,13 @@ type Row struct {
 
 // Writer appends rows to the chain of one data root. One writer per data
 // root: the daemon's. It resumes the chain from the last row on disk and
-// refuses to extend a chain whose last row does not verify.
+// refuses to extend a chain that does not verify. Safe for concurrent use:
+// the daemon appends from job goroutines and from HTTP handlers at once.
 type Writer struct {
+	// mu is held across the whole Append (rollover, hash, write, fsync and
+	// the seq/prev update): two rows stamped from one prev would fork the
+	// chain. rotate runs under it; Close takes it.
+	mu     sync.Mutex
 	home   string
 	nodeID string
 	now    func() time.Time
@@ -66,7 +78,11 @@ type Writer struct {
 	prev   string
 }
 
-// Open prepares the audit directory and resumes the chain.
+// Open prepares the audit directory and resumes the chain. The chain on
+// disk is verified whole first: a break anywhere refuses the open with the
+// error Verify returns, naming the line. A check of the last row's own hash
+// alone would miss a row removed or re-hashed behind an intact tail, which
+// is exactly the state a writer must never extend. An empty log is fine.
 func Open(home, nodeID string, now func() time.Time) (*Writer, error) {
 	if now == nil {
 		now = time.Now
@@ -75,6 +91,9 @@ func Open(home, nodeID string, now func() time.Time) (*Writer, error) {
 	// #nosec G302 -- a directory needs the owner's exec bit to be enterable; 0700 keeps others out.
 	if err := os.MkdirAll(dir, 0o700); err != nil {
 		return nil, fmt.Errorf("audit: %w", err)
+	}
+	if _, err := Verify(home); err != nil {
+		return nil, err
 	}
 	w := &Writer{home: home, nodeID: nodeID, now: now, prev: Genesis}
 	last, err := lastRow(dir)
@@ -91,8 +110,11 @@ func Open(home, nodeID string, now func() time.Time) (*Writer, error) {
 func Dir(home string) string { return filepath.Join(home, "audit") }
 
 // Append stamps r (seq, time, node, prev, hash), writes it to today's file
-// and returns the row as written.
+// and returns the row as written. Safe for concurrent callers: rows land
+// one after another, each on the previous one's hash.
 func (w *Writer) Append(r Row) (Row, error) {
+	w.mu.Lock()
+	defer w.mu.Unlock()
 	now := w.now().UTC()
 	day := now.Format("2006-01-02")
 	if w.file == nil || day != w.day {
@@ -129,8 +151,11 @@ func (w *Writer) Append(r Row) (Row, error) {
 	return r, nil
 }
 
-// Close releases today's file. The chain resumes on the next Open.
+// Close releases today's file. The chain resumes on the next Open. Safe
+// beside Append: the two share the open file.
 func (w *Writer) Close() error {
+	w.mu.Lock()
+	defer w.mu.Unlock()
 	if w.file == nil {
 		return nil
 	}
@@ -139,6 +164,8 @@ func (w *Writer) Close() error {
 	return err
 }
 
+// rotate closes yesterday's file and opens today's for appending. It runs
+// under w.mu, from Append.
 func (w *Writer) rotate(day string) error {
 	if w.file != nil {
 		if err := w.file.Close(); err != nil {
@@ -246,49 +273,34 @@ func files(dir string) ([]string, error) {
 	return out, nil
 }
 
-// lastRow is the last row of the newest file, verified, so a writer never
-// extends a chain whose tail was tampered with. nil when there is none.
+// lastRow is the last row on disk, which Open resumes from. Open has run
+// Verify by then, so the row is only read, not checked again: the newest
+// file that has a row is the one to read, whichever day it is for. nil
+// when there is none.
 func lastRow(dir string) (*Row, error) {
 	files, err := files(dir)
-	if err != nil || len(files) == 0 {
+	if err != nil {
 		return nil, err
 	}
-	// #nosec G304 -- audit files under the user's own data root.
-	data, err := os.ReadFile(files[len(files)-1])
-	if err != nil {
-		return nil, fmt.Errorf("audit: %w", err)
-	}
-	lines := strings.Split(strings.TrimSpace(string(data)), "\n")
-	if len(lines) == 1 && lines[0] == "" {
-		// An empty newest file: the chain may still live in an older file.
-		if len(files) == 1 {
-			return nil, nil
+	for i := len(files) - 1; i >= 0; i-- {
+		// #nosec G304 -- audit files under the user's own data root.
+		data, err := os.ReadFile(files[i])
+		if err != nil {
+			return nil, fmt.Errorf("audit: %w", err)
 		}
-		return lastRowIn(dir, files[len(files)-2])
+		lines := strings.Split(string(data), "\n")
+		for k := len(lines) - 1; k >= 0; k-- {
+			if strings.TrimSpace(lines[k]) == "" {
+				continue
+			}
+			r, err := parseLine([]byte(lines[k]))
+			if err != nil {
+				return nil, fmt.Errorf("audit: last row of %s does not parse: %w", filepath.Base(files[i]), err)
+			}
+			return &r, nil
+		}
 	}
-	return checked(files[len(files)-1], lines[len(lines)-1])
-}
-
-func lastRowIn(dir, f string) (*Row, error) {
-	// #nosec G304 -- audit files under the user's own data root.
-	data, err := os.ReadFile(f)
-	if err != nil {
-		return nil, fmt.Errorf("audit: %w", err)
-	}
-	lines := strings.Split(strings.TrimSpace(string(data)), "\n")
-	return checked(f, lines[len(lines)-1])
-}
-
-func checked(file, line string) (*Row, error) {
-	r, err := parseLine([]byte(line))
-	if err != nil {
-		return nil, fmt.Errorf("audit: last row of %s does not verify: %w", filepath.Base(file), err)
-	}
-	hash, err := hashOf([]byte(line))
-	if err != nil || hash != r.Hash {
-		return nil, fmt.Errorf("audit: last row of %s does not verify; refusing to extend a broken chain", filepath.Base(file))
-	}
-	return &r, nil
+	return nil, nil
 }
 
 func parseLine(line []byte) (Row, error) {

@@ -38,7 +38,7 @@ func newPolicyCmd() *cobra.Command {
 		Short: "Say what the policy would do with a command or a delegate plan",
 		Long: `Say what the policy would do with a command or a delegate plan.
 
-  --cmd "go test ./..." --cwd home://src/api [--timeoutSec 600] [--egress]
+  --cmd "go test ./..." --cwd home://src/api [--timeout-sec 600] [--egress]
   --delegate codex --repo home://src/api`,
 		Args: cobra.NoArgs,
 		RunE: func(cmd *cobra.Command, _ []string) error {
@@ -78,7 +78,7 @@ func newPolicyCmd() *cobra.Command {
 	f.StringVar(&home, "home", "", "data root (default $REEVE_HOME or ~/reeve)")
 	f.StringVar(&cmdLine, "cmd", "", "the command to evaluate")
 	f.StringVar(&cwd, "cwd", "", "working directory (home:// is the user's home)")
-	f.IntVar(&timeoutSec, "timeoutSec", 0, "timeout the plan would ask for")
+	f.IntVar(&timeoutSec, "timeout-sec", 0, "timeout the plan would ask for")
 	f.BoolVar(&egress, "egress", false, "the plan needs network egress")
 	f.StringVar(&agent, "delegate", "", "evaluate a delegate plan for this agent")
 	f.StringVar(&repo, "repo", "", "repository the delegate plan names")

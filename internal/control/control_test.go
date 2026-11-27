@@ -160,11 +160,16 @@ func TestAStaleSocketIsTakenOver(t *testing.T) {
 		if err := os.MkdirAll(filepath.Dir(stale), 0o700); err != nil {
 			t.Fatal(err)
 		}
-		// A plain file stands in for a socket nobody listens on: a dial fails
-		// with ECONNREFUSED on a real one, ENOTSOCK or similar on this one.
-		// Both mean "nobody home".
-		if err := os.WriteFile(stale, []byte("stale"), 0o600); err != nil {
+		// A socket nobody listens on, left on disk the way a crashed daemon
+		// leaves it: unlink-on-close is turned off before the listener closes.
+		ln, err := net.Listen("unix", stale)
+		if err != nil {
 			t.Fatal(err)
+		}
+		ln.(*net.UnixListener).SetUnlinkOnClose(false)
+		ln.Close()
+		if fi, err := os.Lstat(stale); err != nil || fi.Mode()&os.ModeSocket == 0 {
+			t.Fatalf("stale socket: %v %v", fi, err)
 		}
 	} else {
 		if err := os.MkdirAll(filepath.Join(home, "run"), 0o700); err != nil {
@@ -182,6 +187,43 @@ func TestAStaleSocketIsTakenOver(t *testing.T) {
 		t.Fatalf("listen after close: %v", err)
 	}
 	ln.Close()
+}
+
+// Something at the socket path that is not a socket is not the daemon's to
+// remove: listen refuses, and the file is left exactly where it was.
+func TestListenRefusesAPathThatIsNotASocket(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("a named pipe leaves no file to collide with")
+	}
+	home := tempHome(t)
+	p := Path(home)
+	if err := os.MkdirAll(filepath.Dir(p), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(p, []byte("not a socket"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	_, err := Listen(home)
+	if err == nil || errors.Is(err, ErrRunning) || !strings.Contains(err.Error(), p+" exists and is not a socket") {
+		t.Fatalf("listen over a regular file: %v", err)
+	}
+	data, err := os.ReadFile(p)
+	if err != nil || string(data) != "not a socket" {
+		t.Fatalf("the file was disturbed: %q %v", data, err)
+	}
+	// A directory there is refused the same way.
+	if err := os.Remove(p); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Mkdir(p, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := Listen(home); err == nil || !strings.Contains(err.Error(), "exists and is not a socket") {
+		t.Fatalf("listen over a directory: %v", err)
+	}
+	if fi, err := os.Lstat(p); err != nil || !fi.IsDir() {
+		t.Fatalf("the directory was disturbed: %v %v", fi, err)
+	}
 }
 
 // A unix socket path is capped at 104 bytes on macOS and 108 on Linux; a

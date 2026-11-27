@@ -65,7 +65,8 @@ type Store struct {
 	now  func() time.Time
 }
 
-// Open opens (creating if needed) <home>/state.db with owner-only mode.
+// Open opens (creating if needed) <home>/state.db with owner-only mode and
+// fails every job the previous daemon left non-terminal (see Reconcile).
 func Open(home string) (*Store, error) {
 	// #nosec G302 -- a directory needs the owner's exec bit; 0700 keeps others out.
 	if err := os.MkdirAll(home, 0o700); err != nil {
@@ -88,7 +89,13 @@ func Open(home string) (*Store, error) {
 		_ = db.Close()
 		return nil, fmt.Errorf("jobs: %w", err)
 	}
-	return &Store{db: db, home: home, now: time.Now}, nil
+	s := &Store{db: db, home: home, now: time.Now}
+	// Whatever the last daemon left running is not running any more.
+	if err := s.Reconcile("daemon restarted"); err != nil {
+		_ = db.Close()
+		return nil, fmt.Errorf("jobs: %w", err)
+	}
+	return s, nil
 }
 
 // Close releases the file.
@@ -162,32 +169,174 @@ func (s *Store) Jobs(state string) ([]wire.Job, error) {
 // AppendEvent appends one event to a job: its seq is the job's cursor plus
 // one, and the job's lastEventSeq and updatedAt move in the same write.
 func (s *Store) AppendEvent(jobID, kind string, payload any) (wire.Event, error) {
-	var raw json.RawMessage
-	if payload != nil {
-		b, err := json.Marshal(payload)
-		if err != nil {
-			return wire.Event{}, fmt.Errorf("jobs: event payload: %w", err)
-		}
-		raw = b
+	evs, err := s.AppendEvents(jobID, kind, payload)
+	if err != nil {
+		return wire.Event{}, err
 	}
-	e := wire.Event{TS: s.now().UTC(), Kind: kind, Payload: raw}
+	return evs[0], nil
+}
+
+// AppendEvents appends a batch of events to a job in one write: the seqs
+// are the job's cursor plus 1..N, in the order given, all stamped with one
+// time, and the job's lastEventSeq and updatedAt move once, not once per
+// event. A reader never sees part of a batch, and a flush of output lines
+// costs one fsync. A call with no payloads is a no-op and returns no
+// events. A payload that cannot be encoded fails the whole call before
+// anything is written.
+func (s *Store) AppendEvents(jobID, kind string, payloads ...any) ([]wire.Event, error) {
+	if len(payloads) == 0 {
+		return []wire.Event{}, nil
+	}
+	ts := s.now().UTC()
+	evs := make([]wire.Event, len(payloads))
+	for i, p := range payloads {
+		var raw json.RawMessage
+		if p != nil {
+			b, err := json.Marshal(p)
+			if err != nil {
+				return nil, fmt.Errorf("jobs: event payload %d: %w", i, err)
+			}
+			raw = b
+		}
+		evs[i] = wire.Event{TS: ts, Kind: kind, Payload: raw}
+	}
 	err := s.db.Update(func(tx *bolt.Tx) error {
 		var j wire.Job
 		if err := loadForUpdate(tx, bucketJobs, []byte(jobID), &j); err != nil {
 			return err
 		}
-		e.Seq = j.LastSeq + 1
-		events, err := tx.Bucket(bucketEvents).CreateBucketIfNotExists([]byte(jobID))
-		if err != nil {
-			return err
+		for i := range evs {
+			if err := putEvent(tx, &j, &evs[i]); err != nil {
+				return err
+			}
 		}
-		if err := events.Put(seqKey(e.Seq), mustJSON(e)); err != nil {
-			return err
-		}
-		j.LastSeq, j.UpdatedAt = e.Seq, e.TS
 		return tx.Bucket(bucketJobs).Put([]byte(jobID), mustJSON(j))
 	})
-	return e, err
+	if err != nil {
+		return nil, err
+	}
+	return evs, nil
+}
+
+// putEvent writes e under the job's next seq and moves the job's cursor to
+// it, inside the caller's write transaction. The job record itself is the
+// caller's to write back.
+func putEvent(tx *bolt.Tx, j *wire.Job, e *wire.Event) error {
+	e.Seq = j.LastSeq + 1
+	events, err := tx.Bucket(bucketEvents).CreateBucketIfNotExists([]byte(j.JobID))
+	if err != nil {
+		return err
+	}
+	if err := events.Put(seqKey(e.Seq), mustJSON(e)); err != nil {
+		return err
+	}
+	j.LastSeq, j.UpdatedAt = e.Seq, e.TS
+	return nil
+}
+
+// PhasePayload is the job.phase event payload: the phase the job entered
+// and, at a terminal state, why. The daemon writes the same shape.
+type PhasePayload struct {
+	Phase  string `json:"phase"`
+	Reason string `json:"reason,omitempty"`
+}
+
+// ResolvedPayload is the payload of approval.resolved: the same shape the
+// daemon writes when a human decides.
+type ResolvedPayload struct {
+	RequestID string               `json:"requestId"`
+	Outcome   wire.ApprovalOutcome `json:"outcome"`
+	Kind      string               `json:"kind"`
+}
+
+// Reconcile settles what a daemon that died left behind: nothing is running
+// the job any more, so a job still non-terminal (submitted, working,
+// input-required, auth-required) becomes failed with reason, updatedAt now,
+// one job.phase event naming the reason, and its undecided approvals are
+// cancelled, the way the daemon cancels them. Terminal jobs are not
+// touched, so a second pass changes nothing. Open runs it with the reason
+// "daemon restarted". One transaction: it all lands or none of it does.
+func (s *Store) Reconcile(reason string) error {
+	return s.db.Update(func(tx *bolt.Tx) error {
+		now := s.now().UTC()
+		jobs := tx.Bucket(bucketJobs)
+		var ids []string
+		if err := jobs.ForEach(func(k, _ []byte) error {
+			ids = append(ids, string(k))
+			return nil
+		}); err != nil {
+			return err
+		}
+		for _, id := range ids {
+			var j wire.Job
+			if err := loadForUpdate(tx, bucketJobs, []byte(id), &j); err != nil {
+				return err
+			}
+			if terminal(j.State) {
+				continue
+			}
+			j.State = wire.JobFailed
+			e := wire.Event{TS: now, Kind: wire.EvJobPhase, Payload: mustJSON(PhasePayload{Phase: wire.JobFailed, Reason: reason})}
+			if err := putEvent(tx, &j, &e); err != nil {
+				return err
+			}
+			if err := cancelPending(tx, &j, now); err != nil {
+				return err
+			}
+			if err := jobs.Put([]byte(id), mustJSON(j)); err != nil {
+				return err
+			}
+		}
+		return nil
+	})
+}
+
+// terminal reports whether a state is one a job never leaves.
+func terminal(state string) bool {
+	switch state {
+	case wire.JobCompleted, wire.JobFailed, wire.JobCanceled, wire.JobRejected:
+		return true
+	}
+	return false
+}
+
+// cancelPending decides every undecided request on a job as cancelled,
+// through the same path a human's decision takes. ResolvedAt is now.
+// cancelPending decides every undecided request of the job as cancelled and
+// records a approval.resolved event for each, so a client polling the job's
+// events sees the decision. The job's LastSeq moves with the events.
+func cancelPending(tx *bolt.Tx, j *wire.Job, now time.Time) error {
+	b := tx.Bucket(bucketApprovals).Bucket([]byte(j.JobID))
+	if b == nil {
+		return nil
+	}
+	var ids []string
+	if err := b.ForEach(func(k, _ []byte) error {
+		ids = append(ids, string(k))
+		return nil
+	}); err != nil {
+		return err
+	}
+	for _, id := range ids {
+		var a Approval
+		if raw := b.Get([]byte(id)); raw == nil {
+			return fmt.Errorf("%w: approval %s", ErrNotFound, id)
+		} else if err := json.Unmarshal(raw, &a); err != nil {
+			return err
+		}
+		o := wire.ApprovalOutcome{Outcome: wire.ApprovalCancelled}
+		if err := decide(tx, j.JobID, id, o, now); err != nil {
+			if errors.Is(err, ErrAlreadyDecided) {
+				continue
+			}
+			return err
+		}
+		e := wire.Event{TS: now, Kind: wire.EvApprovalResolved, Payload: mustJSON(ResolvedPayload{RequestID: id, Outcome: o, Kind: a.Request.Kind})}
+		if err := putEvent(tx, j, &e); err != nil {
+			return err
+		}
+	}
+	return nil
 }
 
 // Events reads a job's events after a cursor, oldest first, up to limit
@@ -253,20 +402,30 @@ func (s *Store) Approval(jobID, requestID string) (Approval, bool, error) {
 // ErrAlreadyDecided.
 func (s *Store) DecideApproval(jobID, requestID string, o wire.ApprovalOutcome) error {
 	return s.db.Update(func(tx *bolt.Tx) error {
-		b := tx.Bucket(bucketApprovals).Bucket([]byte(jobID))
-		if b == nil {
-			return ErrNotFound
-		}
-		var a Approval
-		if err := json.Unmarshal(b.Get([]byte(requestID)), &a); err != nil {
-			return err
-		}
-		if a.Decided() {
-			return ErrAlreadyDecided
-		}
-		a.Outcome, a.ResolvedAt = o, s.now().UTC()
-		return b.Put([]byte(requestID), mustJSON(a))
+		return decide(tx, jobID, requestID, o, s.now().UTC())
 	})
+}
+
+// decide is DecideApproval inside a write transaction. A missing request is
+// ErrNotFound, like a missing job.
+func decide(tx *bolt.Tx, jobID, requestID string, o wire.ApprovalOutcome, now time.Time) error {
+	b := tx.Bucket(bucketApprovals).Bucket([]byte(jobID))
+	if b == nil {
+		return ErrNotFound
+	}
+	raw := b.Get([]byte(requestID))
+	if raw == nil {
+		return fmt.Errorf("%w: approval %s", ErrNotFound, requestID)
+	}
+	var a Approval
+	if err := json.Unmarshal(raw, &a); err != nil {
+		return err
+	}
+	if a.Decided() {
+		return ErrAlreadyDecided
+	}
+	a.Outcome, a.ResolvedAt = o, now
+	return b.Put([]byte(requestID), mustJSON(a))
 }
 
 // ApprovalRef is a request with the job it belongs to.
