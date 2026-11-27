@@ -10,6 +10,7 @@ import (
 	"os"
 	"path/filepath"
 	"reflect"
+	"runtime"
 	"slices"
 	"strings"
 	"sync"
@@ -37,14 +38,19 @@ type fakeDaemon struct {
 	home   string
 }
 
-// shortHome is a data root with a short path (the unix socket cap).
+// shortHome is a data root with a short path (the unix socket cap) on
+// unix; t.TempDir() on Windows, where "/tmp" does not exist and the pipe
+// has no path cap.
 func shortHome(t *testing.T) string {
 	t.Helper()
-	home, err := os.MkdirTemp("/tmp", "reeve-mcpx-")
-	if err != nil {
-		t.Fatal(err)
+	home := t.TempDir()
+	if runtime.GOOS != "windows" {
+		var err error
+		if home, err = os.MkdirTemp("/tmp", "reeve-mcpx-"); err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { _ = os.RemoveAll(home) })
 	}
-	t.Cleanup(func() { _ = os.RemoveAll(home) })
 	return home
 }
 
@@ -348,53 +354,6 @@ func TestExecNeedingApprovalAnswersTheRequest(t *testing.T) {
 	}
 	if time.Since(start) > 2*time.Second {
 		t.Fatalf("the wait outlived the caller: %v", time.Since(start))
-	}
-}
-
-// A target that is not this node names what is missing: reaching another
-// node arrives with pairing (M2.5) and TLS (M2.6).
-func TestExecOnAnotherNodeNamesTheMilestone(t *testing.T) {
-	f := startFakeDaemon(t, func(method string, _ map[string]any) (any, *wire.Error) {
-		if method == "reeve.describe" {
-			return thisNode, nil
-		}
-		return nil, wire.Errf(wire.CodeMethodNotFound, "method_not_found", "method %q", method)
-	})
-	b := f.backend(t)
-	for _, target := range []string{"mac-studio", "ed19:0a0b", "nowhere"} {
-		_, err := b.Exec(context.Background(), owner, mcpface.ExecRequest{Target: target, Cmd: "go version"})
-		var we *wire.Error
-		if !errors.As(err, &we) || we.Code != wire.CodeTargetUnavailable || we.Data.Reason == "" {
-			t.Fatalf("remote target %q: %v", target, err)
-		}
-		for _, want := range []string{target, "another node", "pairing (M2.5)", "TLS (M2.6)"} {
-			if !strings.Contains(err.Error(), want) {
-				t.Fatalf("remote target %q: %q missing from %q", target, want, err.Error())
-			}
-		}
-	}
-	// By node id and empty it is this node, and the daemon is asked.
-	if !slices.Equal(f.methods(), []string{"reeve.describe"}) {
-		t.Fatalf("a remote exec reached the daemon: %v", f.methods())
-	}
-	f.handle = func(method string, _ map[string]any) (any, *wire.Error) {
-		switch method {
-		case "reeve.describe":
-			return thisNode, nil
-		case "reeve.exec.prepare":
-			return wire.Plan{PlanID: "p-5"}, nil
-		case "reeve.exec.run":
-			return wire.Job{JobID: "j-5", State: wire.JobSubmitted}, nil
-		}
-		return nil, wire.Errf(wire.CodeMethodNotFound, "method_not_found", "method %q", method)
-	}
-	for _, target := range []string{"", "testbox", "ed19:9c1a7f04"} {
-		if _, err := b.Exec(context.Background(), owner, mcpface.ExecRequest{Target: target, Cmd: "go version"}); err != nil {
-			t.Fatalf("local exec %q: %v", target, err)
-		}
-	}
-	if n := len(f.methods()); n != 1+3*2 {
-		t.Fatalf("%d calls, want %d: %v", n, 7, f.methods())
 	}
 }
 

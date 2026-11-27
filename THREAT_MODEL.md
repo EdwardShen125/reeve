@@ -52,7 +52,7 @@ means reeve relies on something it does not provide.
 | Call any RPC | every method requires a resolved principal; otherwise `-32001 principal_unknown` | landed |
 | Read machine facts | `GET /v1/card` returns the trimmed projection: schema, node id, name, os, presence collapsed to `busy` / `unavailable`, no signature, nothing else. It is a separate six-field type, not a zero-valued card, and the daemon test asserts the exact key set | landed |
 | Slow or ambiguous request body | `ReadTimeout` 30 s and `IdleTimeout` 120 s on the HTTP server, a 1 MiB body cap; duplicate keys at any depth, a non-scalar `id` and a number that underflows to zero are rejected before decoding | landed |
-| Reach a plaintext daemon from the network | the listener defaults to `127.0.0.1:4747`; `serve` refuses a non-loopback listener until `network.trusted: true` | landed (loopback default), designed (TLS auto, M2) |
+| Reach a plaintext daemon from the network | the listener defaults to `127.0.0.1:4747`; `serve` speaks TLS on any non-loopback address unless `network.trusted: true`, and refuses it with `network.tls: off` | landed (M2.6) |
 | Learn the fleet | `.well-known/reeve.json` publishes node id, versions and endpoint paths only | landed |
 | Become a principal | pairing is a request the human approves on the device; the token is sealed to the requester's key | designed (M2) |
 | Replay a request | RFC 9421 signature per request over `@method @target-uri content-digest reeve-protocol-version`, nonce cached 5 minutes, clock window | designed (M2) |
@@ -104,8 +104,10 @@ means reeve relies on something it does not provide.
 | Alter a card | the signature covers the card; a changed card fails verification by anyone holding the pinned key | landed |
 | Poison the fleet cache | entries are keyed by peer address, never by a claimed `nodeId`; a card is cached only if trimmed or verified against a pinned key; a card claiming this node's own id or name is rejected; peer strings lose control characters before any cache, response or terminal | landed |
 | Alter a request or a chunk | RFC 9421 `content-digest` on requests (M2); every chunk carries `size + sha256` and is verified before it is written (M4) | designed |
-| Read traffic | plaintext HTTP only when `network.trusted` is set or an encrypted overlay is detected; otherwise TLS with a self-signed certificate (`tls: auto`) | designed (M2) |
-| Downgrade to plaintext | a daemon configured with TLS refuses plaintext; `network.trusted` is an explicit owner decision | designed (M2) |
+| Read traffic | plaintext HTTP only when `network.trusted` is set or the listener is loopback; otherwise TLS 1.2 with a self-signed certificate (`tls: auto`) whose key is the node key | landed (M2.6) |
+| Impersonate a node | the server certificate must be self-signed and its public key must derive the pinned node id (`identity.VerifyPeer`, the pin from identity/pairings.json or `--pinned-node`); a leaf for another node id is refused naming both, no CA and no trust-on-first-use after the first pairing; the first contact checks only the self-signature and prints the node id to compare with `reeve hello` on that machine | landed (M2.6) |
+| Pretend to be a Tailscale login | the login comes from tailscaled's LocalAPI over its unix socket, never from the request; unreachable or malformed is not resolved and falls through to pairing; a login that is not in `owner.logins` (or the daemon's own) has only `network.identity.surfaces`, nothing by default | landed (M2.6, fake LocalAPI; not a real tailscaled) |
+| Downgrade to plaintext | a client pinned to a node id refuses a plaintext target, and the credential's `url` is the one the owner paired with; `network.trusted` is an explicit owner decision | landed (M2.6) |
 
 ### G. Release or dependency
 

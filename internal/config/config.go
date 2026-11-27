@@ -2,6 +2,11 @@
 // silently ignored wish. It also resolves the data root (~/reeve, REEVE_HOME
 // override).
 //
+// Network (M2.6): network.tls (auto | off | user, with cert and key for
+// user) and network.identity.surfaces, the grant of a network-identity
+// principal that is not an owner; identity.tailscale (auto | on | off) and
+// identity.tailscale.socket name the Tailscale LocalAPI.
+//
 // Pairing (PROTOCOL section 8.8) has two keys here. owner.nodes lists the
 // node ids (ed19:<16 hex>) that are owners of this machine besides the
 // local control socket: a pairing with one of them is an owner whatever
@@ -23,6 +28,8 @@ import (
 	"time"
 
 	"go.yaml.in/yaml/v3"
+
+	"github.com/EdwardShen125/reeve/internal/pairing"
 )
 
 // Enums. Values are spelled out in the docs; accept nothing else.
@@ -55,9 +62,9 @@ const (
 type Config struct {
 	Node Node `yaml:"node"`
 	// Listen is where the daemon accepts connections. The default is
-	// loopback only: TLS does not exist until M2 and an untrusted network
-	// must not see plaintext, so serve refuses ":4747" (every interface)
-	// unless network.trusted is true.
+	// loopback only: an untrusted network must not see plaintext, so serve
+	// answers TLS on ":4747" (every interface) unless network.trusted is
+	// true, and refuses it outright with network.tls off.
 	Listen        string                  `yaml:"listen"`
 	Network       Network                 `yaml:"network"`
 	Identity      Identity                `yaml:"identity"`
@@ -73,15 +80,122 @@ type Node struct {
 }
 
 // Network says what the listener may assume about its surroundings.
+//
+// network.tls is the mode alone (`tls: auto`) or a mapping with the mode
+// and the files for user (`tls: { mode: user, cert: ..., key: ... }`): the
+// mode lands in TLS, the files in TLSCert and TLSKey, which no YAML key
+// fills directly (Network.UnmarshalYAML does it).
 type Network struct {
-	Trusted bool   `yaml:"trusted"`
-	TLS     string `yaml:"tls"`
+	Trusted bool `yaml:"trusted"`
+	// TLS is network.tls (M2.6): auto serves plaintext on loopback and on
+	// a trusted network and TLS with the node's self-signed certificate
+	// elsewhere; off is plaintext everywhere, so a non-loopback listener
+	// needs network.trusted; user serves TLS with the owner's files.
+	TLS string `yaml:"tls"`
+	// TLSCert and TLSKey are network.tls.cert and network.tls.key, the
+	// owner's certificate and private key files for mode user.
+	TLSCert string `yaml:"-"`
+	TLSKey  string `yaml:"-"`
+	// Identity is what a network-identity principal (Tailscale, mTLS) that
+	// is not an owner may call: nothing until granted.
+	Identity NetworkIdentity `yaml:"identity"`
+}
+
+// tlsValue is network.tls as it is written: the mode, or the mapping.
+type tlsValue struct {
+	Mode string
+	Cert string
+	Key  string
+}
+
+// UnmarshalYAML reads network.tls as the mode or as the mapping with the
+// mode and the files; a key that is not one of those three is an error, and
+// a mapping without a mode is too (cert and key with no mode would be a
+// silently ignored wish under auto).
+func (t *tlsValue) UnmarshalYAML(n *yaml.Node) error {
+	if n.Kind == yaml.ScalarNode || n.Kind == yaml.AliasNode {
+		if n.Tag != "!!str" {
+			return fmt.Errorf("config: line %d: network.tls is auto, off or user", n.Line)
+		}
+		t.Mode = n.Value
+		return nil
+	}
+	if n.Kind != yaml.MappingNode {
+		return fmt.Errorf("config: line %d: network.tls is a mode or a mapping of mode, cert and key", n.Line)
+	}
+	*t = tlsValue{} // a mapping names everything it means; no default leaks in
+	for i := 0; i+1 < len(n.Content); i += 2 {
+		k, v := n.Content[i], n.Content[i+1]
+		switch k.Value {
+		case "mode":
+			t.Mode = v.Value
+		case "cert":
+			t.Cert = v.Value
+		case "key":
+			t.Key = v.Value
+		default:
+			return fmt.Errorf("config: line %d: network.tls has no key %q (mode, cert, key)", k.Line, k.Value)
+		}
+	}
+	if t.Mode == "" {
+		return fmt.Errorf("config: line %d: network.tls as a mapping names its mode (mode: user with cert and key)", n.Line)
+	}
+	return nil
+}
+
+// UnmarshalYAML decodes network strictly, with network.tls read either
+// way: the node is re-encoded and read back with KnownFields on, so an
+// unknown key under network is still an error.
+func (n *Network) UnmarshalYAML(node *yaml.Node) error {
+	var raw struct {
+		Trusted  bool            `yaml:"trusted"`
+		TLS      tlsValue        `yaml:"tls"`
+		Identity NetworkIdentity `yaml:"identity"`
+	}
+	// Without a tls key the mode stays at its default.
+	if !hasKey(node, "tls") {
+		raw.TLS.Mode = TLSAuto
+	}
+	var buf bytes.Buffer
+	if err := yaml.NewEncoder(&buf).Encode(node); err != nil {
+		return fmt.Errorf("config: line %d: network: %w", node.Line, err)
+	}
+	dec := yaml.NewDecoder(&buf)
+	dec.KnownFields(true)
+	if err := dec.Decode(&raw); err != nil && !errors.Is(err, io.EOF) {
+		return fmt.Errorf("config: network: %w", err)
+	}
+	*n = Network{Trusted: raw.Trusted, TLS: raw.TLS.Mode, TLSCert: raw.TLS.Cert, TLSKey: raw.TLS.Key, Identity: raw.Identity}
+	return nil
+}
+
+// hasKey reports whether a mapping node carries key.
+func hasKey(n *yaml.Node, key string) bool {
+	for i := 0; i+1 < len(n.Content); i += 2 {
+		if n.Content[i].Value == key {
+			return true
+		}
+	}
+	return false
+}
+
+// NetworkIdentity is network.identity.
+type NetworkIdentity struct {
+	// Surfaces is network.identity.surfaces: what a network-identity
+	// principal that is not an owner may call. Empty means nothing: a
+	// login the daemon resolves is known, not trusted, until granted.
+	Surfaces []string `yaml:"surfaces"`
 }
 
 // Identity selects network-identity sources (PROTOCOL section 3).
 type Identity struct {
 	Tailscale string `yaml:"tailscale"`
-	MTLS      MTLS   `yaml:"mtls"`
+	// Socket is identity.tailscale.socket: tailscaled's LocalAPI socket.
+	// Empty is the platform default: /run/tailscale/tailscaled.sock on
+	// Linux; none on darwin and windows, where the endpoint is not
+	// verified yet, so tailscale resolves nobody there until one is named.
+	Socket string `yaml:"socket"`
+	MTLS   MTLS   `yaml:"mtls"`
 }
 
 // MTLS pins a user CA.
@@ -154,6 +268,11 @@ type Transfer struct {
 	ConfirmBytes ByteSize `yaml:"confirmBytes"`
 	DenyGlobs    []string `yaml:"denyGlobs"`
 	SecretScan   bool     `yaml:"secretScan"`
+	// MaxFileBytes caps any one file of a transfer (default 50MiB).
+	MaxFileBytes ByteSize `yaml:"maxFileBytes"`
+	// SensitiveExtra adds globs to the default sensitive deny list the
+	// target checks every manifest path against (.env, *.pem, .ssh/...).
+	SensitiveExtra []string `yaml:"sensitiveExtra"`
 }
 
 // Resources reserves cores and GPUs (0 = no reservation).
@@ -203,7 +322,7 @@ func Default() *Config {
 			Durations:         Durations{MaxSec: 3600},
 			Egress:            EgressAsk,
 			ExecApproval:      ExecApprovalOnRisk,
-			Transfer:          Transfer{MaxBytes: 10 << 30, ConfirmBytes: 50 << 20, SecretScan: true},
+			Transfer:          Transfer{MaxBytes: 10 << 30, ConfirmBytes: 50 << 20, SecretScan: true, MaxFileBytes: 50 << 20},
 			Configure:         ConfigureApproval,
 			Pairing:           Pairing{PendingTTL: DefaultPendingTTL},
 		},
@@ -309,6 +428,19 @@ func (c *Config) Validate() error {
 	if err := one("network.tls", c.Network.TLS, TLSAuto, TLSOff, TLSUser); err != nil {
 		return err
 	}
+	switch {
+	case (c.Network.TLSCert == "") != (c.Network.TLSKey == ""):
+		return errors.New("config: network.tls: cert and key go together")
+	case c.Network.TLSCert != "" && c.Network.TLS != TLSUser:
+		return fmt.Errorf("config: network.tls: cert and key apply to mode %s (the mode is %s)", TLSUser, c.Network.TLS)
+	case c.Network.TLS == TLSUser && c.Network.TLSCert == "":
+		return fmt.Errorf("config: network.tls: mode %s needs network.tls.cert and network.tls.key", TLSUser)
+	}
+	for _, s := range c.Network.Identity.Surfaces {
+		if !pairing.ValidSurface(s) {
+			return fmt.Errorf("config: network.identity.surfaces: %q is not a surface (exec, delegate, transfer)", s)
+		}
+	}
 	if err := one("identity.tailscale", c.Identity.Tailscale, TailscaleAuto, TailscaleOn, TailscaleOff); err != nil {
 		return err
 	}
@@ -330,6 +462,9 @@ func (c *Config) Validate() error {
 	}
 	if p.Transfer.MaxBytes <= 0 || p.Transfer.ConfirmBytes < 0 {
 		return errors.New("config: policy.transfer.maxBytes must be positive and confirmBytes non-negative")
+	}
+	if p.Transfer.MaxFileBytes <= 0 {
+		return errors.New("config: policy.transfer.maxFileBytes must be positive")
 	}
 	for _, n := range c.Owner.Nodes {
 		if !nodeIDRe.MatchString(n) {

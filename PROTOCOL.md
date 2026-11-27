@@ -561,7 +561,7 @@ All three map to `approval.requested{kind: command | file-write | egress, option
 | Setting | Value | Policy-overridable |
 |---|---|---|
 | card TTL / probe period | 60 s | no |
-| listen address | `127.0.0.1:4747` | yes; a non-loopback plaintext listener needs `network.trusted: true` until `tls: auto` lands |
+| listen address | `127.0.0.1:4747` | yes; a non-loopback listener speaks TLS (`network.tls: auto`, a self-signed leaf whose key is the node key) unless `network.trusted: true`, and with `network.tls: off` it needs `network.trusted: true` |
 | SSE heartbeat | 15 s | no |
 | approval window | 10 min | yes; raise it when the human may be away, since the orchestrator's own UI is the only approval path |
 | exec approval | `on-risk`: a `commands.allow` match is the owner's pre-approval, anything else asks; `always` asks for every command; `never` runs only `commands.allow` and asks for nothing. `egress: ask` asks on its own, whatever exec approval says | yes |

@@ -40,7 +40,8 @@ func newMCPServeCmd() *cobra.Command {
 		Long: "Serve the MCP face (PROTOCOL section 12) on stdin and stdout, the way Claude Code and\n" +
 			"Codex launch it: `claude mcp add reeve -- reeve mcp serve --home <home>`.\n" +
 			"Every tool call goes to the daemon serving the data root over its control endpoint,\n" +
-			"as the owner; a daemon that is not running is named in each answer. Logs go to\n" +
+			"as the owner; a daemon that is not running is named in each answer. A target that is\n" +
+			"another node goes there over TLS with the pairing credential stored for it. Logs go to\n" +
 			"logs/mcp.log under the data root, and stdout carries MCP and nothing else.\n" +
 			"The proxy exits when its stdin closes.",
 		Args: cobra.NoArgs,

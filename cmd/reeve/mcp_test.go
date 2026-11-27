@@ -215,9 +215,10 @@ func TestMCPServeExecNeedingApprovalThenApprove(t *testing.T) {
 	}
 }
 
-// A target that is another node is refused with the milestone that reaches
-// it, as a tool error whose code is target_unavailable.
-func TestMCPServeRefusesAnotherNodesTarget(t *testing.T) {
+// A target that is another node goes through the fleet the local daemon
+// caches: one it does not list is unknown, and the error still names the
+// target and the way out.
+func TestMCPServeRefusesAnUnknownTarget(t *testing.T) {
 	if runtime.GOOS == "windows" {
 		t.Skip("see TestMCPServeListsToolsAndRunsAPreApprovedCommand")
 	}
@@ -230,7 +231,7 @@ func TestMCPServeRefusesAnotherNodesTarget(t *testing.T) {
 	if !isErr || json.Unmarshal(raw, &env) != nil || env.Error.Code != wire.CodeTargetUnavailable || env.Error.Data == nil {
 		t.Fatalf("remote target: %s %s", text, raw)
 	}
-	for _, want := range []string{"mac-studio", "another node", "pairing (M2.5)", "TLS (M2.6)"} {
+	for _, want := range []string{"mac-studio", "unknown target"} {
 		if !strings.Contains(text, want) {
 			t.Fatalf("%q missing from %q", want, text)
 		}

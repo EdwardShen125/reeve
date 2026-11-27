@@ -2,15 +2,23 @@ package main
 
 import (
 	"context"
+	"crypto/ed25519"
+	"crypto/tls"
+	"errors"
 	"fmt"
+	"log/slog"
 	"net"
 	"net/http"
 	"os"
+	"runtime"
+	"slices"
+	"strings"
 	"time"
 
 	"github.com/spf13/cobra"
 
 	"github.com/EdwardShen125/reeve/internal/audit"
+	"github.com/EdwardShen125/reeve/internal/config"
 	"github.com/EdwardShen125/reeve/internal/control"
 	"github.com/EdwardShen125/reeve/internal/daemon"
 	"github.com/EdwardShen125/reeve/internal/fleet"
@@ -30,6 +38,12 @@ var methods = []string{"reeve.hello", "reeve.describe", "reeve.fleet"}
 // is never nil, so the wire carries [] and not null.
 var capabilities = []string{}
 
+// Transports of the network listener, as serve prints them.
+const (
+	transportPlaintext = "plaintext"
+	transportTLS       = "tls"
+)
+
 func newServeCmd() *cobra.Command {
 	var home, listen, logLevel string
 	cmd := &cobra.Command{
@@ -46,7 +60,7 @@ func newServeCmd() *cobra.Command {
 			}
 			// Before anything is probed or written: a plaintext listener on
 			// an untrusted network is refused outright.
-			if err := listenAllowed(cfg.Listen, cfg.Network.Trusted); err != nil {
+			if err := listenAllowed(cfg.Listen, cfg.Network); err != nil {
 				return err
 			}
 			key, err := identity.EnsureNodeKey(root)
@@ -61,6 +75,15 @@ func newServeCmd() *cobra.Command {
 			peers := fleet.New(fleet.Options{
 				Peers: cfg.Discovery.Static, Self: identity.NodeID(key.Public()), SelfName: cfg.Node.Name, Log: log,
 			})
+			// The resolver chain for the network listener (DESIGN FR6): the
+			// control endpoint is the owner's and never goes through it; the
+			// Tailscale login of the peer address is the network identity;
+			// daemon.New appends the pairing resolver as the last step.
+			ts := tailscaleResolver(cfg, log)
+			resolver := identity.Chain{}
+			if ts != nil {
+				resolver = append(resolver, ts)
+			}
 			// Plans, jobs, events and approvals in one file; every policy
 			// decision and approval outcome in the hash chain.
 			store, err := jobs.Open(root)
@@ -77,6 +100,7 @@ func newServeCmd() *cobra.Command {
 				Config: cfg, Key: key, Card: c, Probe: probeNow, Fleet: peers,
 				Version: version, Methods: methods, Capabilities: capabilities, Log: log,
 				Home: root, Jobs: store, Policy: policy.New(policyRules(cfg.Policy)), Audit: aud,
+				Resolver: resolver,
 			})
 			// The control endpoint is the owner's path (DESIGN FR6): the CLI
 			// and the approval bridge reach the daemon here, never over TCP,
@@ -92,23 +116,50 @@ func newServeCmd() *cobra.Command {
 					_ = c.Close()
 				}
 			}
-			ln, err := net.Listen("tcp", cfg.Listen)
+			// The network listener: plaintext on loopback and on a trusted
+			// network, TLS with the node's own certificate otherwise (M2.6).
+			ln, err := openListener(cfg, root, key)
 			if err != nil {
 				_ = cln.Close()
 				return err
 			}
+			defer func() { _ = ln.Close() }()
 			srv := daemon.NewHTTPServer(s.Handler())
 			out := cmd.OutOrStdout()
-			fmt.Fprintf(out, "reeve %s  node %s (%s)  listening on %s  control %s  peers %d\n", version, c.NodeID, cfg.Node.Name, ln.Addr(), control.Path(root), len(cfg.Discovery.Static))
+			fmt.Fprintf(out, "reeve %s  node %s (%s)  listening on %s  transport %s%s  control %s  peers %d\n",
+				version, c.NodeID, cfg.Node.Name, ln.Addr(), ln.transport, ln.describe(), control.Path(root), len(cfg.Discovery.Static))
 			homeFlag := ""
 			if home != "" {
 				homeFlag = " --home " + home
 			}
 			fmt.Fprintf(out, "hello: reeve hello%s\n", homeFlag)
+			// When the network carries identity, the login the daemon
+			// resolves for its own address is an owner principal for this
+			// run (DESIGN FR6); owner.logins is read live, never written.
+			if ts != nil {
+				resolveSelf(cmd.Context(), ts, cfg, log)
+			}
 			go func() { _ = s.Run(cmd.Context()) }()
 			go peers.Run(cmd.Context(), daemon.DefaultRefreshInterval)
+			// Expired transfers go on a cadence too, not only when a
+			// begin happens to run (PROTOCOL 8.3: an hour receiving,
+			// seven days committed).
+			go func() {
+				tick := time.NewTicker(10 * time.Minute)
+				defer tick.Stop()
+				for {
+					select {
+					case <-cmd.Context().Done():
+						return
+					case <-tick.C:
+						if gone, err := s.SweepTransfers(); err == nil && len(gone) > 0 {
+							log.Info("transfer", "swept", len(gone))
+						}
+					}
+				}
+			}()
 			errCh := make(chan error, 2)
-			go func() { errCh <- srv.Serve(ln) }()
+			go func() { errCh <- srv.Serve(ln.Listener) }()
 			go func() { errCh <- ctl.Serve(cln) }()
 			select {
 			case err := <-errCh:
@@ -128,22 +179,209 @@ func newServeCmd() *cobra.Command {
 	return cmd
 }
 
-// listenAllowed refuses a listener that is not loopback while the network is
-// not trusted. TLS arrives in M2, so today every listener is plaintext: only
-// a loopback address literal, or a network the owner has marked trusted (an
-// overlay that already encrypts), may carry it. The empty host binds every
-// interface, and "localhost" is whatever the hosts file says it is; neither
-// is a loopback guarantee.
-func listenAllowed(listen string, trusted bool) error {
+// listenAllowed refuses a listener that is not loopback while the network
+// is not trusted and TLS is off: with network.tls off every listener is
+// plaintext, so only a loopback address literal, or a network the owner
+// has marked trusted (an overlay that already encrypts), may carry it.
+// auto and user answer TLS there, so they never need network.trusted. The
+// empty host binds every interface, and "localhost" is whatever the hosts
+// file says it is; neither is a loopback guarantee.
+func listenAllowed(listen string, n config.Network) error {
 	host, _, err := net.SplitHostPort(listen)
 	if err != nil {
 		return fmt.Errorf("listen %q is not host:port", listen)
 	}
-	if trusted {
+	if isLoopback(host) || n.TLS != config.TLSOff || n.Trusted {
 		return nil
 	}
-	if ip := net.ParseIP(host); ip != nil && ip.IsLoopback() {
+	return fmt.Errorf("refusing to listen on %s in plaintext: network.tls is off; set network.trusted: true if this network is already encrypted (WireGuard, Tailscale) or otherwise trusted, or drop tls: off so serve answers TLS (auto), or listen on 127.0.0.1", listen)
+}
+
+// isLoopback is whether a listen host is a loopback address literal.
+func isLoopback(host string) bool {
+	ip := net.ParseIP(host)
+	return ip != nil && ip.IsLoopback()
+}
+
+// listener is the network listener with how it speaks.
+type listener struct {
+	net.Listener
+	// transport is plaintext or tls.
+	transport string
+	// fingerprint is the sha256 of the served certificate's DER, in hex;
+	// "" for plaintext.
+	fingerprint string
+}
+
+// describe is the fingerprint part of the start-up line.
+func (l *listener) describe() string {
+	if l.fingerprint == "" {
+		return ""
+	}
+	return " fingerprint " + l.fingerprint
+}
+
+// openListener binds the configured address and decides how it speaks
+// (ARCHITECTURE, limits row "listen address"): loopback is plaintext as
+// today unless the owner asked for their own certificate; off is plaintext
+// wherever listenAllowed let it bind; auto is plaintext on a trusted
+// network and TLS with the node's self-signed certificate (identity/
+// tls/tls.crt, whose key is the node key) elsewhere; user is TLS with the
+// owner's files. The certificate names the node name, the hostname and the
+// interface addresses so a client on the network can reach it by name.
+func openListener(cfg *config.Config, root string, key ed25519.PrivateKey) (*listener, error) {
+	// The gate again, so nothing reaches the bind unveted even if serve
+	// were to skip it.
+	if err := listenAllowed(cfg.Listen, cfg.Network); err != nil {
+		return nil, err
+	}
+	ln, err := net.Listen("tcp", cfg.Listen)
+	if err != nil {
+		return nil, err
+	}
+	host, _, _ := net.SplitHostPort(cfg.Listen)
+	if cfg.Network.TLS != config.TLSUser && (isLoopback(host) || cfg.Network.Trusted) {
+		return &listener{Listener: ln, transport: transportPlaintext}, nil
+	}
+	var (
+		pair        tls.Certificate
+		fingerprint string
+	)
+	switch cfg.Network.TLS {
+	case config.TLSAuto:
+		names, ips := certSANs(cfg, host)
+		pem, _, err := identity.EnsureCert(root, key, names, ips)
+		if err != nil {
+			_ = ln.Close()
+			return nil, err
+		}
+		pair, err = identity.Certificate(pem, key)
+		if err != nil {
+			_ = ln.Close()
+			return nil, err
+		}
+		fingerprint = identity.Fingerprint(pem)
+	case config.TLSUser:
+		pair, fingerprint, err = userCertificate(cfg.Network.TLSCert, cfg.Network.TLSKey)
+		if err != nil {
+			_ = ln.Close()
+			return nil, err
+		}
+	default:
+		_ = ln.Close()
+		return nil, fmt.Errorf("listen %s: network.tls is %q, which cannot serve this address", cfg.Listen, cfg.Network.TLS)
+	}
+	return &listener{
+		Listener:    tls.NewListener(ln, &tls.Config{MinVersion: tls.VersionTLS12, Certificates: []tls.Certificate{pair}}),
+		transport:   transportTLS,
+		fingerprint: fingerprint,
+	}, nil
+}
+
+// userCertificate loads the owner's certificate and key for mode user and
+// gives the certificate's fingerprint.
+func userCertificate(certPath, keyPath string) (tls.Certificate, string, error) {
+	if certPath == "" || keyPath == "" {
+		return tls.Certificate{}, "", errors.New("network.tls: mode user needs network.tls.cert and network.tls.key")
+	}
+	// #nosec G304 -- the paths are the owner's own reeve.yaml entries.
+	certPEM, err := os.ReadFile(certPath)
+	if err != nil {
+		return tls.Certificate{}, "", fmt.Errorf("network.tls.cert: %w", err)
+	}
+	// #nosec G304 -- the paths are the owner's own reeve.yaml entries.
+	keyPEM, err := os.ReadFile(keyPath)
+	if err != nil {
+		return tls.Certificate{}, "", fmt.Errorf("network.tls.key: %w", err)
+	}
+	pair, err := tls.X509KeyPair(certPEM, keyPEM)
+	if err != nil {
+		return tls.Certificate{}, "", fmt.Errorf("network.tls: %w", err)
+	}
+	return pair, identity.Fingerprint(certPEM), nil
+}
+
+// certSANs is what the self-signed certificate names: the node name and
+// the hostname as DNS SANs; the listen address when it is an IP and every
+// unicast interface address as IP SANs.
+func certSANs(cfg *config.Config, host string) ([]string, []net.IP) {
+	names := []string{cfg.Node.Name}
+	if h, err := os.Hostname(); err == nil && h != "" {
+		names = append(names, strings.Trim(h, "[]"))
+	}
+	return names, selfAddresses(cfg.Listen)
+}
+
+// selfAddresses is the listen address when it is an IP, then every
+// unicast address of an interface: the addresses tailscaled may be asked
+// about for this node, and the IP SANs of its certificate.
+func selfAddresses(listen string) []net.IP {
+	var ips []net.IP
+	if host, _, err := net.SplitHostPort(listen); err == nil {
+		if ip := net.ParseIP(host); ip != nil && !ip.IsUnspecified() {
+			ips = append(ips, ip)
+		}
+	}
+	addrs, err := net.InterfaceAddrs()
+	if err != nil {
+		return ips
+	}
+	for _, a := range addrs {
+		ipnet, ok := a.(*net.IPNet)
+		if !ok {
+			continue
+		}
+		ip := ipnet.IP
+		if !ip.IsGlobalUnicast() && !ip.IsLoopback() && !ip.IsLinkLocalUnicast() {
+			continue
+		}
+		if !slices.ContainsFunc(ips, ip.Equal) {
+			ips = append(ips, ip)
+		}
+	}
+	return ips
+}
+
+// tailscaleResolver is the network-identity step for this run, or nil when
+// Tailscale is off or no socket is there to ask. auto asks when the
+// platform's socket exists; on asks even when it does not (the dial fails
+// and the caller falls through to pairing), and says so in the log.
+func tailscaleResolver(cfg *config.Config, log *slog.Logger) *identity.TailscaleResolver {
+	if cfg.Identity.Tailscale == config.TailscaleOff {
 		return nil
 	}
-	return fmt.Errorf("refusing to listen on %s in plaintext: TLS arrives in M2; set network.trusted: true if this network is already encrypted (WireGuard, Tailscale) or otherwise trusted, or listen on 127.0.0.1", listen)
+	socket := cfg.Identity.Socket
+	if socket == "" {
+		socket = identity.DefaultTailscaleSocket()
+	}
+	if socket == "" {
+		if cfg.Identity.Tailscale == config.TailscaleOn {
+			log.Warn("tailscale: on, but this platform has no known LocalAPI socket; set identity.tailscale.socket", "platform", runtime.GOOS)
+		}
+		return nil
+	}
+	if !identity.SocketExists(socket) {
+		if cfg.Identity.Tailscale == config.TailscaleAuto {
+			return nil
+		}
+		log.Warn("tailscale: on, but the LocalAPI socket is not there; nobody resolves through it", "socket", socket)
+	}
+	ts := identity.NewTailscaleResolver()
+	ts.Socket = socket
+	ts.Log = log
+	ts.Surfaces = func() []string { return slices.Clone(cfg.Network.Identity.Surfaces) }
+	ts.OwnerLogins = func() []string { return slices.Clone(cfg.Owner.Logins) }
+	return ts
+}
+
+// resolveSelf asks tailscaled about this node's own addresses; a login that
+// answers is logged and is an owner principal for this run.
+func resolveSelf(ctx context.Context, ts *identity.TailscaleResolver, cfg *config.Config, log *slog.Logger) {
+	ctx, cancel := context.WithTimeout(ctx, 2*time.Second)
+	defer cancel()
+	login, ok := ts.ResolveSelf(ctx, selfAddresses(cfg.Listen))
+	if !ok {
+		return
+	}
+	log.Info("tailscale: this node's login resolved; it is an owner for this run", "login", login, "in owner.logins", slices.Contains(cfg.Owner.Logins, login))
 }

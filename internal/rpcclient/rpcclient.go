@@ -5,12 +5,21 @@
 // carries no credential and never signs; a client built with Credentials
 // signs every request with the node key and carries the pairing token
 // (PROTOCOL sections 3 and 8.8).
+//
+// Over https (M2.6) the server is a self-signed leaf whose key is its node
+// key, so there is no CA to trust: a client that knows the server's node
+// id (Credentials.NodeID, from identity/pairings.json) verifies the leaf
+// with identity.VerifyPeer, and one meeting a server for the first time
+// (Credentials.InsecureFirstContact: a pair request or poll) checks only
+// that the leaf is self-signed (identity.VerifySelfSigned). The URL keeps
+// its https scheme, so the signature covers an https @target-uri.
 package rpcclient
 
 import (
 	"bytes"
 	"context"
 	"crypto/ed25519"
+	"crypto/tls"
 	"encoding/json"
 	"fmt"
 	"io"
@@ -20,6 +29,7 @@ import (
 	"time"
 
 	"github.com/EdwardShen125/reeve/internal/control"
+	"github.com/EdwardShen125/reeve/internal/identity"
 	"github.com/EdwardShen125/reeve/internal/pairing"
 	"github.com/EdwardShen125/reeve/internal/wire"
 )
@@ -36,6 +46,17 @@ const DefaultTimeout = 10 * time.Second
 type Credentials struct {
 	Token string
 	Key   ed25519.PrivateKey
+	// NodeID is the paired server's node id. Over https the server is
+	// then verified by its self-signed leaf deriving this id (no CA, no
+	// trust-on-first-use after the first pairing). It needs an https
+	// target.
+	NodeID string
+	// InsecureFirstContact is the first contact with a server whose node
+	// id this machine does not know yet (a pair request or poll): over
+	// https only the leaf being self-signed and valid is checked, and the
+	// node id it presents is what the owner compares with `reeve hello` on
+	// that machine before approving. It is never combined with NodeID.
+	InsecureFirstContact bool
 }
 
 // DialError is a transport failure: nothing answered. It is distinct from a
@@ -73,6 +94,9 @@ func New(target string, creds ...Credentials) (*Client, error) {
 		if len(creds[0].Key) != 0 && len(creds[0].Key) != ed25519.PrivateKeySize {
 			return nil, fmt.Errorf("rpcclient: %q: the signing key is %d bytes, want %d", target, len(creds[0].Key), ed25519.PrivateKeySize)
 		}
+		if creds[0].NodeID != "" && creds[0].InsecureFirstContact {
+			return nil, fmt.Errorf("rpcclient: %q: pin the server to one node id or meet it for the first time, not both", target)
+		}
 		c.creds, c.has = creds[0], true
 	}
 	switch {
@@ -97,13 +121,39 @@ func New(target string, creds ...Credentials) (*Client, error) {
 			return dialPipe(ctx, name)
 		})
 		return c, nil
-	case strings.HasPrefix(target, "http://"), strings.HasPrefix(target, "https://"):
+	case strings.HasPrefix(target, "https://"):
+		c.target = strings.TrimRight(target, "/")
+		c.base = c.target
+		c.http = &http.Client{Timeout: DefaultTimeout, Transport: &http.Transport{TLSClientConfig: c.tlsConfig()}}
+		return c, nil
+	case strings.HasPrefix(target, "http://"):
+		if c.has && (c.creds.NodeID != "" || c.creds.InsecureFirstContact) {
+			return nil, fmt.Errorf("rpcclient: %q: a pinned node id and the first-contact check need an https target", target)
+		}
 		c.target = strings.TrimRight(target, "/")
 		c.base = c.target
 		c.http = &http.Client{Timeout: DefaultTimeout}
 		return c, nil
 	}
 	return nil, fmt.Errorf("rpcclient: %q: want unix:///path, pipe:<name> or http(s)://host:port", target)
+}
+
+// tlsConfig is how an https server is verified. The leaf is self-signed,
+// so the system roots say nothing: InsecureSkipVerify turns the standard
+// verification off and VerifyConnection is the whole check, which is one
+// of identity.VerifyPeer (pinned to a node id) or identity.VerifySelfSigned
+// (first contact). Without either, the standard verification stands.
+func (c *Client) tlsConfig() *tls.Config {
+	if !c.has || (c.creds.NodeID == "" && !c.creds.InsecureFirstContact) {
+		return &tls.Config{MinVersion: tls.VersionTLS12}
+	}
+	conf := &tls.Config{MinVersion: tls.VersionTLS12, InsecureSkipVerify: true} // #nosec G402 -- VerifyConnection below is the verification
+	if c.creds.NodeID != "" {
+		conf.VerifyConnection = identity.VerifyPeer(c.creds.NodeID)
+	} else {
+		conf.VerifyConnection = identity.VerifySelfSigned
+	}
+	return conf
 }
 
 // Control is the client for the daemon serving the data root home: the

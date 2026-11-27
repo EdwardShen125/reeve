@@ -1,6 +1,7 @@
 package main
 
 import (
+	"context"
 	"crypto/ed25519"
 	"encoding/base64"
 	"errors"
@@ -67,7 +68,7 @@ func loadPairKeys(root string) (pairKeys, error) {
 }
 
 func newPairRequestCmd() *cobra.Command {
-	var home, to, name string
+	var home, to, name, pinned string
 	var surfaces []string
 	var noWait bool
 	cmd := &cobra.Command{
@@ -96,7 +97,10 @@ func newPairRequestCmd() *cobra.Command {
 				return err
 			}
 			// Signed with the node key, no token: there is no pairing yet.
-			c, err := rpcclient.New(to, rpcclient.Credentials{Key: keys.sign})
+			// Over https this is the first contact unless --pinned-node
+			// names the server: the leaf must be self-signed, and its node
+			// id is printed for the owner to compare before approving.
+			c, err := pairClient(to, keys, pinned)
 			if err != nil {
 				return err
 			}
@@ -118,6 +122,7 @@ func newPairRequestCmd() *cobra.Command {
 			id := we.Data.PairingID
 			out := cmd.OutOrStdout()
 			fmt.Fprintf(out, "pairing request %s pending on %s (this node %s)\n", id, to, keys.nodeID)
+			fmt.Fprint(out, serverCheck(cmd.Context(), c, to, pinned))
 			fmt.Fprintf(out, "on the target, run:\n\n  %s\n\n", approveCommand(id, surfs, home))
 			if noWait {
 				fmt.Fprintf(out, "collect the token later: reeve pair poll --to %s --pairing %s%s\n", to, id, homeFlag(home))
@@ -132,8 +137,48 @@ func newPairRequestCmd() *cobra.Command {
 	f.StringVar(&home, "home", "", "data root for the node key and the credential (default $REEVE_HOME or ~/reeve)")
 	f.StringVar(&name, "name", "", "what the target's owner sees as this machine's name (clientInfo.name)")
 	f.BoolVar(&noWait, "no-wait", false, "print the request and return; collect it later with `reeve pair poll`")
+	f.StringVar(&pinned, "pinned-node", "", "for an https target: the node id (ed19:...) its certificate must derive; without it the server is met for the first time and its node id is printed to compare")
 	_ = cmd.MarkFlagRequired("to")
 	return cmd
+}
+
+// pairClient is the client for a pair request or poll: signed with the
+// node key, no token. Over https the server is verified by its node id
+// with --pinned-node, or met for the first time: the leaf must then be
+// self-signed, which proves continuity of the connection only, so the node
+// id it presents is printed for the owner to compare with `reeve hello`
+// on that machine before approving. Over http (a trusted network) nothing
+// verifies the server, which the printed check says.
+func pairClient(to string, keys pairKeys, pinned string) (*rpcclient.Client, error) {
+	creds := rpcclient.Credentials{Key: keys.sign}
+	if strings.HasPrefix(to, "https://") {
+		if pinned != "" {
+			creds.NodeID = pinned
+		} else {
+			creds.InsecureFirstContact = true
+		}
+	} else if pinned != "" {
+		return nil, errors.New("--pinned-node needs an https target")
+	}
+	return rpcclient.New(to, creds)
+}
+
+// serverCheck is the line that says what the target presented and how far
+// that was verified: the card carries the node id and the name.
+func serverCheck(ctx context.Context, c *rpcclient.Client, to, pinned string) string {
+	var card wire.Card
+	if err := c.Get(ctx, "/v1/card", &card); err != nil || card.NodeID == "" {
+		return "the target did not present a card, so its node id is unknown; run `reeve hello` on that machine and compare before approving\n"
+	}
+	named := fmt.Sprintf("the target presented node %s (%s)", card.NodeID, card.Name)
+	switch {
+	case !strings.HasPrefix(to, "https://"):
+		return named + "; the connection is plaintext, nothing verified it\n"
+	case pinned != "":
+		return named + "; its certificate derives the pinned node id\n"
+	default:
+		return named + " over a self-signed certificate that is not verified yet: compare the node id with `reeve hello` on that machine before approving\n"
+	}
 }
 
 // dataRoot is the --home flag, else the default data root.
@@ -197,6 +242,8 @@ func storeDelivered(cmd *cobra.Command, c *rpcclient.Client, keys pairKeys, root
 	if err != nil {
 		return err
 	}
+	// Keyed by the server's node id, which is also what the client pins
+	// the server's certificate to from now on (rpcclient.Credentials.NodeID).
 	pairings[card.NodeID] = identity.Pairing{URL: to, Token: string(token), Name: card.Name, Surfaces: r.Surfaces, PairedAt: time.Now().UTC()}
 	if err := identity.WritePairings(root, pairings); err != nil {
 		return err
@@ -210,7 +257,7 @@ func storeDelivered(cmd *cobra.Command, c *rpcclient.Client, keys pairKeys, root
 // `reeve pair poll --to <url> --pairing <id>` collects a decision made
 // after the request: the token once approved, the refusal once denied.
 func newPairPollCmd() *cobra.Command {
-	var home, to, pairingID string
+	var home, to, pairingID, pinned string
 	cmd := &cobra.Command{
 		Use:   "poll --to <url> --pairing <id>",
 		Short: "Collect a pairing token for a request made earlier",
@@ -227,7 +274,7 @@ func newPairPollCmd() *cobra.Command {
 			if err != nil {
 				return err
 			}
-			c, err := rpcclient.New(to, rpcclient.Credentials{Key: keys.sign})
+			c, err := pairClient(to, keys, pinned)
 			if err != nil {
 				return err
 			}
@@ -250,6 +297,7 @@ func newPairPollCmd() *cobra.Command {
 	f.StringVar(&to, "to", "", "the target's http(s) URL")
 	f.StringVar(&pairingID, "pairing", "", "the pairing id `reeve pair request` printed")
 	f.StringVar(&home, "home", "", "data root for the node key and the credential (default $REEVE_HOME or ~/reeve)")
+	f.StringVar(&pinned, "pinned-node", "", "for an https target: the node id (ed19:...) its certificate must derive")
 	_ = cmd.MarkFlagRequired("to")
 	_ = cmd.MarkFlagRequired("pairing")
 	return cmd

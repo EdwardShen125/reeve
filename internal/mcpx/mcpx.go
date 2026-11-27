@@ -3,18 +3,28 @@
 // a data root over its control endpoint, where this user is the owner. The
 // proxy holds no job state of its own: it asks the daemon, and answers a
 // daemon's *wire.Error unchanged so the face maps the code and the rule.
-// A target that is another node is named as such: reaching it arrives with
-// pairing (M2.5) and TLS (M2.6).
+//
+// A target that is another node (M3.3) is reached through Remote: the name
+// or node id is looked up in the fleet the local daemon caches
+// (reeve.fleet), the credential stored for that node under
+// identity/pairings.json is presented (the token, a signature under the
+// local node key, and the server's node id as the TLS pin), and prepare
+// and run happen there. The job is remembered with the node that runs it,
+// so job_events and approve follow it; an approval is the owner's surface
+// on the target, so it works only when that node paired this one as an
+// owner.
 package mcpx
 
 import (
 	"context"
+	"crypto/ed25519"
 	"errors"
 	"log/slog"
 	"strconv"
 	"sync"
 	"time"
 
+	"github.com/EdwardShen125/reeve/internal/identity"
 	"github.com/EdwardShen125/reeve/internal/mcpface"
 	"github.com/EdwardShen125/reeve/internal/rpcclient"
 	"github.com/EdwardShen125/reeve/internal/wire"
@@ -33,11 +43,85 @@ const pausePoll = 20 * time.Millisecond
 // timeout, so a waitMs the daemon would accept cannot time out on the way.
 const maxWaitMs = 9000
 
+// Remote reaches another node the proxy's caller names as a target.
+type Remote interface {
+	// Client is a client for the node target names (its name or its node
+	// id) and that node's id. A lookup that finds nothing answers a
+	// *wire.Error of code target_unavailable that names the way out.
+	Client(ctx context.Context, target string) (*rpcclient.Client, string, error)
+}
+
+// PairingRemote is Remote over the pairing credentials (M3.3): the target
+// is looked up in the fleet the local daemon caches, and the credential
+// identity/pairings.json holds for that node's id reaches it: the token as
+// the bearer, a signature under the local node key, and the server's node
+// id as the pin its self-signed certificate must derive. A node without a
+// credential names `reeve pair request`.
+type PairingRemote struct {
+	// Home is the local data root.
+	Home string
+	// Fleet lists the cards the local daemon caches (reeve.fleet).
+	Fleet func(ctx context.Context) ([]wire.Card, error)
+	// Key is the local node key; identity.EnsureNodeKey(Home) when nil.
+	Key func() (ed25519.PrivateKey, error)
+}
+
+var _ Remote = (*PairingRemote)(nil)
+
+// Client implements Remote.
+func (r *PairingRemote) Client(ctx context.Context, target string) (*rpcclient.Client, string, error) {
+	cards, err := r.Fleet(ctx)
+	if err != nil {
+		return nil, "", err
+	}
+	var card wire.Card
+	for _, c := range cards {
+		if c.Name == target || c.NodeID == target {
+			card = c
+			break
+		}
+	}
+	if card.NodeID == "" {
+		return nil, "", wire.Errf(wire.CodeTargetUnavailable, "target_unavailable", "unknown target %q", target)
+	}
+	pairings, err := identity.ReadPairings(r.Home)
+	if err != nil {
+		// A damaged file is never "not paired": that would hide pairings
+		// the owner approved.
+		return nil, "", wire.Errf(wire.CodeInternalError, "internal_error", "read the pairings under %s: %v", r.Home, err)
+	}
+	entry, ok := pairings[card.NodeID]
+	if !ok || entry.URL == "" || entry.Token == "" {
+		return nil, "", wire.Errf(wire.CodeTargetUnavailable, "not_paired", "no credential for %s (%s): pair with it first: reeve pair request --to https://%s:4747 --surface exec", card.Name, card.NodeID, card.Name)
+	}
+	key := r.Key
+	if key == nil {
+		key = func() (ed25519.PrivateKey, error) { return identity.EnsureNodeKey(r.Home) }
+	}
+	sign, err := key()
+	if err != nil {
+		return nil, "", wire.Errf(wire.CodeInternalError, "internal_error", "the local node key under %s: %v", r.Home, err)
+	}
+	c, err := rpcclient.New(entry.URL, rpcclient.Credentials{Token: entry.Token, Key: sign, NodeID: card.NodeID})
+	if err != nil {
+		return nil, "", err
+	}
+	return c, card.NodeID, nil
+}
+
 // Backend is the proxy's mcpface.Backend over one daemon.
 type Backend struct {
 	client *rpcclient.Client
 	home   string
 	log    *slog.Logger
+	// remote reaches the nodes the caller names as targets.
+	remote Remote
+
+	// nodes remembers, per job id, the client of the node that runs it
+	// (the local client for a local job), so job_events and approve
+	// follow a remote job there.
+	mu    sync.Mutex
+	nodes map[string]*rpcclient.Client
 
 	once    sync.Once
 	self    wire.Card
@@ -48,22 +132,34 @@ var _ mcpface.Backend = (*Backend)(nil)
 
 // New is the backend for the daemon c reaches, the one serving home. log
 // takes the failures that are not the daemon's own answers; nil discards.
+// Another node is reached through the pairing credentials under home.
 func New(c *rpcclient.Client, home string, log *slog.Logger) *Backend {
 	if log == nil {
 		log = slog.New(slog.DiscardHandler)
 	}
-	return &Backend{client: c, home: home, log: log}
+	b := &Backend{client: c, home: home, log: log}
+	b.remote = &PairingRemote{Home: home, Fleet: b.fleet, Key: func() (ed25519.PrivateKey, error) {
+		return identity.EnsureNodeKey(home)
+	}}
+	return b
 }
 
-// call is one RPC: a daemon's *wire.Error comes back as it is; nothing
-// answering is named as the home without a daemon, and anything else is an
-// internal_error whose cause goes to the log only.
+// WithRemote replaces how another node is reached; it returns b.
+func (b *Backend) WithRemote(r Remote) *Backend {
+	b.remote = r
+	return b
+}
+
+// call is one RPC to the local daemon; callOn is one to the daemon c
+// reaches. A daemon's *wire.Error comes back as it is; nothing answering
+// the local daemon is named as the home without a daemon, and anything
+// else is an internal_error whose cause goes to the log only.
 func (b *Backend) call(ctx context.Context, method string, params, out any) error {
-	err := b.client.Call(ctx, method, params, out)
-	return b.translate(err)
+	return b.callOn(ctx, b.client, method, params, out)
 }
 
-func (b *Backend) translate(err error) error {
+func (b *Backend) callOn(ctx context.Context, c *rpcclient.Client, method string, params, out any) error {
+	err := c.Call(ctx, method, params, out)
 	if err == nil {
 		return nil
 	}
@@ -73,10 +169,48 @@ func (b *Backend) translate(err error) error {
 	}
 	var de *rpcclient.DialError
 	if errors.As(err, &de) {
-		return wire.Errf(wire.CodeTargetUnavailable, "daemon_unreachable", "no daemon is serving %s (is `reeve serve` running?): %v", b.home, de.Err)
+		home := b.home
+		if c != b.client {
+			home = de.Target
+		}
+		return wire.Errf(wire.CodeTargetUnavailable, "daemon_unreachable", "no daemon is serving %s (is `reeve serve` running?): %v", home, de.Err)
 	}
-	b.log.Error("rpc", "err", err.Error())
+	b.log.Error("rpc", "target", c.Target(), "method", method, "err", err.Error())
 	return wire.NewError(wire.CodeInternalError, "internal_error", "the call to the daemon failed")
+}
+
+// remember records that jobID runs at c; clientFor is the client to ask
+// about jobID: the one remembered, else the local daemon's.
+func (b *Backend) remember(jobID string, c *rpcclient.Client) {
+	if jobID == "" || c == b.client {
+		return
+	}
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	if b.nodes == nil {
+		b.nodes = make(map[string]*rpcclient.Client)
+	}
+	b.nodes[jobID] = c
+}
+
+func (b *Backend) clientFor(jobID string) *rpcclient.Client {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	if c, ok := b.nodes[jobID]; ok {
+		return c
+	}
+	return b.client
+}
+
+// fleet is the cards the local daemon caches (reeve.fleet).
+func (b *Backend) fleet(ctx context.Context) ([]wire.Card, error) {
+	var cards []wire.Card
+	if err := b.call(ctx, "reeve.fleet", struct {
+		Depth int `json:"depth"`
+	}{1}, &cards); err != nil {
+		return nil, err
+	}
+	return cards, nil
 }
 
 // node is this node's card as the daemon answers reeve.describe for it,
@@ -143,37 +277,47 @@ func (b *Backend) Place(ctx context.Context, _ wire.Principal, filter wire.Filte
 	return mcpface.Evaluate(fleet, filter, limit)
 }
 
-// Exec is prepare and run in one call (PROTOCOL section 8.1), on this node
-// only. A plan the policy pre-approved answers the job as run returned it.
-// A plan that needs a human answers once the job is auth-required, with
-// the request nobody has decided.
+// Exec is prepare and run in one call (PROTOCOL section 8.1): on this node
+// when the target is empty or names it, on the node a name or a node id
+// names otherwise (Remote). A plan the policy pre-approved answers the job
+// as run returned it. A plan that needs a human answers once the job is
+// auth-required, with the request nobody has decided.
 func (b *Backend) Exec(ctx context.Context, _ wire.Principal, r mcpface.ExecRequest) (mcpface.ExecResult, error) {
-	if r.Target != "" {
+	c := b.client
+	target := r.Target
+	if target != "" {
 		self, err := b.node(ctx)
 		if err != nil {
 			return mcpface.ExecResult{}, err
 		}
-		if !isNode(self, r.Target) {
-			return mcpface.ExecResult{}, wire.Errf(wire.CodeTargetUnavailable, "remote_target", "target %q is another node; reaching it arrives with pairing (M2.5) and TLS (M2.6)", r.Target)
+		if !isNode(self, target) {
+			// Another node: for its daemon the run is local.
+			c, _, err = b.remote.Client(ctx, target)
+			if err != nil {
+				return mcpface.ExecResult{}, err
+			}
+			target = ""
 		}
 	}
 	var plan wire.Plan
-	if err := b.call(ctx, "reeve.exec.prepare", struct {
+	if err := b.callOn(ctx, c, "reeve.exec.prepare", struct {
 		Target     string            `json:"target"`
 		Cmd        string            `json:"cmd"`
 		Cwd        string            `json:"cwd"`
 		Env        map[string]string `json:"env,omitempty"`
 		TimeoutSec int               `json:"timeoutSec,omitempty"`
 		Egress     bool              `json:"egress,omitempty"`
-	}{r.Target, r.Cmd, r.Cwd, r.Env, r.TimeoutSec, r.Egress}, &plan); err != nil {
+	}{target, r.Cmd, r.Cwd, r.Env, r.TimeoutSec, r.Egress}, &plan); err != nil {
 		return mcpface.ExecResult{}, err
 	}
 	var job wire.Job
-	if err := b.call(ctx, "reeve.exec.run", struct {
+	if err := b.callOn(ctx, c, "reeve.exec.run", struct {
 		PlanID string `json:"planId"`
 	}{plan.PlanID}, &job); err != nil {
 		return mcpface.ExecResult{}, err
 	}
+	// The job runs where it was prepared: events and approvals follow.
+	b.remember(job.JobID, c)
 	if !plan.NeedsApproval {
 		return mcpface.ExecResult{Job: &job}, nil
 	}
@@ -193,9 +337,10 @@ func (b *Backend) Exec(ctx context.Context, _ wire.Principal, r mcpface.ExecRequ
 // as last read.
 func (b *Backend) awaitPause(ctx context.Context, jobID string, last wire.Job) wire.Job {
 	deadline := time.Now().Add(PauseGrace)
+	c := b.clientFor(jobID)
 	for {
 		var j wire.Job
-		if err := b.call(ctx, "reeve.jobs.get", struct {
+		if err := b.callOn(ctx, c, "reeve.jobs.get", struct {
 			JobID string `json:"jobId"`
 		}{jobID}, &j); err != nil {
 			b.log.Warn("jobs.get", "job", jobID, "err", err.Error())
@@ -216,7 +361,7 @@ func (b *Backend) pendingRequest(ctx context.Context, jobID string) *wire.Approv
 		Request wire.ApprovalRequest `json:"request"`
 		Decided bool                 `json:"decided"`
 	}
-	if err := b.call(ctx, "reeve.approvals.list", struct {
+	if err := b.callOn(ctx, b.clientFor(jobID), "reeve.approvals.list", struct {
 		JobID string `json:"jobId"`
 	}{jobID}, &list); err != nil {
 		b.log.Warn("approvals.list", "job", jobID, "err", err.Error())
@@ -250,7 +395,8 @@ func (b *Backend) JobEvents(ctx context.Context, _ wire.Principal, jobID, cursor
 		NextCursor uint64       `json:"nextCursor"`
 		State      string       `json:"state"`
 	}
-	if err := b.call(ctx, "reeve.jobs.events", struct {
+	c := b.clientFor(jobID)
+	if err := b.callOn(ctx, c, "reeve.jobs.events", struct {
 		JobID  string `json:"jobId"`
 		Cursor uint64 `json:"cursor"`
 		Limit  int    `json:"limit"`
@@ -261,7 +407,7 @@ func (b *Backend) JobEvents(ctx context.Context, _ wire.Principal, jobID, cursor
 	page := mcpface.EventsPage{Events: r.Events, NextCursor: strconv.FormatUint(r.NextCursor, 10), State: r.State}
 	if terminal(r.State) {
 		var j wire.Job
-		if err := b.call(ctx, "reeve.jobs.get", struct {
+		if err := b.callOn(ctx, c, "reeve.jobs.get", struct {
 			JobID string `json:"jobId"`
 		}{jobID}, &j); err == nil {
 			page.Job = &j
@@ -272,17 +418,35 @@ func (b *Backend) JobEvents(ctx context.Context, _ wire.Principal, jobID, cursor
 	return page, nil
 }
 
-// Approve is reeve.approvals.decide: the offered options only, once.
+// Approve is reeve.approvals.decide: the offered options only, once, at
+// the node that runs the job. An approval is the owner's surface there: on
+// another node it works only when that node paired this one as an owner,
+// and the daemon's refusal then comes with the way out.
 func (b *Backend) Approve(ctx context.Context, _ wire.Principal, jobID, requestID string, outcome wire.ApprovalOutcome) (wire.Job, error) {
+	c := b.clientFor(jobID)
 	var j wire.Job
-	if err := b.call(ctx, "reeve.approvals.decide", struct {
+	if err := b.callOn(ctx, c, "reeve.approvals.decide", struct {
 		JobID     string               `json:"jobId"`
 		RequestID string               `json:"requestId"`
 		Outcome   wire.ApprovalOutcome `json:"outcome"`
 	}{jobID, requestID, outcome}, &j); err != nil {
+		if c != b.client {
+			return wire.Job{}, remoteApproveHint(err)
+		}
 		return wire.Job{}, err
 	}
 	return j, nil
+}
+
+// remoteApproveHint is a remote approval refusal with the one sentence that
+// says where the decision has to be made; the code and the reason stay the
+// daemon's.
+func remoteApproveHint(err error) error {
+	var we *wire.Error
+	if !errors.As(err, &we) || we.Data == nil {
+		return err
+	}
+	return wire.Errf(we.Code, we.Data.Reason, "%s; approve on the target with `reeve approve`, or pair with --owner", we.Message)
 }
 
 // terminal is whether a job state is one of the four that do not change.

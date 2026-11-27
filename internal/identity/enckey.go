@@ -10,6 +10,7 @@ import (
 	"io/fs"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"time"
 )
@@ -170,6 +171,11 @@ func syncDir(dir string) error {
 	d, err := os.Open(dir)
 	if err != nil {
 		return fmt.Errorf("identity: %s: %w", dir, err)
+	}
+	if runtime.GOOS == "windows" {
+		// A directory handle cannot be flushed there (Access is denied);
+		// the rename itself is atomic on NTFS.
+		return d.Close()
 	}
 	if err := d.Sync(); err != nil {
 		_ = d.Close()
