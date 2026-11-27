@@ -4,7 +4,7 @@
 
 Reeve is the device layer for AI agents on machines you own, on any network that already reaches them: a LAN, WireGuard, Tailscale, ZeroTier, Nebula, a VPC subnet. It tells an orchestrating agent what each machine can do and is allowed to do, then runs work there: as a plain command, or as a goal handed to the agent already installed on that machine.
 
-> **Status: M1 landed, M2 underway (the control endpoint landed), pre-release.** `go build ./cmd/reeve` gives a binary whose `serve` answers `reeve.hello`, `reeve.describe` and `reeve.fleet` over a control endpoint only the local user can reach (`hello` and `list` use it) and, as trimmed cards, over the network listener, with this machine's Ed25519-signed card, re-probes it on the TTL cadence, merges a static peer list (depth 1) and feeds `reeve list`, on macOS, Linux and Windows (CI matrix). Everything after that is still design; [THREAT_MODEL.md](THREAT_MODEL.md) says what is protected today and what is only specified. [DESIGN.md](DESIGN.md) is the source of truth, [PROTOCOL.md](PROTOCOL.md) specifies the bytes and [ARCHITECTURE.md](ARCHITECTURE.md) the build. The roadmap is at the bottom.
+> **Status: M1 landed, M2 underway (control endpoint, audit chain, policy gates, exec landed), pre-release.** `go build ./cmd/reeve` gives a binary whose `serve` answers `reeve.hello`, `reeve.describe` and `reeve.fleet` over a control endpoint only the local user can reach (`hello` and `list` use it) and, as trimmed cards, over the network listener, with this machine's Ed25519-signed card, re-probes it on the TTL cadence, merges a static peer list (depth 1) and feeds `reeve list`, on macOS, Linux and Windows (CI matrix). It also runs exec plans through the four policy gates, with approvals that bind to the plan hash and a hash-chained audit log (`reeve exec`, `reeve audit verify`). Delegate, transfer and pairing are still design; [THREAT_MODEL.md](THREAT_MODEL.md) says what is protected today and what is only specified. [DESIGN.md](DESIGN.md) is the source of truth, [PROTOCOL.md](PROTOCOL.md) specifies the bytes and [ARCHITECTURE.md](ARCHITECTURE.md) the build. The roadmap is at the bottom.
 
 ## Build
 
@@ -15,6 +15,8 @@ go build ./cmd/reeve   # one binary, no cgo
 ./reeve hello          # reeve.hello over the control endpoint, printed (you are the owner there)
 ./reeve list           # the fleet a daemon sees: itself and its static peers
 ./reeve policy explain --cmd "go test ./..." --cwd home://src   # what the policy would do, before anything runs
+./reeve exec --cwd home://src -- 'go test ./...'   # through the gates; asks (here, or from `reeve approvals` + `reeve approve`) when the policy says so
+./reeve jobs           # jobs on record; `reeve job <id> --events` for the story
 make test race lint    # what CI runs
 ```
 
@@ -137,6 +139,7 @@ The first deliverable is a demo: an agent running a job on another machine withi
 - [x] M2.1: control endpoint (unix socket 0600 / Windows named pipe with an ACL), the CLI over it, loopback-is-owner retired
 - [x] M2.2: audit hash chain (`audit/YYYY-MM-DD.jsonl`) and `reeve audit verify` that names the first broken line
 - [x] M2.3: the four gates in `internal/policy` (default deny; every denial names its rule) and `reeve policy explain`
+- [x] M2.4: exec plans (hash-bound, approval-bound) run without a shell as a killable tree; jobs, events and approvals in bbolt; `reeve exec / jobs / job / approvals / approve`
 - [ ] exec mode, policy engine, pairing and network identity
 - [ ] MCP face with tool schemas and annotations; one-line registration into Claude Code and Codex
 - [ ] delegate mode: Codex (app server over stdio) and Claude (CLI `stream-json` with an approval bridge, or ACP) adapters

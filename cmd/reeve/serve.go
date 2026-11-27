@@ -10,14 +10,18 @@ import (
 
 	"github.com/spf13/cobra"
 
+	"github.com/EdwardShen125/reeve/internal/audit"
 	"github.com/EdwardShen125/reeve/internal/control"
 	"github.com/EdwardShen125/reeve/internal/daemon"
 	"github.com/EdwardShen125/reeve/internal/fleet"
 	"github.com/EdwardShen125/reeve/internal/identity"
+	"github.com/EdwardShen125/reeve/internal/jobs"
+	"github.com/EdwardShen125/reeve/internal/policy"
 )
 
-// methods are the RPC methods this daemon answers in M1; hello advertises
-// them as serverInfo.methods.
+// methods are the RPC methods this daemon answers besides the job methods
+// (exec.*, jobs.*, approvals.*), which daemon.New adds when a store is wired;
+// hello advertises the lot as serverInfo.methods.
 var methods = []string{"reeve.hello", "reeve.describe", "reeve.fleet"}
 
 // capabilities is hello.capabilities: the PROTOCOL section 3 vocabulary
@@ -57,9 +61,22 @@ func newServeCmd() *cobra.Command {
 			peers := fleet.New(fleet.Options{
 				Peers: cfg.Discovery.Static, Self: identity.NodeID(key.Public()), SelfName: cfg.Node.Name, Log: log,
 			})
+			// Plans, jobs, events and approvals in one file; every policy
+			// decision and approval outcome in the hash chain.
+			store, err := jobs.Open(root)
+			if err != nil {
+				return err
+			}
+			defer func() { _ = store.Close() }()
+			aud, err := audit.Open(root, identity.NodeID(key.Public()), nil)
+			if err != nil {
+				return err
+			}
+			defer func() { _ = aud.Close() }()
 			s := daemon.New(daemon.Options{
 				Config: cfg, Key: key, Card: c, Probe: probeNow, Fleet: peers,
 				Version: version, Methods: methods, Capabilities: capabilities, Log: log,
+				Home: root, Jobs: store, Policy: policy.New(policyRules(cfg.Policy)), Audit: aud,
 			})
 			// The control endpoint is the owner's path (DESIGN FR6): the CLI
 			// and the approval bridge reach the daemon here, never over TCP,

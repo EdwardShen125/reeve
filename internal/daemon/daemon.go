@@ -17,10 +17,14 @@ import (
 	"sync/atomic"
 	"time"
 
+	"github.com/EdwardShen125/reeve/internal/audit"
 	"github.com/EdwardShen125/reeve/internal/card"
 	"github.com/EdwardShen125/reeve/internal/config"
+	"github.com/EdwardShen125/reeve/internal/exec"
 	"github.com/EdwardShen125/reeve/internal/fleet"
 	"github.com/EdwardShen125/reeve/internal/identity"
+	"github.com/EdwardShen125/reeve/internal/jobs"
+	"github.com/EdwardShen125/reeve/internal/policy"
 	"github.com/EdwardShen125/reeve/internal/wire"
 )
 
@@ -58,6 +62,21 @@ type Options struct {
 	// the capabilities list.
 	Methods []string
 	Log     *slog.Logger
+	// Home is the data root; exec jobs write their artifacts under it.
+	Home string
+	// Jobs stores plans, jobs, events and approvals. nil disables the
+	// exec.*, jobs.* and approvals.* methods.
+	Jobs *jobs.Store
+	// Policy evaluates plans; required when Jobs is set.
+	Policy *policy.Engine
+	// Runner runs an exec plan; exec.Run when nil.
+	Runner Runner
+	// Audit receives policy decisions and approval outcomes; nil means
+	// no audit rows, which a daemon with Jobs should never do.
+	Audit *audit.Writer
+	// ApprovalWindow is how long a plan needing approval waits before it
+	// is rejected; policy.approvalWindowSec when zero.
+	ApprovalWindow time.Duration
 }
 
 // Server serves one node.
@@ -66,6 +85,7 @@ type Server struct {
 	card atomic.Pointer[wire.Card]
 	log  *slog.Logger
 	mux  *http.ServeMux
+	runs runs
 }
 
 type wellKnown struct {
@@ -91,6 +111,18 @@ func New(opt Options) *Server {
 	}
 	if opt.Capabilities == nil {
 		opt.Capabilities = []string{}
+	}
+	if opt.Jobs != nil {
+		if opt.Policy == nil {
+			opt.Policy = policy.New(policy.Rules{Egress: opt.Config.Policy.Egress, ExecApproval: opt.Config.Policy.ExecApproval})
+		}
+		if opt.Runner == nil {
+			opt.Runner = exec.Run
+		}
+		if opt.ApprovalWindow <= 0 {
+			opt.ApprovalWindow = time.Duration(opt.Config.Policy.ApprovalWindowSec) * time.Second
+		}
+		opt.Methods = withMethods(opt.Methods, execMethods...)
 	}
 	s := &Server{opt: opt, log: opt.Log, mux: http.NewServeMux()}
 	s.SetCard(opt.Card)
@@ -308,7 +340,11 @@ func (s *Server) handleRPC(w http.ResponseWriter, r *http.Request) {
 			result = s.fleet(principal)
 		}
 	default:
-		rpcErr = wire.Errf(wire.CodeMethodNotFound, "method_not_found", "method %q not found", req.Method)
+		if s.opt.Jobs != nil {
+			result, rpcErr = s.handleJobMethod(r.Context(), req, principal)
+		} else {
+			rpcErr = wire.Errf(wire.CodeMethodNotFound, "method_not_found", "method %q not found", req.Method)
+		}
 	}
 	if rpcErr != nil {
 		s.log.Info("rpc", "method", req.Method, "principal", principal.Subject, "code", rpcErr.Code, "reason", errorReason(rpcErr))
@@ -317,6 +353,17 @@ func (s *Server) handleRPC(w http.ResponseWriter, r *http.Request) {
 	}
 	s.log.Info("rpc", "method", req.Method, "principal", principal.Subject)
 	s.writeResponse(w, http.StatusOK, &wire.Response{ID: req.ID, Result: result})
+}
+
+// withMethods adds methods to a list once.
+func withMethods(methods []string, add ...string) []string {
+	out := append([]string(nil), methods...)
+	for _, m := range add {
+		if !slices.Contains(out, m) {
+			out = append(out, m)
+		}
+	}
+	return out
 }
 
 // errorReason is an error's machine-readable reason. Data is required by the

@@ -63,7 +63,10 @@ means reeve relies on something it does not provide.
 | Threat | Control | Status |
 |---|---|---|
 | See profiles, models, endpoints | those three fields are in the owner tier only; a paired principal gets the full card re-signed without them | landed |
-| Run anything | pairing grants identity, not permission: policy gates apply per principal; `policy.execApproval`, command allow/deny, repo allow, sensitive-path deny, egress `ask`, duration cap; a command carrying a shell control character cannot ride in behind an allowed prefix | landed (M2.3: `internal/policy`); sensitive-path deny and per-principal surface grants with pairing (M2.5) |
+| Run anything | pairing grants identity, not permission: policy gates apply per principal; `policy.execApproval`, command allow/deny, repo allow, sensitive-path deny, egress `ask`, duration cap; a command carrying a shell control character cannot ride in behind an allowed prefix; a plan runs only for the principal that prepared it and only if it still hashes to what was approved (`-32006`); the command runs without a shell, in its own process group / job object, under the plan's timeout | landed (M2.3 policy, M2.4 exec); sensitive-path deny and per-principal surface grants with pairing (M2.5) |
+| Approve with an option that was never offered | `approvals.decide` matches `optionId` against the offered options before anything else; an unoffered id or unknown outcome is `-32010` and never reads as approval; a decision is recorded once; no answer within `approvalWindowSec` rejects | landed (M2.4) |
+| Edit the plan after approval | `exec.run` recomputes `sha256(JCS(plan without planId and hash))` over the stored plan and refuses with `-32006`; the approval requirement itself is inside the hash | landed (M2.4) |
+| Outlive a cancel | the child runs in its own process group (unix) or job object with kill-on-close (Windows); a timeout or cancel kills the tree | landed (M2.4; the unix tree kill is tested, the Windows job object is compiled and run by CI's exec tests only) |
 | Relay a card as if verified | a pulled signature is verified against the key pinned by pairing and dropped when no key is pinned | landed (drop), M2 (pinned keys) |
 | Keep access after being removed | `revoke`; tokens are per pairing, not per node | designed (M2) |
 

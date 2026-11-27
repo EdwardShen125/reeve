@@ -33,10 +33,11 @@ How reeve is built. [DESIGN.md](DESIGN.md) owns the what, [PROTOCOL.md](PROTOCOL
 | HTTP message signatures | `github.com/remitly-oss/httpsig-go` v1.2.2 (RFC 9421, RFC 9530 digests, ed25519) | a paired principal must sign every request; the signature base and canonicalization are where hand-rolled code fails conformance | hand-rolled: run the RFC 9421 test vectors against a library instead; `yaronf/httpsign` v0.6.5 is the alternative |
 | Telemetry | `log/slog` JSON handler; hand-rolled W3C `traceparent` parse and format (one 55-character header) | the protocol requires propagation, not export | `go.opentelemetry.io/otel` v1.47.0 now: several modules for a demo; it goes behind the same seam later |
 | Helpers | `golang.org/x/sync` | errgroup for parallel probes, singleflight for fleet refresh | |
+| Terminal detection | `golang.org/x/term` v0.48.0 | `reeve exec` asks the human at the terminal only when stdin is a tty; a file-mode check reads /dev/null (a character device) as a terminal and EOF as "no" | hand-rolled ioctl on three platforms: the same code, less tested |
 | Build and release | Makefile; GoReleaser v2 (`.goreleaser.yaml`) for six targets with checksums | `goreleaser check` and a single-target snapshot build run in CI; publishing stays off until the self-update milestone needs signed releases | |
 | Lint and checks | `gofumpt`, `go vet`, `golangci-lint` (installed), `govulncheck` | | |
 
-Direct dependencies: twelve modules once every milestone lands; three in M0, and `go mod tidy` keeps the rest out until something imports them. Every addition changes this table.
+Direct dependencies: twelve modules once every milestone lands; seven today (M0's three, `x/sys`, `go-winio`, `bbolt`, `x/term`), and `go mod tidy` keeps the rest out until something imports them. Every addition changes this table.
 
 ### Hashing in `internal/wire`
 
@@ -87,10 +88,10 @@ internal/fleet/        depth-1 cache of peer cards keyed by peer address, static
 internal/probe/       host, toolchain, agents, gpu, presence, link probers behind one Probe interface, each with a deadline; "unknown" is a value
 internal/place/       Filter evaluation; the --where sugar compiler
 internal/policy/      four gates on a plan, allowlist matching, the verdict as a policy_denied error. Pure: no I/O; cmd maps reeve.yaml into Rules
-internal/jobs/         Job state machine, event append and read, idempotency keys, leases; store interfaces
+internal/jobs/         bbolt store: plans with their principal, jobs, per-job event log (the job's cursor moves in the same write), approval requests decided once; `UpdateJob` is the only way an existing job changes
 internal/store/       bbolt implementation; TTL GC
 internal/audit/       JSONL audit writer, hash-chained; verify
-internal/exec/        process runner (proc_unix.go, proc_windows.go), stdout tail ring, detached jobs
+internal/exec/        process runner, no shell (proc_unix.go: process group; proc_windows.go: job object with kill-on-close), lines to a sink, 1 MiB tails, full streams to artifact files
 internal/agents/      Adapter interface; codex/ (app-server stdio client, vendored schema), claude/ (stream-json, bridge), acp/ (stdio); profile/ (runtime-override compiler: Codex `--config`, Claude environment); event normalization
 internal/transfer/    manifest, CAS chunks, bundle, tar+zstd, pull URL signing, fetch
 internal/discovery/   static list, mDNS, Tailscale peer enumeration
@@ -141,14 +142,17 @@ type Engine interface {
 type Decision struct{ Allow bool; Rule string; NeedsApproval bool; Kinds []string; Detail string }
 
 // internal/exec, internal/jobs
-type Runner interface { Start(ctx context.Context, p wire.Plan) (Process, error) }
-type Store  interface {
-    PutJob(ctx context.Context, j wire.Job) error
-    AppendEvent(ctx context.Context, jobID string, e wire.Event) (wire.Event, error)
-    Events(ctx context.Context, jobID string, after uint64, limit int) ([]wire.Event, error)
-    Idempotent(ctx context.Context, key, bodyHash string) (done bool, result json.RawMessage, err error)
-    // approvals, leases, pairings
-}
+type Runner func(ctx context.Context, x wire.ExecPlan, o exec.Options) (exec.Result, error)   // exec.Run; a fake in tests
+// A non-zero exit and a timeout are results; a cancel is an error (ctx.Err()).
+type Store struct{ /* bbolt */ }
+func (s *Store) PutPlan(p StoredPlan) error          // plan + the principal that prepared it
+func (s *Store) PutJob(j wire.Job) error             // insert
+func (s *Store) UpdateJob(id string, mutate func(*wire.Job)) error   // the only way an existing job changes
+func (s *Store) AppendEvent(jobID, kind string, payload any) (wire.Event, error)  // seq = cursor + 1; cursor moves in the same tx
+func (s *Store) Events(jobID string, after uint64, limit int) ([]wire.Event, error)
+func (s *Store) PutApproval(jobID string, req wire.ApprovalRequest) error
+func (s *Store) DecideApproval(jobID, requestID string, o wire.ApprovalOutcome) error  // once
+// idempotency keys, leases, pairings arrive with their milestones
 ```
 
 ```go
@@ -244,6 +248,7 @@ An unknown key in `reeve.yaml` is a startup error that names the key; a missing 
 | M2.1 (landed) | `internal/control` (unix socket 0600 under a 0700 `run/`, named pipe with an owner-only ACL, peer-credential check, stale-socket takeover, the path limit named in the error), `internal/rpcclient` (JSON-RPC and GET over the control endpoint or a URL, protocol header required, a `DialError` told apart from a daemon's error answer), `identity.WithOwner` and `daemon.ControlHandler`, the one-shot verbs over the control endpoint | `reeve hello --home <root>` answers `owner: true` over the control endpoint while `curl 127.0.0.1:4747` gets the trimmed card and `principal_unknown` |
 | M2.2 (landed) | `internal/audit`: JSONL rows under `audit/YYYY-MM-DD.jsonl` (0600 in a 0700 directory, fsynced per row), `hash = sha256(JCS(row with prev))` computed over the line as it will be read back, a fixed genesis for the first row, a writer that resumes from the last row and refuses to extend a chain whose tail does not verify, `Verify` naming the first broken line; `reeve audit verify` | AC19: an edited line is named as `audit/<date>.jsonl:<n>` with the reason; removed and reordered rows are caught by the prev link, an unparsable line by name |
 | M2.3 (landed) | `internal/policy`: `Evaluate(principal, plan)` runs the gates in order and stops at the first denial: pairing (a principal with no subject is refused before any other gate), surface (exec and delegate; anything else is denied by name), node policy (`repos.allow` with traversal resolved and the pattern's own directory allowed, `commands.deny` over `commands.allow`, shell control characters denied unless an allow pattern containing the same character matches, `delegate.allow`, `durations.maxSec`, egress deny/ask), exec approval (`never` = allow list only, `on-risk` = allow list pre-approves, `always`). `Decision.Err` is the protocol's `policy_denied` with `rule`, `detail`, `planId`. `reeve policy explain` evaluates a would-be plan against the file, no daemon. Per-principal surface grants arrive with pairing (M2.5) | AC5: every denial names the rule; an allowed prefix is pre-approval, everything else asks |
+| M2.4 (landed) | `internal/exec` (no shell; process group / job object kill the tree; lines to a sink, 1 MiB tails, full streams to `artifacts/<job>/`), `internal/jobs` (bbolt `state.db` 0600: plans with principal, jobs, events, approvals; an existing job changes only through `UpdateJob`), daemon methods `reeve.exec.prepare` (gates, verdict inside the hash, stored under a fresh `planId`), `reeve.exec.run` (plan for its own principal, hash recomputed → `-32006`, job goroutine), `reeve.jobs.get/list/cancel/events`, `reeve.approvals.list/decide` (offered options only; `-32010`; decided once), approval window → `rejected` with `approval_timeout`, `cancelled` → `canceled`; audit rows for every policy decision and approval outcome; CLI `exec`, `jobs`, `job`, `approvals`, `approve`. `exec.Run` is the daemon's default runner; tests inject a fake and one test runs the real one | AC2: `reeve exec "go test ./..."` runs through the gates, output streams as events, exit code is the job's; with `execApproval: always` the verb waits and `reeve approve` from another terminal lets it finish |
 | M2 | exec runner, policy engine (four gates, plan binding), pairing handshake with RFC 9421 (`pair.request`, `pending`, sealed `pair.poll`, `revoke`), audit hash chain, TLS auto, Tailscale resolver on Linux | AC2, AC5, AC10, AC19, AC21 |
 | M3 | MCP face on the daemon (`Stateless: true`), `reeve mcp serve` proxy, one-line registration, `approval_required` + `approve` | AC11, first five-minute demo |
 | M4 | transfer: manifest, CAS chunks, bundle, tar+zstd, pull URLs, fetch | AC7, AC8, AC9 |

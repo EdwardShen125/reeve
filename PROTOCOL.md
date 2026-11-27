@@ -328,6 +328,10 @@ Rules:
 
 - A peer daemon (a principal that is not the owner) MAY call `describe`, `fleet`, `transfer.*`, `lease.*`. `exec.*`, `delegate`, `approvals.*`, `pending.*`, `revoke` from a peer are `-32002` with rule `surface.exec`.
 - `place` with an explicit `target` skips the filter but still passes the policy gates.
+- `jobs.events` answers at once when the job is terminal, whether or not `waitMs` has elapsed: nothing more will arrive. While the job runs, it waits for an event or `waitMs`.
+- `approvals.decide` validates the outcome before anything else: an option that was not offered is `-32010` even on a request that was decided already, and a decided request cannot be decided twice (`-32602`).
+- `jobs.events` answers at once when the job is terminal, whether or not `waitMs` has elapsed: nothing more will arrive. While the job runs, it waits for an event or `waitMs`.
+- `approvals.decide` validates the outcome before anything else: an option that was not offered is `-32010` even on a request that was decided already, and a decided request cannot be decided twice (`-32602`).
 - `jobs.events` with `waitMs` long-polls up to that many milliseconds for new events; it is how `job_events` implements waiting without a stream.
 
 ## 8. Flows
