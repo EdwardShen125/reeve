@@ -4,10 +4,13 @@ import (
 	"context"
 	"fmt"
 	"net"
+	"net/http"
+	"os"
 	"time"
 
 	"github.com/spf13/cobra"
 
+	"github.com/EdwardShen125/reeve/internal/control"
 	"github.com/EdwardShen125/reeve/internal/daemon"
 	"github.com/EdwardShen125/reeve/internal/fleet"
 	"github.com/EdwardShen125/reeve/internal/identity"
@@ -58,18 +61,38 @@ func newServeCmd() *cobra.Command {
 				Config: cfg, Key: key, Card: c, Probe: probeNow, Fleet: peers,
 				Version: version, Methods: methods, Capabilities: capabilities, Log: log,
 			})
+			// The control endpoint is the owner's path (DESIGN FR6): the CLI
+			// and the approval bridge reach the daemon here, never over TCP,
+			// where every caller is a stranger until pairing lands. A
+			// connection from another uid is closed before it says anything.
+			cln, err := control.Listen(root)
+			if err != nil {
+				return err
+			}
+			ctl := daemon.NewHTTPServer(s.ControlHandler())
+			ctl.ConnState = func(c net.Conn, st http.ConnState) {
+				if st == http.StateNew && !control.Owner(c) {
+					_ = c.Close()
+				}
+			}
 			ln, err := net.Listen("tcp", cfg.Listen)
 			if err != nil {
+				_ = cln.Close()
 				return err
 			}
 			srv := daemon.NewHTTPServer(s.Handler())
 			out := cmd.OutOrStdout()
-			fmt.Fprintf(out, "reeve %s  node %s (%s)  listening on %s  peers %d\n", version, c.NodeID, cfg.Node.Name, ln.Addr(), len(cfg.Discovery.Static))
-			fmt.Fprintf(out, "hello: curl -sS -X POST http://%s/v1/rpc -H 'content-type: application/json' -d '{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"reeve.hello\",\"params\":{\"protocolVersion\":\"1\"}}'\n", ln.Addr())
+			fmt.Fprintf(out, "reeve %s  node %s (%s)  listening on %s  control %s  peers %d\n", version, c.NodeID, cfg.Node.Name, ln.Addr(), control.Path(root), len(cfg.Discovery.Static))
+			homeFlag := ""
+			if home != "" {
+				homeFlag = " --home " + home
+			}
+			fmt.Fprintf(out, "hello: reeve hello%s\n", homeFlag)
 			go func() { _ = s.Run(cmd.Context()) }()
 			go peers.Run(cmd.Context(), daemon.DefaultRefreshInterval)
-			errCh := make(chan error, 1)
+			errCh := make(chan error, 2)
 			go func() { errCh <- srv.Serve(ln) }()
+			go func() { errCh <- ctl.Serve(cln) }()
 			select {
 			case err := <-errCh:
 				return err
@@ -77,6 +100,8 @@ func newServeCmd() *cobra.Command {
 			}
 			ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 			defer cancel()
+			_ = ctl.Close()
+			_ = os.Remove(control.Path(root)) // the endpoint goes with the daemon; a leftover is taken over anyway
 			return srv.Shutdown(ctx)
 		},
 	}

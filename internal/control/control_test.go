@@ -1,0 +1,236 @@
+package control
+
+import (
+	"bufio"
+	"context"
+	"errors"
+	"io"
+	"net"
+	"os"
+	"path/filepath"
+	"runtime"
+	"strings"
+	"testing"
+	"time"
+)
+
+// tempHome is a fresh reeve data root with no run directory. It lives under
+// /tmp rather than t.TempDir(): a unix socket path is capped at 104 bytes
+// on macOS, and the user's TMPDIR is longer than that on its own.
+func tempHome(t *testing.T) string {
+	t.Helper()
+	home, err := os.MkdirTemp("/tmp", "reeve-ctl-")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = os.RemoveAll(home) })
+	return home
+}
+
+// serveEcho accepts connections until the listener closes, echoes every
+// line, and reports each server side so a test can ask who the peer is.
+func serveEcho(t *testing.T, ln net.Listener) <-chan net.Conn {
+	t.Helper()
+	got := make(chan net.Conn, 4)
+	go func() {
+		for {
+			c, err := ln.Accept()
+			if err != nil {
+				return
+			}
+			got <- c
+			go func(c net.Conn) {
+				sc := bufio.NewScanner(c)
+				for sc.Scan() {
+					if _, err := io.WriteString(c, sc.Text()+"\n"); err != nil {
+						return
+					}
+				}
+			}(c)
+		}
+	}()
+	return got
+}
+
+func roundTrip(t *testing.T, c net.Conn, line string) string {
+	t.Helper()
+	if _, err := io.WriteString(c, line+"\n"); err != nil {
+		t.Fatalf("write: %v", err)
+	}
+	c.SetReadDeadline(time.Now().Add(5 * time.Second))
+	got, err := bufio.NewReader(c).ReadString('\n')
+	if err != nil {
+		t.Fatalf("read: %v", err)
+	}
+	return got[:len(got)-1]
+}
+
+// The CLI reaches its daemon over the control endpoint and nothing else can:
+// the directory is 0700 and the socket 0600 (Go creates a socket with the
+// umask's permission, so the mode is set after listening).
+func TestListenCreatesAPrivateSocket(t *testing.T) {
+	home := tempHome(t)
+	ln, err := Listen(home)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer ln.Close()
+
+	serveEcho(t, ln)
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	c, err := DialContext(ctx, home)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer c.Close()
+	if got := roundTrip(t, c, "hello"); got != "hello" {
+		t.Fatalf("echo: %q", got)
+	}
+
+	if runtime.GOOS != "windows" {
+		dir, err := os.Stat(filepath.Join(home, "run"))
+		if err != nil {
+			t.Fatal(err)
+		}
+		if m := dir.Mode().Perm(); m != 0o700 {
+			t.Errorf("run dir mode %o, want 700", m)
+		}
+		sock, err := os.Stat(Path(home))
+		if err != nil {
+			t.Fatal(err)
+		}
+		if m := sock.Mode().Perm(); m != 0o600 {
+			t.Errorf("socket mode %o, want 600", m)
+		}
+		if sock.Mode()&os.ModeSocket == 0 {
+			t.Errorf("%s is not a socket", Path(home))
+		}
+	}
+}
+
+// Two daemons on one data root would answer the same control socket; the
+// second must refuse, and must not disturb the first listener.
+func TestSecondListenerIsRefused(t *testing.T) {
+	home := tempHome(t)
+	first, err := Listen(home)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer first.Close()
+	server := serveEcho(t, first)
+
+	_, err = Listen(home)
+	if !errors.Is(err, ErrRunning) {
+		t.Fatalf("second listen: %v, want ErrRunning", err)
+	}
+
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	c, err := DialContext(ctx, home)
+	if err != nil {
+		t.Fatalf("first listener no longer reachable: %v", err)
+	}
+	defer c.Close()
+	if got := roundTrip(t, c, "still here"); got != "still here" {
+		t.Fatalf("echo: %q", got)
+	}
+	select {
+	case s := <-server:
+		s.Close()
+	case <-time.After(2 * time.Second):
+		t.Fatal("the first listener never saw the connection")
+	}
+}
+
+// A daemon killed without cleanup leaves its socket file behind; the next
+// start must take the endpoint over, not fail on a dead file.
+func TestAStaleSocketIsTakenOver(t *testing.T) {
+	home := tempHome(t)
+	stale := Path(home)
+	if runtime.GOOS != "windows" {
+		if err := os.MkdirAll(filepath.Dir(stale), 0o700); err != nil {
+			t.Fatal(err)
+		}
+		// A plain file stands in for a socket nobody listens on: a dial fails
+		// with ECONNREFUSED on a real one, ENOTSOCK or similar on this one.
+		// Both mean "nobody home".
+		if err := os.WriteFile(stale, []byte("stale"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+	} else {
+		if err := os.MkdirAll(filepath.Join(home, "run"), 0o700); err != nil {
+			t.Fatal(err)
+		}
+	}
+	ln, err := Listen(home)
+	if err != nil {
+		t.Fatalf("listen over a stale endpoint: %v", err)
+	}
+	ln.Close()
+	// And again, over the socket this process just closed.
+	ln, err = Listen(home)
+	if err != nil {
+		t.Fatalf("listen after close: %v", err)
+	}
+	ln.Close()
+}
+
+// A unix socket path is capped at 104 bytes on macOS and 108 on Linux; a
+// data root under a long TMPDIR hits it. The error must say so, not "bind:
+// invalid argument".
+func TestListenRefusesAPathThePlatformCannotBind(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("no path limit on a named pipe")
+	}
+	home := tempHome(t)
+	long := filepath.Join(home, strings.Repeat("x/", 40), "reeve")
+	_, err := Listen(long)
+	if err == nil {
+		t.Fatal("a path past the socket limit was accepted")
+	}
+	if !strings.Contains(err.Error(), "too long") || !strings.Contains(err.Error(), "REEVE_HOME") {
+		t.Fatalf("error does not name the limit and the way out: %v", err)
+	}
+}
+
+// Both ends of a control connection are this user: the daemon closes any
+// connection whose peer uid is not its own.
+func TestOwnerSeesThisUserOnBothEnds(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("the named pipe ACL is the check on Windows")
+	}
+	home := tempHome(t)
+	ln, err := Listen(home)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer ln.Close()
+	server := serveEcho(t, ln)
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	c, err := DialContext(ctx, home)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer c.Close()
+	if !Owner(c) {
+		t.Fatal("the client end did not see its own user as the peer")
+	}
+	roundTrip(t, c, "ping")
+	select {
+	case s := <-server:
+		if !Owner(s) {
+			t.Fatal("the server end did not see its own user as the peer")
+		}
+		s.Close()
+	case <-time.After(2 * time.Second):
+		t.Fatal("no connection arrived")
+	}
+	if isOwner(os.Getuid()+1, os.Getuid()) {
+		t.Fatal("a different uid passed as the owner")
+	}
+	if isOwner(-1, os.Getuid()) {
+		t.Fatal("an unknown uid (-1) passed as the owner")
+	}
+}

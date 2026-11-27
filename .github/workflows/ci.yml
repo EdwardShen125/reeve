@@ -30,18 +30,21 @@ jobs:
           if [[ "$RUNNER_OS" == "Windows" ]]; then go test ./...; else go test -race ./...; fi
       - name: build
         run: go build -o reeve-bin ./cmd/reeve
-      - name: hello over loopback (M0 done-when)
+      - name: hello over the control endpoint (M2.1 done-when)
         shell: bash
         run: |
           mkdir -p "$RUNNER_TEMP/reeve-home"
-          REEVE_HOME="$RUNNER_TEMP/reeve-home" ./reeve-bin serve --listen 127.0.0.1:4747 &
+          ./reeve-bin serve --home "$RUNNER_TEMP/reeve-home" --listen 127.0.0.1:4747 &
           for i in $(seq 1 50); do
-            curl -sf http://127.0.0.1:4747/.well-known/reeve.json >/dev/null && break
+            ./reeve-bin hello --home "$RUNNER_TEMP/reeve-home" > hello.json 2>/dev/null && break
             sleep 0.2
           done
-          curl -sS -X POST http://127.0.0.1:4747/v1/rpc -H 'content-type: application/json' \
-            -d '{"jsonrpc":"2.0","id":1,"method":"reeve.hello","params":{"protocolVersion":"1"}}' | tee hello.json
-          grep -q '"principal":{"subject":"local"' hello.json
+          cat hello.json
+          # The owner is whoever reached the daemon over the control endpoint.
+          grep -q '"owner": true' hello.json && grep -q '"source": "control"' hello.json
+          # A loopback caller on the network face is a stranger: the trimmed card.
+          curl -sS http://127.0.0.1:4747/v1/card | tee card.json
+          grep -q '"trimmed":true' card.json
 
   lint:
     runs-on: ubuntu-latest

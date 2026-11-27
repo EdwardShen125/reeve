@@ -89,8 +89,9 @@ means reeve relies on something it does not provide.
 | Threat | Control | Status |
 |---|---|---|
 | Read the node key | `node.key` is 0600 under a 0700 directory; on Windows the profile ACL is the protection | landed |
+| Take over the control endpoint | a live daemon is detected before its socket is touched (a second start is refused); a socket left by a dead daemon is taken over; the socket is never reachable by others even while it is created, because the directory is 0700 first | landed |
 | Race the node key at first start | the key is written to a temp file, fsynced and published with an atomic link (`O_EXCL` fallback where hard links are unsupported), then always re-read from disk: two concurrent starts end on one key, and a corrupt file is an error, never a regeneration | landed |
-| Use loopback as the owner | **assumption**: in M0 and M1 a loopback caller is the owner, which is only right on a single-user machine. M2 adds peer-credential checks on the control socket and stops treating the TCP listener's loopback callers as owner unless `owner.nodes` says so | assumption, scheduled (M2) |
+| Use loopback as the owner | resolved in M2.1: the owner is whoever reached the daemon over the control endpoint, a unix socket at 0600 under a 0700 directory whose peer uid is read (`SO_PEERCRED`, `LOCAL_PEERCRED`) and closed if it is not the daemon's, or on Windows a named pipe with an owner, SYSTEM and Administrators ACL; a TCP caller from 127.0.0.1 is a stranger like any other | landed |
 | Tamper with the audit log | hash chain; `reeve audit verify` reports the first broken row | designed (M2) |
 
 ### F. Man in the middle

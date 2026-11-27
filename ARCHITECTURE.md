@@ -13,7 +13,7 @@ How reeve is built. [DESIGN.md](DESIGN.md) owns the what, [PROTOCOL.md](PROTOCOL
 
 | Concern | Choice | Why | Rejected |
 |---|---|---|---|
-| Language | Go 1.26 (`go.mod` says `go 1.26` and pins `toolchain go1.26.11`, the version CI's `setup-go` resolves; the pin closes two stdlib findings govulncheck reported) | static single binary; cross-compiles to `windows/amd64` and `linux/*` from an arm64 Mac with `CGO_ENABLED=0`; stdlib `crypto/ed25519`, `net/http` (pattern routing since 1.22), `os/exec`, `log/slog`; a goroutine per job is the whole concurrency model | Rust: slower iteration before a first demo, same Windows session work; TypeScript (OpenClaw's choice): no clean single binary on Windows, weaker process control; Python: packaging on Windows |
+| Language | Go 1.26 (`go.mod` says `go 1.26.0` and pins `toolchain go1.26.11`, the version CI's `setup-go` resolves; the pin closes two stdlib findings govulncheck reported) | static single binary; cross-compiles to `windows/amd64` and `linux/*` from an arm64 Mac with `CGO_ENABLED=0`; stdlib `crypto/ed25519`, `net/http` (pattern routing since 1.22), `os/exec`, `log/slog`; a goroutine per job is the whole concurrency model | Rust: slower iteration before a first demo, same Windows session work; TypeScript (OpenClaw's choice): no clean single binary on Windows, weaker process control; Python: packaging on Windows |
 | HTTP server | `net/http` stdlib, HTTP/2 through stdlib TLS | six endpoints | gin, chi, echo: nothing to gain |
 | JSON-RPC 2.0 | hand-rolled in `internal/wire` | a six-page spec; we need custom codes (`-3200x`), a machine-readable `data.reason`, no batch, and JCS hashing of params for plan ids | `sourcegraph/jsonrpc2` v0.2.3: a dependency whose error type cannot carry our `data` |
 | MCP | `github.com/modelcontextprotocol/go-sdk` v1.8.0 | official; full `2026-07-28` support since v1.7.0: stateless streamable HTTP (`StreamableHTTPOptions.Stateless = true`, required for that version), `Mcp-Method` / `Mcp-Name` / `Mcp-Protocol-Version` headers, MRTR, `subscriptions/listen`, `server/discover`; stdio server transport for the proxy and the approval bridge; request-cancellation propagation and stream keep-alive in the v1.8 line | hand-rolling MCP: hundreds of pages; the TypeScript SDK: wrong runtime |
@@ -27,7 +27,8 @@ How reeve is built. [DESIGN.md](DESIGN.md) owns the what, [PROTOCOL.md](PROTOCOL
 | Config and policy | `go.yaml.in/yaml/v3` v3.0.6 (yaml.v3's current home), strict decoding into typed structs, unknown keys rejected | the design already names `reeve.yaml`; allowlists of globs read better as YAML than as flags | TOML: no advantage |
 | CLI | `github.com/spf13/cobra` v1.10.2 | ten verbs, flags with help, shell completion | stdlib `flag`: fine for three verbs |
 | mDNS | `github.com/grandcat/zeroconf` v1.0.0 | the common pure-Go choice; behind the Discovery seam | `hashicorp/mdns` |
-| Windows system calls | `golang.org/x/sys` v0.50.0 for job objects; `syscall.NewLazyDLL("user32.dll")` for `GetLastInputInfo` | no cgo | |
+| Windows system calls | `golang.org/x/sys` v0.50.0 for job objects and for unix peer credentials (`SO_PEERCRED`, `LOCAL_PEERCRED`) on the control socket; `syscall.NewLazyDLL("user32.dll")` for `GetLastInputInfo` | no cgo | |
+| Windows named pipes | `github.com/Microsoft/go-winio` v0.6.4 | the control endpoint on Windows: `ListenPipe` with an owner-only SDDL, `DialPipe`, first-instance semantics; the package Docker ships | `CreateNamedPipe` through `x/sys/windows` by hand: the same error paths, written again |
 | Keychain | macOS: `security` CLI; Windows: DPAPI through `syscall`; Linux: Secret Service over D-Bus (`github.com/godbus/dbus/v5`), 0600 file fallback | provider keys a profile names must live on the target, not in reeve's files, and `CGO_ENABLED=0` stays | `zalando/go-keyring`: cgo on macOS |
 | HTTP message signatures | `github.com/remitly-oss/httpsig-go` v1.2.2 (RFC 9421, RFC 9530 digests, ed25519) | a paired principal must sign every request; the signature base and canonicalization are where hand-rolled code fails conformance | hand-rolled: run the RFC 9421 test vectors against a library instead; `yaronf/httpsign` v0.6.5 is the alternative |
 | Telemetry | `log/slog` JSON handler; hand-rolled W3C `traceparent` parse and format (one 55-character header) | the protocol requires propagation, not export | `go.opentelemetry.io/otel` v1.47.0 now: several modules for a demo; it goes behind the same seam later |
@@ -35,7 +36,7 @@ How reeve is built. [DESIGN.md](DESIGN.md) owns the what, [PROTOCOL.md](PROTOCOL
 | Build and release | Makefile; GoReleaser v2 (`.goreleaser.yaml`) for six targets with checksums | `goreleaser check` and a single-target snapshot build run in CI; publishing stays off until the self-update milestone needs signed releases | |
 | Lint and checks | `gofumpt`, `go vet`, `golangci-lint` (installed), `govulncheck` | | |
 
-Direct dependencies: eleven modules once every milestone lands; three in M0, and `go mod tidy` keeps the rest out until something imports them. Every addition changes this table.
+Direct dependencies: twelve modules once every milestone lands; three in M0, and `go mod tidy` keeps the rest out until something imports them. Every addition changes this table.
 
 ### Hashing in `internal/wire`
 
@@ -64,7 +65,7 @@ Mac (orchestrator)                                   Windows (target)
 
 Rules:
 
-- **Daemon.** One per user per machine. Listens at `127.0.0.1:4747` by default (port 4747 is the default; the protocol does not depend on it, mDNS advertises the real port). Until `tls: auto` lands in M2, `serve` refuses a non-loopback listener unless `network.trusted: true` names an already-encrypted or otherwise trusted network: plaintext on every interface is the one thing the default must never do. A second listener is loopback-only, `~/reeve/run/control.sock` (named pipe `\\.\pipe\reeve-<user>` on Windows), mode 0600: the local CLI and the approval bridge use it; its only authentication is filesystem permission.
+- **Daemon.** One per user per machine. Listens at `127.0.0.1:4747` by default (port 4747 is the default; the protocol does not depend on it, mDNS advertises the real port). Until `tls: auto` lands in M2, `serve` refuses a non-loopback listener unless `network.trusted: true` names an already-encrypted or otherwise trusted network: plaintext on every interface is the one thing the default must never do. A second listener is the control endpoint, `~/reeve/run/control.sock` under a 0700 `run/` with the socket at 0600 (a named pipe `\\.\pipe\reeve-<sid>` with an owner, SYSTEM and Administrators ACL on Windows): the local CLI and the approval bridge use it, and whoever reaches it is the owner. On unix the daemon also reads the peer uid (`SO_PEERCRED`, `LOCAL_PEERCRED`) and closes a connection from another uid before it speaks; a socket file left by a dead daemon is taken over, a live one is refused, and a data root whose socket path would pass the platform's limit (104 bytes on macOS) is named in the error. Nothing on the TCP listener is the owner by address. Landed in M2.1: `internal/control`, `internal/rpcclient`.
 - **Proxy** (`reeve mcp serve`). An MCP stdio server on one side, a reeve client on the other. It talks to target daemons directly, because the surface gate refuses `exec` and `delegate` from peer daemons; it discovers targets with the same `discovery` package the daemon uses. It holds the pairing tokens as keychain entries (`reeve.pair.<nodeId>`; `~/reeve/identity/peers.json` keeps node ids, addresses and surfaces, no secrets), computes manifests, moves bytes, and signs every request it makes.
 - **Approval bridge** (`reeve approve-bridge --job <id>`). An MCP stdio server with one tool, `approve`, spawned by Claude Code through `--mcp-config` and named by `--permission-prompt-tool mcp__reeve__approve`. It forwards the permission request over the control socket and blocks until the daemon returns the orchestrator's decision or the approval window closes. The daemon emits `approval.requested` for every such request, so the orchestrator sees it whatever adapter produced it.
 - **Jobs are detached.** The request that starts a job returns; a goroutine owns the child process and the adapter. An SSE disconnect drops the stream, never the job. Only `jobs.cancel`, the plan's timeout, or daemon shutdown ends it. Shutdown is SIGTERM (or a control-socket `stop`): cancel running jobs (kill the process group on Unix, close the job object on Windows), flush the store, exit within 10 s.
@@ -96,9 +97,10 @@ internal/discovery/   static list, mDNS, Tailscale peer enumeration
 internal/setup/        install recipes per platform and agent (vendor official installers only); doctor findings
 internal/secret/       provider keys and pairing tokens by name: macOS security, Windows DPAPI, Linux Secret Service, 0600 file fallback
 internal/upgrade/      release manifest (minisign), asset fetch and hash, binary swap and restart, rollback
-internal/daemon/      HTTP wiring, job hub (SSE fan-out with cursors), control socket server
+internal/daemon/      HTTP wiring, job hub (SSE fan-out with cursors), the control endpoint's face (`ControlHandler`: every request on it is the owner)
 internal/mcpface/     the nine tool definitions (schema and annotations); backends: local (in-process services) and remote (through rpcclient); stdio proxy and bridge servers
-internal/rpcclient/   internal RPC client: JSON-RPC over HTTP, SSE with Last-Event-ID, chunk upload and download
+internal/control/     the control endpoint: listen (unix socket 0600, named pipe with an ACL), peer credentials, stale-socket takeover, dial
+internal/rpcclient/   internal RPC client: JSON-RPC and GET over the control endpoint (unix socket, named pipe) or HTTP; SSE with Last-Event-ID, chunk upload and download
 internal/trace/       traceparent parse and format; slog context keys
 ```
 
@@ -129,7 +131,7 @@ type Sink interface {                                      // adapter to reeve
 type Run interface{ Wait() (Result, error); Cancel() }
 
 // internal/identity
-type Resolver interface { Resolve(remoteAddr string) (Principal, bool, error) } // M2 widens the input to the request once TLS peer certificates and overlay whois need more than the address
+type Resolver interface { Resolve(r *http.Request) (Principal, bool, error) } // the request, not the address: network identity reads the peer address or a TLS client certificate, pairing reads the bearer and the signature. The control endpoint never goes through it (identity.WithOwner marks those requests)
 // ordered; the first that answers wins; an error is never an allow.
 
 // internal/policy
@@ -239,6 +241,7 @@ An unknown key in `reeve.yaml` is a startup error that names the key; a missing 
 |---|---|---|
 | M0 (landed) | `internal/wire` (types, codec, JCS hashing with RFC 8785 vectors and a fuzz target); `internal/config` (strict `reeve.yaml`, paths); `internal/identity` (node key, loopback resolver); `internal/probe` and `internal/card` (unsigned card); `internal/daemon` serving `reeve.hello`, `reeve.describe` and `reeve.fleet`; `cmd/reeve` with `serve`, `probe`, `hello`; CI matrix on ubuntu, macOS, Windows | `curl` of `hello` returns the principal and capabilities on all three |
 | M1 (landed) | signing (Ed25519 over the card digest, with `stale` outside it), per-tier projections, the TTL refresh loop (`daemon.Run`: re-probe every TTL/3, a failed probe keeps the last card), static fleet (`internal/fleet`: refresh at start, every TTL/3, every 2 s while a peer fails), `reeve probe` (signed) and `reeve list`; `GET /v1/card` pulls cached under the peer address (trimmed or verified, never a stripped signature); `serverInfo.methods`; the review fix cycle (duplicate-key and scalar-id checks, the six-field trimmed card, concurrent tool probes with deadlines, atomic node-key creation, loopback default listener, per-verb files in `cmd/reeve`, JSON logs); govulncheck and `golangci-lint fmt --diff` in CI; `.goreleaser.yaml`; THREAT_MODEL.md | AC1: `reeve list` shows this node and its static peers, with stale and trimmed marked |
+| M2.1 (landed) | `internal/control` (unix socket 0600 under a 0700 `run/`, named pipe with an owner-only ACL, peer-credential check, stale-socket takeover, the path limit named in the error), `internal/rpcclient` (JSON-RPC and GET over the control endpoint or a URL, protocol header required, a `DialError` told apart from a daemon's error answer), `identity.WithOwner` and `daemon.ControlHandler`, the one-shot verbs over the control endpoint | `reeve hello --home <root>` answers `owner: true` over the control endpoint while `curl 127.0.0.1:4747` gets the trimmed card and `principal_unknown` |
 | M2 | exec runner, policy engine (four gates, plan binding), pairing handshake with RFC 9421 (`pair.request`, `pending`, sealed `pair.poll`, `revoke`), audit hash chain, TLS auto, Tailscale resolver on Linux | AC2, AC5, AC10, AC19, AC21 |
 | M3 | MCP face on the daemon (`Stateless: true`), `reeve mcp serve` proxy, one-line registration, `approval_required` + `approve` | AC11, first five-minute demo |
 | M4 | transfer: manifest, CAS chunks, bundle, tar+zstd, pull URLs, fetch | AC7, AC8, AC9 |
@@ -260,7 +263,7 @@ Tests precede features where it is cheap (wire, filter, policy, manifest, path s
 
 ## 11. Open decisions
 
-- Until pairing and network identity land in M2, a caller on loopback counts as the owner (same trust as the control socket) and every other caller gets `principal_unknown`. For the same reason the listener defaults to loopback; `network.trusted: true` is the explicit decision to widen it. A consequence for development: a static peer on a loopback address answers with its owner-tier signed card, and with no pinned key the fleet cache rejects it, so two daemons on one loopback do not see each other in `reeve list` until pairing pins keys; a peer reached over a LAN address serves the trimmed card and is cached.
+- Resolved in M2.1: the owner is whoever reached the daemon over the control endpoint; a TCP caller, loopback or not, is a stranger until pairing or network identity resolves it. The listener still defaults to loopback and `network.trusted: true` is the explicit decision to widen it. A consequence for development: two daemons on one loopback now see each other as trimmed peers, because each reaches the other over TCP and gets the stranger projection, which the fleet cache accepts.
 
 - Default port `4747` is a proposal.
 - Where OTel spans go when export is added, and in what form the threat model is published.

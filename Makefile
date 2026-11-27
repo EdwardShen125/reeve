@@ -34,11 +34,14 @@ cross:
 
 # M0 done-when: hello over loopback returns the principal.
 smoke: build
-	@REEVE_HOME=$$(mktemp -d) ./$(BINARY) serve --listen 127.0.0.1:4747 & \
-	trap 'kill %1 2>/dev/null' EXIT; \
-	for i in $$(seq 1 50); do curl -sf http://127.0.0.1:4747/.well-known/reeve.json >/dev/null && break; sleep 0.2; done; \
-	./$(BINARY) hello | tee hello.json; \
-	grep -q '"subject": *"local"' hello.json && echo "SMOKE OK"
+	@H=$$(mktemp -d /tmp/reeve-smoke.XXXXXX); \
+	./$(BINARY) serve --home $$H --listen 127.0.0.1:4747 & \
+	trap 'kill %1 2>/dev/null; rm -rf "$$H"' EXIT; \
+	for i in $$(seq 1 50); do test -S $$H/run/control.sock && break; sleep 0.2; done; \
+	./$(BINARY) hello --home $$H | tee hello.json; \
+	grep -q '"owner": true' hello.json && grep -q '"source": "control"' hello.json; \
+	curl -sS http://127.0.0.1:4747/v1/card | grep -q '"trimmed":true'; \
+	echo "SMOKE OK"
 
 clean:
 	rm -f $(BINARY) hello.json

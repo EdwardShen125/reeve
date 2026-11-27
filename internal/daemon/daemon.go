@@ -31,7 +31,9 @@ const DefaultRefreshInterval = wire.CardTTL / 3
 // Options wires the server.
 type Options struct {
 	Config *config.Config
-	// Resolver maps a remote address to a principal; nil means loopback only.
+	// Resolver maps a request on the network listener to a principal. Nil
+	// resolves nobody: until pairing and network identity land, a network
+	// caller is a stranger. The control endpoint never goes through it.
 	Resolver identity.Resolver
 	// Key signs every card the server serves; nil serves unsigned cards.
 	Key ed25519.PrivateKey
@@ -79,7 +81,7 @@ func New(opt Options) *Server {
 		opt.Config = config.Default()
 	}
 	if opt.Resolver == nil {
-		opt.Resolver = identity.Chain{identity.Loopback{}}
+		opt.Resolver = identity.Chain{}
 	}
 	if opt.Log == nil {
 		opt.Log = slog.Default()
@@ -202,6 +204,26 @@ func (s *Server) Handler() http.Handler {
 	})
 }
 
+// ControlHandler is Handler for the control endpoint: every request that
+// arrives there is the owner's (identity.Owner), before any resolver runs.
+// The listener in cmd/reeve/serve.go refuses connections from another uid,
+// so the mark is set only for this user.
+func (s *Server) ControlHandler() http.Handler {
+	inner := s.Handler()
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		inner.ServeHTTP(w, identity.WithOwner(r))
+	})
+}
+
+// principal is who is calling: the owner when the request arrived on the
+// control endpoint, otherwise whatever the network resolvers make of it.
+func (s *Server) principal(r *http.Request) (wire.Principal, bool, error) {
+	if p, ok := identity.FromContext(r.Context()); ok {
+		return p, true, nil
+	}
+	return s.opt.Resolver.Resolve(r)
+}
+
 // serverInfo names this daemon and lists the methods it answers.
 func (s *Server) serverInfo() wire.ServerInfo {
 	return wire.ServerInfo{Name: "reeve", Version: s.opt.Version, NodeID: s.Card().NodeID, Methods: s.opt.Methods}
@@ -238,7 +260,7 @@ func (s *Server) handleRPC(w http.ResponseWriter, r *http.Request) {
 		s.writeError(w, http.StatusOK, wire.NullID, rpcErr)
 		return
 	}
-	principal, ok, err := s.opt.Resolver.Resolve(r.RemoteAddr)
+	principal, ok, err := s.principal(r)
 	if err != nil {
 		s.writeError(w, http.StatusOK, req.ID, wire.NewError(wire.CodeInternalError, "internal_error", "identity resolution failed"))
 		return
@@ -328,7 +350,7 @@ func (s *Server) fleet(p wire.Principal) []wire.Card {
 }
 
 func (s *Server) handleCard(w http.ResponseWriter, r *http.Request) {
-	p, ok, _ := s.opt.Resolver.Resolve(r.RemoteAddr)
+	p, ok, _ := s.principal(r)
 	s.writeJSON(w, http.StatusOK, s.view(ok, p))
 }
 

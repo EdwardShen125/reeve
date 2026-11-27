@@ -4,15 +4,15 @@
 
 Reeve is the device layer for AI agents on machines you own, on any network that already reaches them: a LAN, WireGuard, Tailscale, ZeroTier, Nebula, a VPC subnet. It tells an orchestrating agent what each machine can do and is allowed to do, then runs work there: as a plain command, or as a goal handed to the agent already installed on that machine.
 
-> **Status: M1 landed, pre-release.** `go build ./cmd/reeve` gives a binary whose `serve` answers `reeve.hello`, `reeve.describe` and `reeve.fleet` with this machine's Ed25519-signed card, re-probes it on the TTL cadence, merges a static peer list (depth 1) and feeds `reeve list`, on macOS, Linux and Windows (CI matrix). Everything after that is still design; [THREAT_MODEL.md](THREAT_MODEL.md) says what is protected today and what is only specified. [DESIGN.md](DESIGN.md) is the source of truth, [PROTOCOL.md](PROTOCOL.md) specifies the bytes and [ARCHITECTURE.md](ARCHITECTURE.md) the build. The roadmap is at the bottom.
+> **Status: M1 landed, M2 underway (the control endpoint landed), pre-release.** `go build ./cmd/reeve` gives a binary whose `serve` answers `reeve.hello`, `reeve.describe` and `reeve.fleet` over a control endpoint only the local user can reach (`hello` and `list` use it) and, as trimmed cards, over the network listener, with this machine's Ed25519-signed card, re-probes it on the TTL cadence, merges a static peer list (depth 1) and feeds `reeve list`, on macOS, Linux and Windows (CI matrix). Everything after that is still design; [THREAT_MODEL.md](THREAT_MODEL.md) says what is protected today and what is only specified. [DESIGN.md](DESIGN.md) is the source of truth, [PROTOCOL.md](PROTOCOL.md) specifies the bytes and [ARCHITECTURE.md](ARCHITECTURE.md) the build. The roadmap is at the bottom.
 
 ## Build
 
 ```sh
 go build ./cmd/reeve   # one binary, no cgo
 ./reeve probe          # this machine's card, as JSON
-./reeve serve &        # daemon on 127.0.0.1:4747; callers on loopback are the owner
-./reeve hello          # reeve.hello over loopback, printed
+./reeve serve &        # daemon: 127.0.0.1:4747 for the network, ~/reeve/run/control.sock for the owner
+./reeve hello          # reeve.hello over the control endpoint, printed (you are the owner there)
 ./reeve list           # the fleet a daemon sees: itself and its static peers
 make test race lint    # what CI runs
 ```
@@ -133,6 +133,7 @@ The first deliverable is a demo: an agent running a job on another machine withi
 - [x] M0: wire types, JSON-RPC codec, JCS hashing, strict `reeve.yaml`, unsigned card probe, `serve` with `hello` / `describe` / `fleet`, CI on three OSes
 - [x] M1: Ed25519 card signing with per-tier projections, TTL refresh loop, static-list fleet (depth 1), `reeve list`, GoReleaser config, threat model
 - [ ] Fleet discovery beyond the static list (mDNS, Tailscale peers)
+- [x] M2.1: control endpoint (unix socket 0600 / Windows named pipe with an ACL), the CLI over it, loopback-is-owner retired
 - [ ] exec mode, policy engine, pairing and network identity
 - [ ] MCP face with tool schemas and annotations; one-line registration into Claude Code and Codex
 - [ ] delegate mode: Codex (app server over stdio) and Claude (CLI `stream-json` with an approval bridge, or ACP) adapters

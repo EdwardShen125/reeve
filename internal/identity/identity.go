@@ -4,6 +4,7 @@
 package identity
 
 import (
+	"context"
 	"crypto"
 	"crypto/ed25519"
 	"crypto/rand"
@@ -12,7 +13,7 @@ import (
 	"errors"
 	"fmt"
 	"io/fs"
-	"net"
+	"net/http"
 	"os"
 	"path/filepath"
 	"strings"
@@ -21,35 +22,40 @@ import (
 	"github.com/EdwardShen125/reeve/internal/wire"
 )
 
-// Resolver maps a remote address to a principal.
+// Resolver maps a request to a principal. It takes the whole request, not
+// the address: a network identity reads the peer address or a TLS client
+// certificate, a pairing reads the bearer token and the RFC 9421 signature.
 type Resolver interface {
-	Resolve(remoteAddr string) (wire.Principal, bool, error)
+	Resolve(r *http.Request) (wire.Principal, bool, error)
 }
 
-// Loopback treats a connection from this machine as the owner. It has the
-// same trust as the control socket: any local process can reach either.
-type Loopback struct{}
+// Owner is the principal of whoever reached the daemon over the control
+// endpoint: the local user (DESIGN FR6 lists the control socket first among
+// the owner principals). owner.nodes and owner.logins join it in M2.
+var Owner = wire.Principal{Subject: "local", Kind: "local", Source: "control", Owner: true}
 
-// Resolve implements Resolver.
-func (Loopback) Resolve(remoteAddr string) (wire.Principal, bool, error) {
-	host, _, err := net.SplitHostPort(remoteAddr)
-	if err != nil {
-		return wire.Principal{}, false, nil
-	}
-	ip := net.ParseIP(host)
-	if ip == nil || !ip.IsLoopback() {
-		return wire.Principal{}, false, nil
-	}
-	return wire.Principal{Subject: "local", Kind: "local", Source: "loopback", Owner: true}, true, nil
+type principalKey struct{}
+
+// WithOwner marks a request that arrived on the control endpoint. It returns
+// a new request and leaves the caller's alone.
+func WithOwner(r *http.Request) *http.Request {
+	return r.WithContext(context.WithValue(r.Context(), principalKey{}, Owner))
+}
+
+// FromContext is the principal the listener attached to the request, if any.
+// A request on the network listener carries none: there the resolvers decide.
+func FromContext(ctx context.Context) (wire.Principal, bool) {
+	p, ok := ctx.Value(principalKey{}).(wire.Principal)
+	return p, ok
 }
 
 // Chain asks each resolver in order; the first claim wins.
 type Chain []Resolver
 
 // Resolve implements Resolver.
-func (c Chain) Resolve(remoteAddr string) (wire.Principal, bool, error) {
-	for _, r := range c {
-		p, ok, err := r.Resolve(remoteAddr)
+func (c Chain) Resolve(r *http.Request) (wire.Principal, bool, error) {
+	for _, res := range c {
+		p, ok, err := res.Resolve(r)
 		if err != nil || ok {
 			return p, ok, err
 		}

@@ -2,6 +2,8 @@ package identity
 
 import (
 	"errors"
+	"net/http"
+	"net/http/httptest"
 	"os"
 	"path/filepath"
 	"runtime"
@@ -11,53 +13,66 @@ import (
 	"github.com/EdwardShen125/reeve/internal/wire"
 )
 
-func TestLoopbackResolver(t *testing.T) {
-	r := Loopback{}
-	for _, addr := range []string{"127.0.0.1:5000", "127.0.0.1:1", "[::1]:44"} {
-		p, ok, err := r.Resolve(addr)
-		if err != nil || !ok {
-			t.Fatalf("%s: ok=%v err=%v", addr, ok, err)
-		}
-		if p.Subject != "local" || p.Kind != "local" || !p.Owner || p.Source != "loopback" {
-			t.Errorf("%s: got %+v", addr, p)
-		}
+// The owner is whoever reached the daemon over the control endpoint: the
+// control handler marks the request, and FromContext is how the daemon reads
+// it back. A request that arrived on any other listener carries nothing, and
+// marking never changes the request the caller handed in.
+func TestOwnerTravelsInTheRequestContext(t *testing.T) {
+	r := httptest.NewRequest(http.MethodPost, "/v1/rpc", nil)
+	if _, ok := FromContext(r.Context()); ok {
+		t.Fatal("an unmarked request carried a principal")
 	}
-	for _, addr := range []string{"192.0.2.1:1234", "[2001:db8::1]:4747", "garbage", ""} {
-		if _, ok, err := r.Resolve(addr); ok || err != nil {
-			t.Errorf("%s: ok=%v err=%v, want not resolved", addr, ok, err)
-		}
+	marked := WithOwner(r)
+	p, ok := FromContext(marked.Context())
+	if !ok || p != Owner {
+		t.Fatalf("got ok=%v %+v, want the owner %+v", ok, p, Owner)
+	}
+	if !p.Owner || p.Source != "control" || p.Kind != "local" {
+		t.Fatalf("owner principal shape: %+v", p)
+	}
+	if _, ok := FromContext(r.Context()); ok {
+		t.Fatal("WithOwner changed the caller's request")
 	}
 }
 
-// fixedResolver answers every address with p when claim is set, and counts
-// its calls.
+// fixedResolver answers every request with p when claim is set, counts its
+// calls, and remembers the request so a test can prove the resolver saw it.
 type fixedResolver struct {
 	p     wire.Principal
 	claim bool
 	calls *int
+	seen  **http.Request
 }
 
-func (f fixedResolver) Resolve(string) (wire.Principal, bool, error) {
+func (f fixedResolver) Resolve(r *http.Request) (wire.Principal, bool, error) {
 	*f.calls++
+	if f.seen != nil {
+		*f.seen = r
+	}
 	return f.p, f.claim, nil
 }
 
 // The first resolver that claims the caller wins: a second one that would
-// answer differently for the same address is never consulted, and an error
+// answer differently for the same request is never consulted, and an error
 // stops the chain instead of falling through to the next resolver.
 func TestChainStopsAtFirstMatch(t *testing.T) {
 	first, second := wire.Principal{Subject: "first", Kind: "network", Source: "tailscale"}, wire.Principal{Subject: "second", Kind: "paired", Source: "pairing", Owner: true}
 	var firstCalls, secondCalls int
+	var seen *http.Request
 	chain := Chain{
-		fixedResolver{p: first, claim: true, calls: &firstCalls},
+		fixedResolver{p: first, claim: true, calls: &firstCalls, seen: &seen},
 		fixedResolver{p: second, claim: true, calls: &secondCalls},
 	}
-	p, ok, err := chain.Resolve("10.0.0.2:1")
+	r := httptest.NewRequest(http.MethodPost, "/v1/rpc", nil)
+	p, ok, err := chain.Resolve(r)
 	if err != nil || !ok || p != first {
 		t.Fatalf("got ok=%v err=%v %+v, want the first resolver's answer", ok, err, p)
 	}
 	if firstCalls != 1 || secondCalls != 0 {
 		t.Fatalf("calls: first %d, second %d; the chain went past the first match", firstCalls, secondCalls)
+	}
+	if seen != r {
+		t.Fatal("the resolver did not receive the request")
 	}
 
 	// A resolver that does not claim the caller is "not mine": the chain
@@ -68,7 +83,7 @@ func TestChainStopsAtFirstMatch(t *testing.T) {
 		fixedResolver{p: second, claim: true, calls: &secondCalls},
 	}
 	secondCalls = 0
-	if p, ok, _ = chain.Resolve("10.0.0.2:1"); !ok || p != second {
+	if p, ok, _ = chain.Resolve(r); !ok || p != second {
 		t.Fatalf("got ok=%v %+v, want the second resolver's answer", ok, p)
 	}
 	if passCalls != 1 || secondCalls != 1 {
@@ -76,23 +91,24 @@ func TestChainStopsAtFirstMatch(t *testing.T) {
 	}
 
 	// An error is never an allow and never a fall-through.
-	chain = Chain{Loopback{}, failingResolver{}, fixedResolver{p: second, claim: true, calls: &secondCalls}}
-	if _, ok, err := chain.Resolve("127.0.0.1:1"); err != nil || !ok {
-		t.Fatalf("loopback through the chain: ok=%v err=%v", ok, err)
-	}
-	if _, ok, err := chain.Resolve("10.0.0.2:1"); err == nil || ok {
+	var laterCalls int
+	chain = Chain{failingResolver{}, fixedResolver{p: second, claim: true, calls: &laterCalls}}
+	if _, ok, err := chain.Resolve(r); err == nil || ok {
 		t.Fatalf("an error fell through to a later resolver: ok=%v err=%v", ok, err)
+	}
+	if laterCalls != 0 {
+		t.Fatal("a later resolver ran after an error")
 	}
 
 	empty := Chain{}
-	if _, ok, _ := empty.Resolve("127.0.0.1:1"); ok {
+	if _, ok, _ := empty.Resolve(r); ok {
 		t.Fatal("empty chain matched")
 	}
 }
 
 type failingResolver struct{}
 
-func (failingResolver) Resolve(string) (wire.Principal, bool, error) {
+func (failingResolver) Resolve(*http.Request) (wire.Principal, bool, error) {
 	return wire.Principal{}, false, errors.New("whois unreachable")
 }
 
