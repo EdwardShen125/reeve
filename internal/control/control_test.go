@@ -44,6 +44,10 @@ func serveEcho(t *testing.T, ln net.Listener) <-chan net.Conn {
 			}
 			got <- c
 			go func(c net.Conn) {
+				// Closed when the client goes: on Windows an accepted
+				// handle left open keeps the pipe instance alive, and the
+				// name stays taken for the next listener.
+				defer c.Close()
 				sc := bufio.NewScanner(c)
 				for sc.Scan() {
 					if _, err := io.WriteString(c, sc.Text()+"\n"); err != nil {
