@@ -4,7 +4,7 @@
 
 Reeve is the device layer for AI agents on machines you own, on any network that already reaches them: a LAN, WireGuard, Tailscale, ZeroTier, Nebula, a VPC subnet. It tells an orchestrating agent what each machine can do and is allowed to do, then runs work there: as a plain command, or as a goal handed to the agent already installed on that machine.
 
-> **Status: M0 landed, pre-release.** `go build ./cmd/reeve` gives a binary whose `serve` answers `reeve.hello`, `reeve.describe` and `reeve.fleet` with this machine's unsigned card, on macOS, Linux and Windows (CI matrix). Everything after that is still design. [DESIGN.md](DESIGN.md) is the source of truth, [PROTOCOL.md](PROTOCOL.md) specifies the bytes and [ARCHITECTURE.md](ARCHITECTURE.md) the build. The roadmap is at the bottom.
+> **Status: M1 landed, pre-release.** `go build ./cmd/reeve` gives a binary whose `serve` answers `reeve.hello`, `reeve.describe` and `reeve.fleet` with this machine's Ed25519-signed card, re-probes it on the TTL cadence, merges a static peer list (depth 1) and feeds `reeve list`, on macOS, Linux and Windows (CI matrix). Everything after that is still design; [THREAT_MODEL.md](THREAT_MODEL.md) says what is protected today and what is only specified. [DESIGN.md](DESIGN.md) is the source of truth, [PROTOCOL.md](PROTOCOL.md) specifies the bytes and [ARCHITECTURE.md](ARCHITECTURE.md) the build. The roadmap is at the bottom.
 
 ## Build
 
@@ -13,6 +13,7 @@ go build ./cmd/reeve   # one binary, no cgo
 ./reeve probe          # this machine's card, as JSON
 ./reeve serve &        # daemon on :4747; callers on loopback are the owner
 ./reeve hello          # reeve.hello over loopback, printed
+./reeve list           # the fleet a daemon sees: itself and its static peers
 make test race lint    # what CI runs
 ```
 
@@ -116,6 +117,7 @@ OpenAI and Microsoft are each building the vendor-locked version of this for the
 What users may rely on, in every version:
 
 - A card is live-probed and versioned. A stale card is labeled stale, never silently trusted.
+- A card's signature is presented as verified only when the signer's key was pinned; an unverified signature is dropped, never forwarded as if it were.
 - A rejected action names the rule that rejected it.
 - An approval is bound to the exact plan shown. Changed parameters mean a new approval.
 - Results come back whole: the summary on the job, the process as events, bytes as checksummed artifacts.
@@ -129,7 +131,8 @@ What users may rely on, in every version:
 The first deliverable is a demo: an agent running a job on another machine within five minutes of install.
 
 - [x] M0: wire types, JSON-RPC codec, JCS hashing, strict `reeve.yaml`, unsigned card probe, `serve` with `hello` / `describe` / `fleet`, CI on three OSes
-- [ ] Card signing, TTL loop, fleet view (static list, mDNS, Tailscale peers)
+- [x] M1: Ed25519 card signing with per-tier projections, TTL refresh loop, static-list fleet (depth 1), `reeve list`, GoReleaser config, threat model
+- [ ] Fleet discovery beyond the static list (mDNS, Tailscale peers)
 - [ ] exec mode, policy engine, pairing and network identity
 - [ ] MCP face with tool schemas and annotations; one-line registration into Claude Code and Codex
 - [ ] delegate mode: Codex (app server over stdio) and Claude (CLI `stream-json` with an approval bridge, or ACP) adapters

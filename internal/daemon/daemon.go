@@ -1,27 +1,49 @@
-// Package daemon is the node's long-running process. In M0 it answers
-// reeve.hello, reeve.describe and reeve.fleet, serves the card, and publishes
-// the well-known document. Everything else arrives with its milestone.
+// Package daemon is the node's long-running process. In M0/M1 it answers
+// reeve.hello, reeve.describe and reeve.fleet, serves the card in the caller's
+// tier, re-probes itself on the TTL cadence, and publishes the well-known
+// document. Everything else arrives with its milestone.
 package daemon
 
 import (
+	"context"
+	"crypto/ed25519"
 	"encoding/json"
 	"errors"
 	"io"
 	"log/slog"
 	"net/http"
+	"slices"
+	"strings"
+	"sync/atomic"
 	"time"
 
 	"github.com/EdwardShen125/reeve/internal/card"
 	"github.com/EdwardShen125/reeve/internal/config"
+	"github.com/EdwardShen125/reeve/internal/fleet"
 	"github.com/EdwardShen125/reeve/internal/identity"
 	"github.com/EdwardShen125/reeve/internal/wire"
 )
 
+// RefreshInterval is how often the daemon re-probes itself: a third of the
+// card TTL, so two refreshes can fail before a served card goes stale.
+const RefreshInterval = wire.CardTTL / 3
+
 // Options wires the server.
 type Options struct {
-	Config       *config.Config
-	Resolver     identity.Resolver
-	Card         wire.Card
+	Config *config.Config
+	// Resolver maps a remote address to a principal; nil means loopback only.
+	Resolver identity.Resolver
+	// Key signs every card the server serves; nil serves unsigned cards.
+	Key ed25519.PrivateKey
+	// Card is the starting card; SetCard signs it when a key is present.
+	Card wire.Card
+	// Probe produces a fresh unsigned card for this machine. With a positive
+	// RefreshInterval, Run calls it on that cadence.
+	Probe           func(ctx context.Context) (wire.Card, error)
+	RefreshInterval time.Duration
+	// Fleet holds the other nodes this daemon can reach; nil means none.
+	Fleet        *fleet.Fleet
+	Now          func() time.Time
 	Version      string
 	Capabilities []string
 	Log          *slog.Logger
@@ -30,7 +52,7 @@ type Options struct {
 // Server serves one node.
 type Server struct {
 	opt  Options
-	card wire.Card
+	card atomic.Pointer[wire.Card]
 	log  *slog.Logger
 	mux  *http.ServeMux
 }
@@ -53,15 +75,76 @@ func New(opt Options) *Server {
 	if opt.Log == nil {
 		opt.Log = slog.Default()
 	}
-	s := &Server{opt: opt, card: opt.Card, log: opt.Log, mux: http.NewServeMux()}
+	if opt.Now == nil {
+		opt.Now = time.Now
+	}
+	s := &Server{opt: opt, log: opt.Log, mux: http.NewServeMux()}
+	s.SetCard(opt.Card)
 	s.mux.HandleFunc("POST /v1/rpc", s.handleRPC)
 	s.mux.HandleFunc("GET /v1/card", s.handleCard)
 	s.mux.HandleFunc("GET /.well-known/reeve.json", s.handleWellKnown)
 	return s
 }
 
-// Card is this node's card.
-func (s *Server) Card() wire.Card { return s.card }
+// SetCard is the one way a card enters the server, so a card is signed exactly
+// once, here, when a key is present.
+func (s *Server) SetCard(c wire.Card) {
+	if c.Sig == nil && s.opt.Key != nil {
+		signed, err := card.Sign(c, s.opt.Key)
+		if err != nil {
+			s.log.Error("sign card", "err", err.Error())
+		} else {
+			c = signed
+		}
+	}
+	s.card.Store(&c)
+}
+
+// Card is this node's card as the owner sees it.
+func (s *Server) Card() wire.Card { return *s.card.Load() }
+
+// view projects the card into the caller's tier and applies the stale hint.
+func (s *Server) view(resolved bool, p wire.Principal) wire.Card {
+	c := s.Card()
+	if !resolved {
+		return card.Project(c, card.TierStranger, nil)
+	}
+	c = card.Project(c, card.TierFor(p), s.opt.Key)
+	if !c.ExpiresAt.IsZero() && s.opt.Now().After(c.ExpiresAt) {
+		c = card.WithStale(c, true)
+	}
+	return c
+}
+
+// Run re-probes this machine on the refresh cadence until ctx ends. A failed
+// probe keeps the last card; staleness is left to the card's own expiry.
+func (s *Server) Run(ctx context.Context) error {
+	interval := s.opt.RefreshInterval
+	if interval == 0 {
+		interval = RefreshInterval
+	}
+	if s.opt.Probe == nil || interval < 0 {
+		<-ctx.Done()
+		return nil
+	}
+	t := time.NewTicker(interval)
+	defer t.Stop()
+	for {
+		select {
+		case <-ctx.Done():
+			return nil
+		case <-t.C:
+			pctx, cancel := context.WithTimeout(ctx, interval)
+			c, err := s.opt.Probe(pctx)
+			cancel()
+			if err != nil {
+				s.log.Warn("card refresh failed; keeping the last card", "err", err.Error())
+				continue
+			}
+			s.SetCard(c)
+		}
+	}
+}
 
 // Handler is the HTTP face with the protocol header and request logging.
 func (s *Server) Handler() http.Handler {
@@ -74,7 +157,7 @@ func (s *Server) Handler() http.Handler {
 }
 
 func (s *Server) serverInfo() wire.ServerInfo {
-	return wire.ServerInfo{Name: "reeve", Version: s.opt.Version, NodeID: s.card.NodeID}
+	return wire.ServerInfo{Name: "reeve", Version: s.opt.Version, NodeID: s.Card().NodeID}
 }
 
 func (s *Server) handleRPC(w http.ResponseWriter, r *http.Request) {
@@ -122,14 +205,19 @@ func (s *Server) handleRPC(w http.ResponseWriter, r *http.Request) {
 			Target string `json:"target"`
 		}
 		if rpcErr = wire.DecodeParams(req, &p); rpcErr == nil {
-			if p.Target != "" && p.Target != s.opt.Config.Node.Name && p.Target != s.card.NodeID {
-				rpcErr = wire.Errf(wire.CodeTargetUnavailable, "target_unavailable", "unknown target %q", p.Target)
-			} else {
-				result = s.card
+			switch {
+			case p.Target == "" || p.Target == s.opt.Config.Node.Name || p.Target == s.Card().NodeID:
+				result = s.view(true, principal)
+			default:
+				c, ok := s.peer(p.Target)
+				if !ok {
+					rpcErr = wire.Errf(wire.CodeTargetUnavailable, "target_unavailable", "unknown target %q", p.Target)
+				}
+				result = c
 			}
 		}
 	case "reeve.fleet":
-		result = []wire.Card{s.card}
+		result = s.fleet(principal)
 	default:
 		rpcErr = wire.Errf(wire.CodeMethodNotFound, "method_not_found", "method %q not found", req.Method)
 	}
@@ -142,17 +230,32 @@ func (s *Server) handleRPC(w http.ResponseWriter, r *http.Request) {
 	s.writeResponse(w, &wire.Response{ID: req.ID, Result: result})
 }
 
-func (s *Server) handleCard(w http.ResponseWriter, r *http.Request) {
-	c := s.card
-	if _, ok, _ := s.opt.Resolver.Resolve(r.RemoteAddr); !ok {
-		c = card.Trim(c)
+// peer looks a target up among the cached peers.
+func (s *Server) peer(target string) (wire.Card, bool) {
+	if s.opt.Fleet == nil {
+		return wire.Card{}, false
 	}
-	s.writeJSON(w, http.StatusOK, c)
+	return s.opt.Fleet.Lookup(target)
+}
+
+// fleet is this node plus the cached peers, by name.
+func (s *Server) fleet(p wire.Principal) []wire.Card {
+	cards := []wire.Card{s.view(true, p)}
+	if s.opt.Fleet != nil {
+		cards = append(cards, s.opt.Fleet.Cards()...)
+	}
+	slices.SortFunc(cards, func(a, b wire.Card) int { return strings.Compare(a.Name, b.Name) })
+	return cards
+}
+
+func (s *Server) handleCard(w http.ResponseWriter, r *http.Request) {
+	p, ok, _ := s.opt.Resolver.Resolve(r.RemoteAddr)
+	s.writeJSON(w, http.StatusOK, s.view(ok, p))
 }
 
 func (s *Server) handleWellKnown(w http.ResponseWriter, _ *http.Request) {
 	s.writeJSON(w, http.StatusOK, wellKnown{
-		NodeID:          s.card.NodeID,
+		NodeID:          s.Card().NodeID,
 		ProtocolVersion: wire.ProtocolVersion,
 		ServerVersion:   s.opt.Version,
 		Endpoints:       map[string]string{"rpc": "/v1/rpc", "card": "/v1/card", "events": "/v1/events"},

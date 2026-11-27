@@ -84,15 +84,3 @@ func AgentStatus(auth string) string {
 		return "unknown"
 	}
 }
-
-// Trim removes what only a principal may see: profiles, models, endpoints.
-func Trim(c wire.Card) wire.Card {
-	for i := range c.Capabilities {
-		c.Capabilities[i].Profile, c.Capabilities[i].Model, c.Capabilities[i].Endpoint = "", "", ""
-	}
-	for i := range c.Agents {
-		c.Agents[i].Profile, c.Agents[i].Model, c.Agents[i].Endpoint = "", "", ""
-	}
-	c.Trimmed = true
-	return c
-}

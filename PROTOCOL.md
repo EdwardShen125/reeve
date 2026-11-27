@@ -138,7 +138,7 @@ Recipes:
 
 | Hash of | over | used for |
 |---|---|---|
-| a card | `JCS(card without sig)` | `sig`, verified by any principal |
+| a card | `JCS(card without sig and stale)` | `sig` = Ed25519 over the 32 digest bytes; verified by any principal that has pinned the node's key |
 | a plan | `JCS(plan without planId and hash)` | approval binding; `run` recomputes and compares |
 | a manifest | `JCS(manifest without manifestHash)` | `manifestHash`: transfer confirmation and `finalize` |
 | a request body | `JCS(params)` | idempotency keys (section 4), scoped to the method and the principal |
@@ -172,12 +172,12 @@ Non-integer numbers appear only in a card's `load` and a job's `usage`; they are
  "sig":{"alg":"Ed25519","keyId":"ed19:9c1a7f04","value":"base64"}}
 ```
 
-- `sig` = Ed25519 over the digest of `JCS(card without sig)` (recipe above). `nodeId` is the first 8 bytes of the public key, hex, prefixed `ed19:`. The signing key is the node identity.
+- `sig` = Ed25519 over the 32 raw bytes of `sha256(JCS(card without sig and stale))` (recipe above). `stale` is a serving hint set after signing, so a card served stale still verifies. `nodeId` is the first 8 bytes of the public key, hex, prefixed `ed19:`. The signing key is the node identity.
 - `capabilities[]` is the general fact list: `id` is namespaced, `status` in `ok | degraded | unavailable | denied`, optional `version`, `auth` (for `agent.*`) in `ok | expired | unknown`, and free `detail`. Third parties add their own ids. `toolchains` and `agents` are projections of `capabilities[]` for the common coding case and MUST be consistent with it; consumers SHOULD read `capabilities[]`.
 - Agent entries (`agent.*` capabilities and their `agents[]` projection) carry `profile` (the active reeve profile, `null` for the vendor's own default), `model` (the model the profile declares) and `endpoint` (the host of a custom base URL, `null` for the vendor's). They describe what the daemon applies at spawn, not what the vendor's files say; the vendor's files are never edited (section 8.6).
 - `presence.state` in `active | idle | locked | unknown`. `link.kind` in `lan | direct | relayed | unknown`.
 - A card older than `expiresAt` is served with `stale:true`; placement treats `auth`, `presence` and `link` on a stale card as unknown and says so in `reason`.
-- A trimmed card (`trimmed:true`, no signature) is the projection for a principal with neither a pairing nor a recognized network identity: `name`, `os`, `presence.state` collapsed to `busy | unavailable`, nothing else. A paired principal or a recognized network identity gets the full signed card; `profile`, `model` and `endpoint` are present only for an owner principal (section 8.8). Serving an unsigned projection is not standard practice; it rests on transport trust. Signed per-principal projections are an open question (section 18). A trimmed card never carries `profile`, `model` or `endpoint`: an endpoint host can be an internal address.
+- A trimmed card (`trimmed:true`, no signature) is the projection for a principal with neither a pairing nor a recognized network identity: `schema`, `nodeId`, `name`, `os`, `presence.state` collapsed to `busy | unavailable` (`active` is busy, everything else unavailable), nothing else. A paired principal that is not the owner gets the full card re-signed without `profile`, `model` and `endpoint`, so the tiers cannot be relabelled. A paired principal or a recognized network identity gets the full signed card; `profile`, `model` and `endpoint` are present only for an owner principal (section 8.8). Serving an unsigned projection is not standard practice; it rests on transport trust. Signed per-principal projections are an open question (section 18). A trimmed card never carries `profile`, `model` or `endpoint`: an endpoint host can be an internal address.
 
 ### Filter
 
@@ -466,7 +466,7 @@ data: {"seq":18,"kind":"dev.reeve/evt/approval.requested",...}
 
 ## 10. Peer rules
 
-- Peers find each other through a static list, mDNS `_reeve._tcp`, or overlay peer enumeration. Each daemon pulls cards (`fleet` with `depth:1`) and caches them until `expiresAt`.
+- Peers find each other through a static list, mDNS `_reeve._tcp`, or overlay peer enumeration. Each daemon pulls cards (`fleet` with `depth:1`) and caches them until `expiresAt`. A pulled card's signature is verified only against a key pinned by pairing (section 8.8); without a pinned key the signature is dropped before caching, so an unverified signature is never passed on as a verified one. Refresh runs at once at start, then every TTL/3, and every 2 seconds while any peer is failing; a peer that stops answering keeps its last card, served with `stale:true` once it expires.
 - Fleet merging never recurses more than one hop; loops are impossible because `depth` is capped.
 - Leases (`lease.acquire{resource:"gpu:0", ttl}`) are advisory and per node; placement honors them as a filter term.
 
@@ -572,6 +572,7 @@ A server MUST:
 - match `optionId` against the offered options and treat anything else as not approved (`-32010`);
 - run the stored plan after approval and ignore later parameter edits;
 - include `reason` in every error and `rule` in every policy denial;
+- verify a pulled card's signature against the pinned key when there is one, and drop the signature when there is none;
 - serve trimmed cards to principals outside the owner's;
 - keep `toolchains` and `agents` consistent with `capabilities[]`;
 - canonicalize with RFC 8785 before every hash and signature, parse numbers without a float detour, and pass the RFC 8785 test vectors;

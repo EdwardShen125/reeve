@@ -48,6 +48,16 @@ func Hash(v any) (string, error) {
 	return HashBytes(b), nil
 }
 
+// Digest is the 32 raw bytes of sha256(JCS(v)): what a signature covers.
+func Digest(v any) ([]byte, error) {
+	b, err := Canonical(v)
+	if err != nil {
+		return nil, err
+	}
+	sum := sha256.Sum256(b)
+	return sum[:], nil
+}
+
 // HashBytes is sha256 over already-canonical bytes.
 func HashBytes(b []byte) string {
 	sum := sha256.Sum256(b)

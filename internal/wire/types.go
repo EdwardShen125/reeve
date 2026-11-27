@@ -167,9 +167,11 @@ type Card struct {
 	Sig          *Signature        `json:"sig"`
 }
 
-// Digest is the hash a signature covers: the card without its sig.
+// Digest is the hash a signature covers: the card without its sig and with
+// stale cleared. stale is a serving hint set after signing, so it must stay
+// outside the signature.
 func (c Card) Digest() (string, error) {
-	c.Sig = nil
+	c.Sig, c.Stale = nil, false
 	return Hash(c)
 }
 

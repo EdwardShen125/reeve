@@ -1,0 +1,119 @@
+# Threat model
+
+What reeve protects, against whom, with which control, and whether that
+control exists in the code yet. The protocol ([PROTOCOL.md](PROTOCOL.md)) is
+the source for every mechanism named here; this document only says why each
+one is there and what it does not cover.
+
+Status column: **landed** means in the repository with tests; **designed**
+means specified and scheduled (the milestone is in brackets); **assumption**
+means reeve relies on something it does not provide.
+
+## 1. Assets
+
+| Asset | Where it lives | Why it matters |
+|---|---|---|
+| The machine's shell and files | the target machine | remote exec is the product and the botnet primitive |
+| The user's coding agents and their logins | the vendor's own storage on the target | a delegated task runs with the user's vendor account |
+| Provider API keys the owner hands to reeve | the target's OS keychain | money and quota |
+| The node identity key | `~/reeve/identity/node.key` (0600) | signs every card; losing it means impersonating the node |
+| Pairing tokens | both ends | a token is a principal |
+| The audit log | `~/reeve/audit/` (hash-chained) | the only after-the-fact record of who ran what |
+| The orchestrator's attention | the human behind it | approvals are the last line; a tired human is the weakest link |
+| Data in motion | cards, plans, events, chunks | facts about the machine, source code, secrets in flight |
+
+## 2. Trust boundaries
+
+1. **Network to listener** (`:4747`): anyone who can reach the port on the LAN or overlay.
+2. **Orchestrator to proxy** (`reeve mcp serve` over stdio): the model's tool calls arrive here.
+3. **Daemon to vendor agent**: reeve spawns `codex` / `claude` with runtime overrides; the agent's own permission system is in the loop.
+4. **Disk**: `~/reeve/` holds keys, the job database, worktrees, the audit log.
+5. **Other nodes**: peers are both sources of cards and consumers of this node's card.
+6. **The update channel** (M6): GitHub Releases and a key pinned in the binary.
+
+## 3. Adversaries
+
+| | Adversary | Capability |
+|---|---|---|
+| A | Unpaired device on the network | can open TCP connections to the listener |
+| B | Paired node that turned hostile, or a stolen pairing token | a recognized principal |
+| C | Prompt-injected orchestrator | the model asks for things the human did not intend |
+| D | Hostile task content | a repository whose tests or scripts misbehave |
+| E | Another local user or process on the target | filesystem and loopback access |
+| F | Man in the middle on a plaintext network | read and modify traffic |
+| G | Compromised release or dependency | a tainted binary or module |
+
+## 4. Controls
+
+### A. Unpaired device
+
+| Threat | Control | Status |
+|---|---|---|
+| Call any RPC | every method requires a resolved principal; otherwise `-32001 principal_unknown` | landed |
+| Read machine facts | `GET /v1/card` returns the trimmed projection: schema, node id, name, os, presence collapsed to `busy` / `unavailable`, no signature, nothing else | landed |
+| Learn the fleet | `.well-known/reeve.json` publishes node id, versions and endpoint paths only | landed |
+| Become a principal | pairing is a request the human approves on the device; the token is sealed to the requester's key | designed (M2) |
+| Replay a request | RFC 9421 signature per request over `@method @target-uri content-digest reeve-protocol-version`, nonce cached 5 minutes, clock window | designed (M2) |
+| Forge a card | cards are signed; a forged card fails verification against the pinned key | landed (signing), M2 (pinned keys from pairing) |
+
+### B. Hostile paired node or stolen token
+
+| Threat | Control | Status |
+|---|---|---|
+| See profiles, models, endpoints | those three fields are in the owner tier only; a paired principal gets the full card re-signed without them | landed |
+| Run anything | pairing grants identity, not permission: policy gates apply per principal; `policy.execApproval`, command allow/deny, repo allow, sensitive-path deny, egress `ask`, duration cap | designed (M2) |
+| Relay a card as if verified | a pulled signature is verified against the key pinned by pairing and dropped when no key is pinned | landed (drop), M2 (pinned keys) |
+| Keep access after being removed | `revoke`; tokens are per pairing, not per node | designed (M2) |
+
+### C. Prompt-injected orchestrator
+
+| Threat | Control | Status |
+|---|---|---|
+| Run something the human never saw | every plan is hashed (`JCS(plan without planId and hash)`); the approval binds to that hash; `run` recomputes and fails with `-32006 approval_mismatch` | designed (M2) |
+| Approve on the human's behalf | approvals render in the orchestrator's own permission UI; reeve has no page, no channel, no way to say yes | landed as a non-goal; routing in M3 |
+| Skip approvals | `--dangerously-skip-permissions`, bare mode and `--strict-mcp-config` are never used by the adapters; headless Claude runs with the approve bridge | designed (M5) |
+| Read secrets through tool arguments | secret values never enter cards, events, logs or tool params; `secret_set` is deliberately not an MCP tool | designed (M5) |
+
+### D. Hostile task content
+
+| Threat | Control | Status |
+|---|---|---|
+| Escape the job | each job works in its own worktree under `~/reeve/worktrees/`; repos are restricted to the `repos.allow` globs | designed (M2) |
+| Exfiltrate | `policy.egress` defaults to `ask`; transfers need a manifest and are capped by `transferMaxBytes`; `denyGlobs` and the secret scan refuse files | designed (M2, M4) |
+| Run forever | `policy.durations.maxSec` and per-plan `timeoutSec` | landed (config), designed (enforcement, M2) |
+
+### E. Another local user or process
+
+| Threat | Control | Status |
+|---|---|---|
+| Read the node key | `node.key` is 0600 under a 0700 directory; on Windows the profile ACL is the protection | landed |
+| Use loopback as the owner | **assumption**: in M0 and M1 a loopback caller is the owner, which is only right on a single-user machine. M2 adds peer-credential checks on the control socket and stops treating the TCP listener's loopback callers as owner unless `owner.nodes` says so | assumption, scheduled (M2) |
+| Tamper with the audit log | hash chain; `reeve audit verify` reports the first broken row | designed (M2) |
+
+### F. Man in the middle
+
+| Threat | Control | Status |
+|---|---|---|
+| Alter a card | the signature covers the card; a changed card fails verification by anyone holding the pinned key | landed |
+| Alter a request or a chunk | RFC 9421 `content-digest` on requests (M2); every chunk carries `size + sha256` and is verified before it is written (M4) | designed |
+| Read traffic | plaintext HTTP only when `network.trusted` is set or an encrypted overlay is detected; otherwise TLS with a self-signed certificate (`tls: auto`) | designed (M2) |
+| Downgrade to plaintext | a daemon configured with TLS refuses plaintext; `network.trusted` is an explicit owner decision | designed (M2) |
+
+### G. Release or dependency
+
+| Threat | Control | Status |
+|---|---|---|
+| Tainted update | release manifest signed with a key pinned in the binary (minisign), asset sha256, `reeve.prev` kept, the new process must answer `hello` before the job completes | designed (M6) |
+| Tainted dependency | `go.sum`, `go mod tidy`, govulncheck in CI, the dependency table in ARCHITECTURE.md with a reason per module | landed (CI), govulncheck added with the first release |
+
+## 5. What a signature proves
+
+A verified card signature proves two things: the card was produced by the holder of the pinned key, and it was not changed on the way. It does not prove the machine is healthy, that the facts were true when signed, or that the key holder is benevolent. `nodeId` is the first 8 bytes of the public key and is a label, not an identity; identity comes from the pinned key. A static-list peer without pairing is transport trust only, which is why it receives the trimmed projection.
+
+## 6. Residual risks and assumptions
+
+- **The daemon runs as the user.** Anything the user can do, a compromised daemon can do. Reeve adds no privilege and removes none; the controls are approval gates, policy and the audit log, not a sandbox.
+- **Single-user loopback** (section E) is an assumption until M2.
+- **The trimmed projection is unsigned by design** and rests on transport trust; signed per-principal projections are an open question in the protocol.
+- **Approvals depend on a human** who may be away or may click through; the approval window is the lever, and the consequence of absence is `rejected`, never silent approval.
+- **Side channels, physical access and a compromised vendor agent binary** are out of scope.

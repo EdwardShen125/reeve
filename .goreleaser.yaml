@@ -1,0 +1,41 @@
+# GoReleaser v2. Checks: `goreleaser check`; a local build of one target:
+# `goreleaser build --snapshot --single-target`. Publishing is off until the
+# self-update milestone (M6) needs signed releases; the repository is private.
+version: 2
+
+project_name: reeve
+
+before:
+  hooks:
+    - go mod tidy
+
+builds:
+  - id: reeve
+    main: ./cmd/reeve
+    binary: reeve
+    env:
+      - CGO_ENABLED=0
+    goos: [linux, darwin, windows]
+    goarch: [amd64, arm64]
+    ldflags:
+      - -s -w -X main.version={{ .Version }}
+    mod_timestamp: "{{ .CommitTimestamp }}"
+
+archives:
+  - formats: [tar.gz]
+    name_template: "{{ .ProjectName }}_{{ .Version }}_{{ .Os }}_{{ .Arch }}"
+    format_overrides:
+      - goos: windows
+        formats: [zip]
+
+checksum:
+  name_template: checksums.txt
+
+snapshot:
+  version_template: "{{ incpatch .Version }}-next"
+
+release:
+  disable: true
+
+changelog:
+  disable: true

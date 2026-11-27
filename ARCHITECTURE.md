@@ -32,14 +32,14 @@ How reeve is built. [DESIGN.md](DESIGN.md) owns the what, [PROTOCOL.md](PROTOCOL
 | HTTP message signatures | `github.com/remitly-oss/httpsig-go` v1.2.2 (RFC 9421, RFC 9530 digests, ed25519) | a paired principal must sign every request; the signature base and canonicalization are where hand-rolled code fails conformance | hand-rolled: run the RFC 9421 test vectors against a library instead; `yaronf/httpsign` v0.6.5 is the alternative |
 | Telemetry | `log/slog` JSON handler; hand-rolled W3C `traceparent` parse and format (one 55-character header) | the protocol requires propagation, not export | `go.opentelemetry.io/otel` v1.47.0 now: several modules for a demo; it goes behind the same seam later |
 | Helpers | `golang.org/x/sync` | errgroup for parallel probes, singleflight for fleet refresh | |
-| Build and release | Makefile; GoReleaser for six targets with checksums | not installed on this machine yet; added in M1 | |
+| Build and release | Makefile; GoReleaser v2 (`.goreleaser.yaml`) for six targets with checksums | `goreleaser check` and a single-target snapshot build run in CI; publishing stays off until the self-update milestone needs signed releases | |
 | Lint and checks | `gofumpt`, `go vet`, `golangci-lint` (installed), `govulncheck` | | |
 
 Direct dependencies: eleven modules once every milestone lands; three in M0, and `go mod tidy` keeps the rest out until something imports them. Every addition changes this table.
 
 ### Hashing in `internal/wire`
 
-`wire.Canonical(v any) ([]byte, error)` and `wire.Hash(v any) (string, error)` are the only two functions allowed to produce bytes for a hash; both go through `gowebpki/jcs`. Rules (PROTOCOL.md section 5, Canonical form and hashes): parse with `json.Decoder.UseNumber`, never through `float64`; integers a double cannot hold exactly (beyond 2^53) are rejected by `checkIntegers`, because the library itself works in float64; the result is `sha256:<hex>` of the canonical bytes; `sig`, `planId`, `hash` or `manifestHash` are stripped before hashing, as the recipe table says. Transmission uses `encoding/json` and is never hashed as received: a verifier re-parses and canonicalizes. The fuzz target feeds the RFC 8785 Appendix B vectors and random trees; the failure it guards against is two implementations that agree inside one language and disagree across two.
+`wire.Canonical(v any) ([]byte, error)` and `wire.Hash(v any) (string, error)` are the only two functions allowed to produce bytes for a hash; both go through `gowebpki/jcs`. Rules (PROTOCOL.md section 5, Canonical form and hashes): parse with `json.Decoder.UseNumber`, never through `float64`; integers a double cannot hold exactly (beyond 2^53) are rejected by `checkIntegers`, because the library itself works in float64; the result is `sha256:<hex>` of the canonical bytes; `sig`, `planId`, `hash` or `manifestHash` are stripped before hashing, as the recipe table says, and so is `stale`: it is a serving hint set after signing, so a card served stale still verifies. `wire.Digest` returns the 32 raw bytes a signature covers. Transmission uses `encoding/json` and is never hashed as received: a verifier re-parses and canonicalizes. The fuzz target feeds the RFC 8785 Appendix B vectors and random trees; the failure it guards against is two implementations that agree inside one language and disagree across two.
 
 ## 3. Process model
 
@@ -81,7 +81,8 @@ cmd/reeve/            main; one file per verb: serve, mcp, probe, list, exec, ru
 internal/wire/        Card, Plan, Job, Event, ApprovalRequest, Manifest, Filter; JSON-RPC codec; error codes; JCS hashing. Leaf: no I/O, imports nothing internal. Response envelopes go through `wire.EncodeResponse` only: it fills `jsonrpc`, and a handler that marshals the struct directly emits `"jsonrpc":""`
 internal/config/      reeve.yaml (strict), paths (data root ~/reeve, REEVE_HOME override), env
 internal/identity/    Principal; ordered resolvers (tailscale, mtls, paired token plus RFC 9421 signature); pairing handshake (pending, sealed token), owner set, revoke
-internal/card/        build, sign, verify, TTL loop, serve; fleet cache and merge (depth 1)
+internal/card/        build, sign, verify, per-tier projection (stranger / principal / owner); the stale hint
+internal/fleet/        depth-1 cache of peer cards, static list first; a signature is verified against a pinned key or dropped
 internal/probe/       host, toolchain, agents, gpu, presence, link probers behind one Probe interface, each with a deadline; "unknown" is a value
 internal/place/       Filter evaluation; the --where sugar compiler
 internal/policy/      four gates, plan binding, allowlist matching. Pure: no I/O except loading the file
@@ -237,7 +238,7 @@ An unknown platform, a missing file or an unknown key yields the conservative po
 | Milestone | Delivers | Done when |
 |---|---|---|
 | M0 (landed) | `internal/wire` (types, codec, JCS hashing with RFC 8785 vectors and a fuzz target); `internal/config` (strict `reeve.yaml`, paths); `internal/identity` (node key, loopback resolver); `internal/probe` and `internal/card` (unsigned card); `internal/daemon` serving `reeve.hello`, `reeve.describe` and `reeve.fleet`; `cmd/reeve` with `serve`, `probe`, `hello`; CI matrix on ubuntu, macOS, Windows | `curl` of `hello` returns the principal and capabilities on all three |
-| M1 | `probe`, signing, TTL loop, static fleet; `reeve probe`, `reeve list`; GoReleaser config; threat model document | AC1 |
+| M1 (landed) | signing (Ed25519 over the card digest, with `stale` outside it), per-tier projections, the TTL refresh loop (`daemon.Run`: re-probe every TTL/3, a failed probe keeps the last card), static fleet (`internal/fleet`: refresh at start, every TTL/3, every 2 s while a peer fails), `reeve probe` (signed) and `reeve list`; `.goreleaser.yaml`; THREAT_MODEL.md | AC1: `reeve list` shows this node and its static peers, with stale and trimmed marked |
 | M2 | exec runner, policy engine (four gates, plan binding), pairing handshake with RFC 9421 (`pair.request`, `pending`, sealed `pair.poll`, `revoke`), audit hash chain, TLS auto, Tailscale resolver on Linux | AC2, AC5, AC10, AC19, AC21 |
 | M3 | MCP face on the daemon (`Stateless: true`), `reeve mcp serve` proxy, one-line registration, `approval_required` + `approve` | AC11, first five-minute demo |
 | M4 | transfer: manifest, CAS chunks, bundle, tar+zstd, pull URLs, fetch | AC7, AC8, AC9 |
