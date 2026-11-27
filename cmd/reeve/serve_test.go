@@ -11,6 +11,7 @@ import (
 	"net"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"testing"
 	"time"
@@ -134,7 +135,8 @@ func TestOpenListenerChoosesTheTransport(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if info, _ := os.Stat(identity.CertPath(home)); info.Mode().Perm() != 0o644 {
+	// Windows reports 0666 for every file; the 0644 claim is Unix-only.
+	if info, _ := os.Stat(identity.CertPath(home)); runtime.GOOS != "windows" && info.Mode().Perm() != 0o644 {
 		t.Fatalf("certificate mode %v", info.Mode())
 	}
 	if ln.fingerprint != identity.Fingerprint(pemBytes) {

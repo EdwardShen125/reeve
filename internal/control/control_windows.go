@@ -4,20 +4,38 @@ package control
 
 import (
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
 	"errors"
 	"fmt"
 	"net"
+	"path/filepath"
+	"strings"
 
 	"github.com/Microsoft/go-winio"
 	"golang.org/x/sys/windows"
 )
 
-// PipePrefix names the control pipe after the user: \\.\pipe\reeve-<sid>.
-// One daemon per user per machine, whatever data root it serves.
+// PipePrefix names the control pipe after the user and the data root it
+// serves: \\.\pipe\reeve-<sid>-<tag>, the tag being eight hex characters
+// of the normalized root's sha256. One daemon per user per data root, as
+// on Unix where every root has its own socket, so --home means the same
+// thing on every platform and two roots never collide on the pipe.
 const PipePrefix = `\\.\pipe\reeve-`
 
-func path(string) string {
-	return PipePrefix + userSID()
+func path(home string) string {
+	return PipePrefix + userSID() + "-" + homeTag(home)
+}
+
+// homeTag is the eight hex characters that tell two data roots apart in a
+// pipe name. The root is lowercased and made absolute first, so the same
+// directory reached through different spellings is the same pipe.
+func homeTag(home string) string {
+	if abs, err := filepath.Abs(home); err == nil {
+		home = abs
+	}
+	sum := sha256.Sum256([]byte(strings.ToLower(filepath.Clean(home))))
+	return hex.EncodeToString(sum[:4])
 }
 
 // userSID is the current process token's user sid, hyphenated and safe in a
@@ -30,8 +48,8 @@ func userSID() string {
 	return u.User.Sid.String()
 }
 
-func dialContext(ctx context.Context, _ string) (net.Conn, error) {
-	c, err := winio.DialPipeContext(ctx, path(""))
+func dialContext(ctx context.Context, home string) (net.Conn, error) {
+	c, err := winio.DialPipeContext(ctx, path(home))
 	if err != nil {
 		return nil, fmt.Errorf("control: dial pipe: %w", err)
 	}
@@ -44,8 +62,8 @@ func dialContext(ctx context.Context, _ string) (net.Conn, error) {
 // error. A daemon that crashed frees the name with its handles, and the
 // http.Server that serves the listener closes every connection it accepts,
 // so a taken name is never a leftover.
-func listen(string) (net.Listener, error) {
-	p := path("")
+func listen(home string) (net.Listener, error) {
+	p := path(home)
 	sddl := fmt.Sprintf("D:P(A;;GA;;;SY)(A;;GA;;;BA)(A;;GA;;;%s)", userSID())
 	ln, err := winio.ListenPipe(p, &winio.PipeConfig{SecurityDescriptor: sddl})
 	if err != nil {

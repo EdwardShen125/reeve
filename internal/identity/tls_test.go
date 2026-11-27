@@ -11,6 +11,7 @@ import (
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"testing"
 	"time"
@@ -79,12 +80,20 @@ func TestEnsureCertIssuesOnceAndKeepsTheFile(t *testing.T) {
 		t.Fatalf("path %q", path)
 	}
 	info, err := os.Stat(path)
-	if err != nil || info.Mode().Perm() != 0o644 {
-		t.Fatalf("file mode %v %v", info, err)
+	if err != nil {
+		t.Fatal(err)
+	}
+	// Windows reports 0666 for files and 0777 for directories: the mode
+	// claims are Unix-only (the profile ACL protects the directory there).
+	if runtime.GOOS != "windows" && info.Mode().Perm() != 0o644 {
+		t.Fatalf("file mode %v", info.Mode())
 	}
 	dir, err := os.Stat(filepath.Dir(path))
-	if err != nil || dir.Mode().Perm() != 0o700 {
-		t.Fatalf("dir mode %v %v", dir, err)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if runtime.GOOS != "windows" && dir.Mode().Perm() != 0o700 {
+		t.Fatalf("dir mode %v", dir.Mode())
 	}
 	// No second copy of the private key anywhere under identity/.
 	entries, _ := os.ReadDir(filepath.Join(home, "identity", "tls"))

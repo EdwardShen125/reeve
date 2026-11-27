@@ -6,6 +6,7 @@ import (
 	"io"
 	"net"
 	"net/http"
+	"os"
 	"path/filepath"
 	"runtime"
 	"strings"
@@ -32,13 +33,20 @@ func startLocalAPI(t *testing.T, logins map[string]string) *fakeLocalAPI {
 	if runtime.GOOS == "windows" {
 		t.Skip("unix sockets in a temp dir")
 	}
-	dir := t.TempDir()
+	// A short path: macOS caps sun_path at 104 bytes and t.TempDir() is
+	// longer than that, which once turned these tests into silent skips.
+	dir, err := os.MkdirTemp("/tmp", "reeve-ts-")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = os.RemoveAll(dir) })
 	socket := filepath.Join(dir, "tailscaled.sock")
-	// macOS caps the sun_path at 104 bytes; t.TempDir() is short enough.
 	f := &fakeLocalAPI{logins: logins, socket: socket}
 	ln, err := net.Listen("unix", socket)
 	if err != nil {
-		t.Skipf("unix socket: %v", err)
+		// Never a skip: a socket that does not bind is a broken test, and
+		// a skipped test reads as green.
+		t.Fatalf("unix socket: %v", err)
 	}
 	f.server = &http.Server{Handler: f}
 	go func() { _ = f.server.Serve(ln) }()
@@ -54,8 +62,7 @@ func (f *fakeLocalAPI) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "wrong host", http.StatusForbidden)
 		return
 	}
-	addr := strings.TrimPrefix(r.URL.Path, "/localapi/v0/whois")
-	if r.Method != http.MethodGet || addr == "" || r.URL.Query().Get("addr") == "" {
+	if r.Method != http.MethodGet || r.URL.Path != "/localapi/v0/whois" || r.URL.Query().Get("addr") == "" {
 		http.NotFound(w, r)
 		return
 	}
