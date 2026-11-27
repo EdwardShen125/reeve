@@ -67,7 +67,7 @@ func TestHelloAndListGoOverTheControlEndpoint(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	for _, want := range []string{`"owner": true`, `"source": "control"`, `"reeve.hello"`, `"capabilities": []`} {
+	for _, want := range []string{`"owner": true`, `"source": "control"`, `"reeve.hello"`, `"mcp.face"`} {
 		if !strings.Contains(out, want) {
 			t.Errorf("hello output lacks %s:\n%s", want, out)
 		}

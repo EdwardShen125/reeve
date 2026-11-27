@@ -166,14 +166,14 @@ func TestHelloReturnsPrincipalMethodsAndCapabilities(t *testing.T) {
 		t.Errorf("serverInfo %+v", out.ServerInfo)
 	}
 	// serverInfo.methods is the RPC surface; capabilities is the hello
-	// vocabulary, which in M1 is empty and still an array, never null.
+	// vocabulary: the MCP face, which every daemon serves since M3.
 	if !slices.Equal(out.ServerInfo.Methods, testMethods) {
 		t.Errorf("serverInfo.methods %v", out.ServerInfo.Methods)
 	}
-	if out.Capabilities == nil || len(out.Capabilities) != 0 {
+	if !slices.Equal(out.Capabilities, []string{"mcp.face"}) {
 		t.Errorf("capabilities %v (nil: %v)", out.Capabilities, out.Capabilities == nil)
 	}
-	if !strings.Contains(rec.Body.String(), `"capabilities":[]`) || strings.Contains(rec.Body.String(), `"capabilities":null`) {
+	if !strings.Contains(rec.Body.String(), `"capabilities":["mcp.face"]`) {
 		t.Errorf("capabilities on the wire: %s", rec.Body.String())
 	}
 	if out.Principal.Subject != "local" || !out.Principal.Owner || out.Principal.Source != "control" {
@@ -484,8 +484,9 @@ func TestHTTPSurfaces(t *testing.T) {
 	if err := json.Unmarshal(rec.Body.Bytes(), &wk); err != nil || rec.Code != 200 || wk.NodeID != "ed19:9c1a7f04" || wk.ProtocolVersion != "1" || wk.ServerVersion != "0.0.0-test" || wk.Endpoints["rpc"] != "/v1/rpc" {
 		t.Fatalf("well-known %d %s (%v)", rec.Code, rec.Body.String(), err)
 	}
-	// Only what is served is advertised: rpc and card until the event stream lands.
-	if want := map[string]string{"rpc": "/v1/rpc", "card": "/v1/card"}; !maps.Equal(wk.Endpoints, want) {
+	// Only what is served is advertised: rpc, card and the MCP face (the
+	// rpc endpoint with the Mcp-Method header) until the event stream lands.
+	if want := map[string]string{"rpc": "/v1/rpc", "card": "/v1/card", "mcp": "/v1/rpc"}; !maps.Equal(wk.Endpoints, want) {
 		t.Fatalf("endpoints %v, want %v", wk.Endpoints, want)
 	}
 	rec = get(t, ts.h, "/v1/card", "192.0.2.1:1")

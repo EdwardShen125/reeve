@@ -26,6 +26,7 @@ import (
 	"github.com/EdwardShen125/reeve/internal/fleet"
 	"github.com/EdwardShen125/reeve/internal/identity"
 	"github.com/EdwardShen125/reeve/internal/jobs"
+	"github.com/EdwardShen125/reeve/internal/mcpface"
 	"github.com/EdwardShen125/reeve/internal/policy"
 	"github.com/EdwardShen125/reeve/internal/wire"
 )
@@ -88,6 +89,9 @@ type Server struct {
 	log  *slog.Logger
 	mux  *http.ServeMux
 	runs runs
+	// mcpHandler serves the MCP face (PROTOCOL section 12) stateless on
+	// POST /v1/rpc for the requests that carry the Mcp-Method header.
+	mcpHandler http.Handler
 }
 
 type wellKnown struct {
@@ -126,8 +130,14 @@ func New(opt Options) *Server {
 		}
 		opt.Methods = withMethods(opt.Methods, execMethods...)
 	}
+	// The face is always mounted, so it is always advertised; an existing
+	// capability id is kept as it is.
+	opt.Capabilities = withMethods(opt.Capabilities, mcpface.Capability)
 	s := &Server{opt: opt, log: opt.Log, mux: http.NewServeMux()}
 	s.SetCard(opt.Card)
+	// The MCP face is always mounted: describe and place need no job store,
+	// and the tools that do answer method_not_found without one.
+	_, s.mcpHandler = s.newMCP()
 	s.mux.HandleFunc("POST /v1/rpc", s.handleRPC)
 	s.mux.HandleFunc("GET /v1/card", s.handleCard)
 	s.mux.HandleFunc("GET /.well-known/reeve.json", s.handleWellKnown)
@@ -284,6 +294,13 @@ func (s *Server) handleRPC(w http.ResponseWriter, r *http.Request) {
 		s.writeError(w, http.StatusOK, wire.NullID, wire.Errf(wire.CodeUnsupportedVersion, "unsupported_version", "protocol version %q is not supported", v))
 		return
 	}
+	// Two dispatch tables on one endpoint (ARCHITECTURE section 3): the
+	// Mcp-Method header marks an MCP request, which goes to the SDK whole;
+	// everything else is the reeve.* RPC, decoded below.
+	if r.Header.Get(mcpMethodHeader) != "" {
+		s.handleMCP(w, r)
+		return
+	}
 	body, err := io.ReadAll(http.MaxBytesReader(w, r.Body, wire.MaxBody))
 	if err != nil {
 		// The status travels with the envelope: writeResponse writes the
@@ -415,8 +432,9 @@ func (s *Server) handleWellKnown(w http.ResponseWriter, _ *http.Request) {
 		NodeID:          s.Card().NodeID,
 		ProtocolVersion: wire.ProtocolVersion,
 		ServerVersion:   s.opt.Version,
-		// Only what is served: the event stream arrives in M3.
-		Endpoints: map[string]string{"rpc": "/v1/rpc", "card": "/v1/card"},
+		// Only what is served: the event stream arrives in M3. mcp is the
+		// same rpc endpoint reached with the Mcp-Method header.
+		Endpoints: map[string]string{"rpc": "/v1/rpc", "card": "/v1/card", "mcp": "/v1/rpc"},
 	})
 }
 
