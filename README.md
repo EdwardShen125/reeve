@@ -14,6 +14,7 @@ go build ./cmd/reeve   # one binary, no cgo
 ./reeve serve &        # daemon: 127.0.0.1:4747 for the network, ~/reeve/run/control.sock for the owner
 ./reeve hello          # reeve.hello over the control endpoint, printed (you are the owner there)
 ./reeve list           # the fleet a daemon sees: itself and its static peers
+./reeve policy explain --cmd "go test ./..." --cwd home://src   # what the policy would do, before anything runs
 make test race lint    # what CI runs
 ```
 
@@ -135,6 +136,7 @@ The first deliverable is a demo: an agent running a job on another machine withi
 - [ ] Fleet discovery beyond the static list (mDNS, Tailscale peers)
 - [x] M2.1: control endpoint (unix socket 0600 / Windows named pipe with an ACL), the CLI over it, loopback-is-owner retired
 - [x] M2.2: audit hash chain (`audit/YYYY-MM-DD.jsonl`) and `reeve audit verify` that names the first broken line
+- [x] M2.3: the four gates in `internal/policy` (default deny; every denial names its rule) and `reeve policy explain`
 - [ ] exec mode, policy engine, pairing and network identity
 - [ ] MCP face with tool schemas and annotations; one-line registration into Claude Code and Codex
 - [ ] delegate mode: Codex (app server over stdio) and Claude (CLI `stream-json` with an approval bridge, or ACP) adapters

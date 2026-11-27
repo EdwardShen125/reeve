@@ -44,7 +44,7 @@ func newRootCmd(out io.Writer) *cobra.Command {
 	}
 	root.SetOut(out)
 	root.SetVersionTemplate("reeve {{.Version}}\n")
-	root.AddCommand(newServeCmd(), newProbeCmd(), newHelloCmd(), newListCmd(), newAuditCmd(), newVersionCmd())
+	root.AddCommand(newServeCmd(), newProbeCmd(), newHelloCmd(), newListCmd(), newAuditCmd(), newPolicyCmd(), newVersionCmd())
 	return root
 }
 

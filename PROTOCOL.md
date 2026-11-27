@@ -557,6 +557,8 @@ All three map to `approval.requested{kind: command | file-write | egress, option
 | listen address | `127.0.0.1:4747` | yes; a non-loopback plaintext listener needs `network.trusted: true` until `tls: auto` lands |
 | SSE heartbeat | 15 s | no |
 | approval window | 10 min | yes; raise it when the human may be away, since the orchestrator's own UI is the only approval path |
+| exec approval | `on-risk`: a `commands.allow` match is the owner's pre-approval, anything else asks; `always` asks for every command; `never` runs only `commands.allow` and asks for nothing. `egress: ask` asks on its own, whatever exec approval says | yes |
+| policy lists | empty allows nothing. A `repos.allow` pattern also allows the directory it descends from (`home://src/*` allows `home://src`), traversal is resolved before matching, and a command containing a shell control character (`;`, `|`, `&`, backtick, `$`, `<`, `>`, newline) is denied unless a `commands.allow` pattern containing that same character matches it | yes |
 | profile verify call | one model request, 60 s cap | no |
 | signature nonce and clock window | 5 min | no |
 | pending pairing expiry | 1 h | yes |

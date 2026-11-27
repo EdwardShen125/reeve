@@ -86,7 +86,7 @@ internal/card/        build, sign, verify, per-tier projection (stranger / princ
 internal/fleet/        depth-1 cache of peer cards keyed by peer address, static list first; a card is cached only if trimmed or verified against a pinned key
 internal/probe/       host, toolchain, agents, gpu, presence, link probers behind one Probe interface, each with a deadline; "unknown" is a value
 internal/place/       Filter evaluation; the --where sugar compiler
-internal/policy/      four gates, plan binding, allowlist matching. Pure: no I/O except loading the file
+internal/policy/      four gates on a plan, allowlist matching, the verdict as a policy_denied error. Pure: no I/O; cmd maps reeve.yaml into Rules
 internal/jobs/         Job state machine, event append and read, idempotency keys, leases; store interfaces
 internal/store/       bbolt implementation; TTL GC
 internal/audit/       JSONL audit writer, hash-chained; verify
@@ -228,7 +228,7 @@ policy:
   delegate:  { default: codex, defaultProfile: gateway, allow: [codex, claude] }   # allow is exactly what the card's policy.delegate lists; empty = no delegation
   durations: { maxSec: 3600 }
   egress: ask                     # allow | ask | deny
-  execApproval: on-risk           # never | on-risk | always
+  execApproval: on-risk           # never | on-risk | always; never = allow list only, no prompts; on-risk = the allow list is pre-approved, the rest asks
   transfer: { maxBytes: 10GiB, confirmBytes: 50MiB, denyGlobs: ["**/.env*", "**/id_*"], secretScan: true }
   resources: { cpuCores: 0, gpus: [] }
 ```
@@ -243,6 +243,7 @@ An unknown key in `reeve.yaml` is a startup error that names the key; a missing 
 | M1 (landed) | signing (Ed25519 over the card digest, with `stale` outside it), per-tier projections, the TTL refresh loop (`daemon.Run`: re-probe every TTL/3, a failed probe keeps the last card), static fleet (`internal/fleet`: refresh at start, every TTL/3, every 2 s while a peer fails), `reeve probe` (signed) and `reeve list`; `GET /v1/card` pulls cached under the peer address (trimmed or verified, never a stripped signature); `serverInfo.methods`; the review fix cycle (duplicate-key and scalar-id checks, the six-field trimmed card, concurrent tool probes with deadlines, atomic node-key creation, loopback default listener, per-verb files in `cmd/reeve`, JSON logs); govulncheck and `golangci-lint fmt --diff` in CI; `.goreleaser.yaml`; THREAT_MODEL.md | AC1: `reeve list` shows this node and its static peers, with stale and trimmed marked |
 | M2.1 (landed) | `internal/control` (unix socket 0600 under a 0700 `run/`, named pipe with an owner-only ACL, peer-credential check, stale-socket takeover, the path limit named in the error), `internal/rpcclient` (JSON-RPC and GET over the control endpoint or a URL, protocol header required, a `DialError` told apart from a daemon's error answer), `identity.WithOwner` and `daemon.ControlHandler`, the one-shot verbs over the control endpoint | `reeve hello --home <root>` answers `owner: true` over the control endpoint while `curl 127.0.0.1:4747` gets the trimmed card and `principal_unknown` |
 | M2.2 (landed) | `internal/audit`: JSONL rows under `audit/YYYY-MM-DD.jsonl` (0600 in a 0700 directory, fsynced per row), `hash = sha256(JCS(row with prev))` computed over the line as it will be read back, a fixed genesis for the first row, a writer that resumes from the last row and refuses to extend a chain whose tail does not verify, `Verify` naming the first broken line; `reeve audit verify` | AC19: an edited line is named as `audit/<date>.jsonl:<n>` with the reason; removed and reordered rows are caught by the prev link, an unparsable line by name |
+| M2.3 (landed) | `internal/policy`: `Evaluate(principal, plan)` runs the gates in order and stops at the first denial: pairing (a principal with no subject is refused before any other gate), surface (exec and delegate; anything else is denied by name), node policy (`repos.allow` with traversal resolved and the pattern's own directory allowed, `commands.deny` over `commands.allow`, shell control characters denied unless an allow pattern containing the same character matches, `delegate.allow`, `durations.maxSec`, egress deny/ask), exec approval (`never` = allow list only, `on-risk` = allow list pre-approves, `always`). `Decision.Err` is the protocol's `policy_denied` with `rule`, `detail`, `planId`. `reeve policy explain` evaluates a would-be plan against the file, no daemon. Per-principal surface grants arrive with pairing (M2.5) | AC5: every denial names the rule; an allowed prefix is pre-approval, everything else asks |
 | M2 | exec runner, policy engine (four gates, plan binding), pairing handshake with RFC 9421 (`pair.request`, `pending`, sealed `pair.poll`, `revoke`), audit hash chain, TLS auto, Tailscale resolver on Linux | AC2, AC5, AC10, AC19, AC21 |
 | M3 | MCP face on the daemon (`Stateless: true`), `reeve mcp serve` proxy, one-line registration, `approval_required` + `approve` | AC11, first five-minute demo |
 | M4 | transfer: manifest, CAS chunks, bundle, tar+zstd, pull URLs, fetch | AC7, AC8, AC9 |
