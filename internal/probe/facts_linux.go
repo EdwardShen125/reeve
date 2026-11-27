@@ -18,7 +18,7 @@ func platformFacts(f *Facts) {
 				break
 			}
 		}
-		cpu.Close()
+		_ = cpu.Close()
 	}
 	if mem, err := os.Open("/proc/meminfo"); err == nil {
 		sc := bufio.NewScanner(mem)
@@ -34,7 +34,7 @@ func platformFacts(f *Facts) {
 				break
 			}
 		}
-		mem.Close()
+		_ = mem.Close()
 	}
 	// "/proc/loadavg": "0.52 0.48 0.45 1/123 4567".
 	if b, err := os.ReadFile("/proc/loadavg"); err == nil {

@@ -3,6 +3,7 @@ package identity
 import (
 	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"testing"
 )
@@ -61,7 +62,9 @@ func TestEnsureNodeKeyIsStableAndPrivate(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if fi.Mode().Perm() != 0o600 {
+	// Go reports 0666 for every file on Windows; there the key is protected by
+	// the profile ACL, not a mode bit. The 0600 claim is Unix-only.
+	if runtime.GOOS != "windows" && fi.Mode().Perm() != 0o600 {
 		t.Fatalf("key mode %v", fi.Mode().Perm())
 	}
 	// A corrupt key must be an error, never a silent regeneration: a new key
