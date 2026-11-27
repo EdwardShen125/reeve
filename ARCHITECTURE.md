@@ -17,7 +17,7 @@ How reeve is built. [DESIGN.md](DESIGN.md) owns the what, [PROTOCOL.md](PROTOCOL
 | HTTP server | `net/http` stdlib, HTTP/2 through stdlib TLS | six endpoints | gin, chi, echo: nothing to gain |
 | JSON-RPC 2.0 | hand-rolled in `internal/wire` | a six-page spec; we need custom codes (`-3200x`), a machine-readable `data.reason`, no batch, and JCS hashing of params for plan ids | `sourcegraph/jsonrpc2` v0.2.3: a dependency whose error type cannot carry our `data` |
 | MCP | `github.com/modelcontextprotocol/go-sdk` v1.8.0 | official; full `2026-07-28` support since v1.7.0: stateless streamable HTTP (`StreamableHTTPOptions.Stateless = true`, required for that version), `Mcp-Method` / `Mcp-Name` / `Mcp-Protocol-Version` headers, MRTR, `subscriptions/listen`, `server/discover`; stdio server transport for the proxy and the approval bridge; request-cancellation propagation and stream keep-alive in the v1.8 line | hand-rolling MCP: hundreds of pages; the TypeScript SDK: wrong runtime |
-| Canonical JSON | `github.com/gowebpki/jcs` v1.0.2 (RFC 8785) | every hash (card signature, plan hash, manifest, idempotency body) must come out identical on every machine; JCS fixes key order, number formatting and string escaping so two implementations agree | hand-rolled: the rules are short, but number formatting is where implementations diverge; fuzz the library against the RFC's Appendix B vectors instead |
+| Canonical JSON | `github.com/gowebpki/jcs` v1.0.2 (RFC 8785) | every hash (card signature, plan hash, manifest, idempotency body) must come out identical on every machine; JCS fixes key order, number formatting and string escaping so two implementations agree | hand-rolled: the rules are short, but number formatting is where implementations diverge; fuzz the library against the RFC's Appendix B vectors instead. The library computes in float64, so `wire.Canonical` rejects integers beyond 2^53 instead of hashing a rounded neighbour |
 | Signatures, hashes, HMAC | stdlib `crypto/ed25519`, `crypto/sha256`, `crypto/hmac` | | |
 | TLS, mTLS, self-signed | stdlib `crypto/tls`, `crypto/x509` | self-signed cert generated at first start when the network is not trusted | step, mkcert: another install |
 | WebSocket | none | `codex app-server` defaults to `stdio://` (newline-delimited JSON), which its docs call stable; WebSocket is "experimental and unsupported". ACP is stdio too | `coder/websocket`, `gorilla/websocket` |
@@ -35,11 +35,11 @@ How reeve is built. [DESIGN.md](DESIGN.md) owns the what, [PROTOCOL.md](PROTOCOL
 | Build and release | Makefile; GoReleaser for six targets with checksums | not installed on this machine yet; added in M1 | |
 | Lint and checks | `gofumpt`, `go vet`, `golangci-lint` (installed), `govulncheck` | | |
 
-Direct dependencies: eleven modules. Every addition changes this table.
+Direct dependencies: eleven modules once every milestone lands; three in M0, and `go mod tidy` keeps the rest out until something imports them. Every addition changes this table.
 
 ### Hashing in `internal/wire`
 
-`wire.Canonical(v any) ([]byte, error)` and `wire.Hash(v any) (string, error)` are the only two functions allowed to produce bytes for a hash; both go through `gowebpki/jcs`. Rules (PROTOCOL.md section 5, Canonical form and hashes): parse with `json.Decoder.UseNumber`, never through `float64`; the result is `sha256:<hex>` of the canonical bytes; `sig`, `planId`, `hash` or `manifestHash` are stripped before hashing, as the recipe table says. Transmission uses `encoding/json` and is never hashed as received: a verifier re-parses and canonicalizes. The fuzz target feeds the RFC 8785 Appendix B vectors and random trees; the failure it guards against is two implementations that agree inside one language and disagree across two.
+`wire.Canonical(v any) ([]byte, error)` and `wire.Hash(v any) (string, error)` are the only two functions allowed to produce bytes for a hash; both go through `gowebpki/jcs`. Rules (PROTOCOL.md section 5, Canonical form and hashes): parse with `json.Decoder.UseNumber`, never through `float64`; integers a double cannot hold exactly (beyond 2^53) are rejected by `checkIntegers`, because the library itself works in float64; the result is `sha256:<hex>` of the canonical bytes; `sig`, `planId`, `hash` or `manifestHash` are stripped before hashing, as the recipe table says. Transmission uses `encoding/json` and is never hashed as received: a verifier re-parses and canonicalizes. The fuzz target feeds the RFC 8785 Appendix B vectors and random trees; the failure it guards against is two implementations that agree inside one language and disagree across two.
 
 ## 3. Process model
 
@@ -78,7 +78,7 @@ Rules:
 
 ```
 cmd/reeve/            main; one file per verb: serve, mcp, probe, list, exec, run, cp, jobs, pending, policy, revoke, doctor, setup, agent, secret, approve-bridge
-internal/wire/        Card, Plan, Job, Event, ApprovalRequest, Manifest, Filter; JSON-RPC codec; error codes; JCS hashing. Leaf: no I/O, imports nothing internal
+internal/wire/        Card, Plan, Job, Event, ApprovalRequest, Manifest, Filter; JSON-RPC codec; error codes; JCS hashing. Leaf: no I/O, imports nothing internal. Response envelopes go through `wire.EncodeResponse` only: it fills `jsonrpc`, and a handler that marshals the struct directly emits `"jsonrpc":""`
 internal/config/      reeve.yaml (strict), paths (data root ~/reeve, REEVE_HOME override), env
 internal/identity/    Principal; ordered resolvers (tailscale, mtls, paired token plus RFC 9421 signature); pairing handshake (pending, sealed token), owner set, revoke
 internal/card/        build, sign, verify, TTL loop, serve; fleet cache and merge (depth 1)
@@ -222,7 +222,7 @@ policy:
   approvalWindowSec: 600
   repos:    { allow: [home://src/*] }
   commands: { allow: ["dotnet *", "go test*", "npm *"], deny: ["rm -rf *"] }
-  delegate: [codex]
+  delegate:  { default: codex, defaultProfile: gateway, allow: [codex, claude] }   # allow feeds the card; empty = every installed agent
   durations: { maxSec: 3600 }
   egress: ask                     # allow | ask | deny
   execApproval: on-risk           # never | on-risk | always
@@ -236,7 +236,7 @@ An unknown platform, a missing file or an unknown key yields the conservative po
 
 | Milestone | Delivers | Done when |
 |---|---|---|
-| M0 | `go.mod` with the eleven modules; `internal/wire` (types, codec, JCS hashing with RFC 8785 fuzz vectors); `internal/config`; `internal/daemon` serving `reeve.hello` and an unsigned `describe`; CI matrix on ubuntu, macOS, Windows | `curl` of `hello` returns the principal and capabilities on all three |
+| M0 (landed) | `internal/wire` (types, codec, JCS hashing with RFC 8785 vectors and a fuzz target); `internal/config` (strict `reeve.yaml`, paths); `internal/identity` (node key, loopback resolver); `internal/probe` and `internal/card` (unsigned card); `internal/daemon` serving `reeve.hello`, `reeve.describe` and `reeve.fleet`; `cmd/reeve` with `serve`, `probe`, `hello`; CI matrix on ubuntu, macOS, Windows | `curl` of `hello` returns the principal and capabilities on all three |
 | M1 | `probe`, signing, TTL loop, static fleet; `reeve probe`, `reeve list`; GoReleaser config; threat model document | AC1 |
 | M2 | exec runner, policy engine (four gates, plan binding), pairing handshake with RFC 9421 (`pair.request`, `pending`, sealed `pair.poll`, `revoke`), audit hash chain, TLS auto, Tailscale resolver on Linux | AC2, AC5, AC10, AC19, AC21 |
 | M3 | MCP face on the daemon (`Stateless: true`), `reeve mcp serve` proxy, one-line registration, `approval_required` + `approve` | AC11, first five-minute demo |
@@ -258,6 +258,8 @@ Tests precede features where it is cheap (wire, filter, policy, manifest, path s
 - RFC 9421 and RFC 9530 test vectors against the library; a pairing round trip with a substituted encryption key and a replayed nonce; audit chain verification with one edited line; an upgrade with a bad manifest signature refused on every OS leg.
 
 ## 11. Open decisions
+
+- Until pairing and network identity land in M2, a caller on loopback counts as the owner (same trust as the control socket) and every other caller gets `principal_unknown`.
 
 - Default port `4747` is a proposal.
 - Where OTel spans go when export is added, and in what form the threat model is published.

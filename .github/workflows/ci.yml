@@ -1,0 +1,66 @@
+name: ci
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    name: test (${{ matrix.os }})
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, macos-latest, windows-latest]
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version: "1.26"
+          check-latest: true
+      - name: vet
+        run: go vet ./...
+      - name: test
+        shell: bash
+        run: |
+          if [[ "$RUNNER_OS" == "Windows" ]]; then go test ./...; else go test -race ./...; fi
+      - name: build
+        run: go build -o reeve-bin ./cmd/reeve
+      - name: hello over loopback (M0 done-when)
+        shell: bash
+        run: |
+          mkdir -p "$RUNNER_TEMP/reeve-home"
+          REEVE_HOME="$RUNNER_TEMP/reeve-home" ./reeve-bin serve --listen 127.0.0.1:4747 &
+          for i in $(seq 1 50); do
+            curl -sf http://127.0.0.1:4747/.well-known/reeve.json >/dev/null && break
+            sleep 0.2
+          done
+          curl -sS -X POST http://127.0.0.1:4747/v1/rpc -H 'content-type: application/json' \
+            -d '{"jsonrpc":"2.0","id":1,"method":"reeve.hello","params":{"protocolVersion":"1"}}' | tee hello.json
+          grep -q '"principal":{"subject":"local"' hello.json
+
+  lint:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version: "1.26"
+          check-latest: true
+      - uses: golangci/golangci-lint-action@v8
+        with:
+          version: v2.12.2
+
+  cross:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version: "1.26"
+          check-latest: true
+      - run: make cross

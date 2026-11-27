@@ -1,0 +1,328 @@
+// Package config loads reeve.yaml strictly: an unknown key is an error, not a
+// silently ignored wish. It also resolves the data root (~/reeve, REEVE_HOME
+// override).
+package config
+
+import (
+	"bytes"
+	"errors"
+	"fmt"
+	"io/fs"
+	"os"
+	"path/filepath"
+	"regexp"
+	"strconv"
+	"strings"
+
+	"go.yaml.in/yaml/v3"
+)
+
+// Enums. Values are spelled out in the docs; accept nothing else.
+const (
+	ExecApprovalNever  = "never"
+	ExecApprovalOnRisk = "on-risk"
+	ExecApprovalAlways = "always"
+
+	ConfigureOwner    = "owner"
+	ConfigureApproval = "approval"
+
+	PresenceRefuse   = "refuse"
+	PresenceThrottle = "throttle"
+	PresenceIgnore   = "ignore"
+
+	EgressAllow = "allow"
+	EgressAsk   = "ask"
+	EgressDeny  = "deny"
+
+	TLSAuto = "auto"
+	TLSOff  = "off"
+	TLSUser = "user"
+
+	TailscaleAuto = "auto"
+	TailscaleOn   = "on"
+	TailscaleOff  = "off"
+)
+
+// Config is reeve.yaml.
+type Config struct {
+	Node          Node                    `yaml:"node"`
+	Listen        string                  `yaml:"listen"`
+	Network       Network                 `yaml:"network"`
+	Identity      Identity                `yaml:"identity"`
+	Discovery     Discovery               `yaml:"discovery"`
+	Owner         Owner                   `yaml:"owner"`
+	Policy        Policy                  `yaml:"policy"`
+	AgentProfiles map[string]AgentProfile `yaml:"agent_profiles"`
+}
+
+// Node names this machine on cards.
+type Node struct {
+	Name string `yaml:"name"`
+}
+
+// Network says what the listener may assume about its surroundings.
+type Network struct {
+	Trusted bool   `yaml:"trusted"`
+	TLS     string `yaml:"tls"`
+}
+
+// Identity selects network-identity sources (PROTOCOL §3).
+type Identity struct {
+	Tailscale string `yaml:"tailscale"`
+	MTLS      MTLS   `yaml:"mtls"`
+}
+
+// MTLS pins a user CA.
+type MTLS struct {
+	CA string `yaml:"ca"`
+}
+
+// Discovery lists where to find other nodes.
+type Discovery struct {
+	Static         []string `yaml:"static"`
+	MDNS           bool     `yaml:"mdns"`
+	TailscalePeers bool     `yaml:"tailscale-peers"`
+}
+
+// Owner lists principals that are the owner.
+type Owner struct {
+	Nodes  []string `yaml:"nodes"`
+	Logins []string `yaml:"logins"`
+}
+
+// Policy is the machine's rules. Defaults are the conservative ones.
+type Policy struct {
+	Presence          string    `yaml:"presence"`
+	ApprovalWindowSec int       `yaml:"approvalWindowSec"`
+	Repos             Repos     `yaml:"repos"`
+	Commands          Commands  `yaml:"commands"`
+	Delegate          Delegate  `yaml:"delegate"`
+	Durations         Durations `yaml:"durations"`
+	Egress            string    `yaml:"egress"`
+	ExecApproval      string    `yaml:"execApproval"`
+	Transfer          Transfer  `yaml:"transfer"`
+	Resources         Resources `yaml:"resources"`
+	Configure         string    `yaml:"configure"`
+}
+
+// Repos is the repository allow list (globs under home://).
+type Repos struct {
+	Allow []string `yaml:"allow"`
+}
+
+// Commands is the command allow/deny list (prefix globs).
+type Commands struct {
+	Allow []string `yaml:"allow"`
+	Deny  []string `yaml:"deny"`
+}
+
+// Delegate picks the default agent and profile; allow feeds the card.
+type Delegate struct {
+	Default        string   `yaml:"default"`
+	DefaultProfile string   `yaml:"defaultProfile"`
+	Allow          []string `yaml:"allow"`
+}
+
+// Durations caps jobs.
+type Durations struct {
+	MaxSec int `yaml:"maxSec"`
+}
+
+// Transfer caps and filters file movement.
+type Transfer struct {
+	MaxBytes     ByteSize `yaml:"maxBytes"`
+	ConfirmBytes ByteSize `yaml:"confirmBytes"`
+	DenyGlobs    []string `yaml:"denyGlobs"`
+	SecretScan   bool     `yaml:"secretScan"`
+}
+
+// Resources reserves cores and GPUs (0 = no reservation).
+type Resources struct {
+	CPUCores int      `yaml:"cpuCores"`
+	GPUs     []string `yaml:"gpus"`
+}
+
+// AgentProfile is a named set of runtime overrides. It names secrets, never values.
+type AgentProfile struct {
+	Codex  *CodexProfile  `yaml:"codex,omitempty"`
+	Claude *ClaudeProfile `yaml:"claude,omitempty"`
+}
+
+// CodexProfile becomes -c key=value arguments.
+type CodexProfile struct {
+	Model           string            `yaml:"model"`
+	ReasoningEffort string            `yaml:"reasoning_effort"`
+	Provider        *Provider         `yaml:"provider,omitempty"`
+	Config          map[string]string `yaml:"config,omitempty"`
+}
+
+// Provider is an inline model_providers.<id> table.
+type Provider struct {
+	ID      string `yaml:"id"`
+	BaseURL string `yaml:"base_url"`
+	EnvKey  string `yaml:"env_key"`
+	WireAPI string `yaml:"wire_api"`
+}
+
+// ClaudeProfile becomes environment variables.
+type ClaudeProfile struct {
+	Model string            `yaml:"model"`
+	Env   map[string]string `yaml:"env"`
+}
+
+// Default is the documented default configuration.
+func Default() *Config {
+	return &Config{
+		Listen:    ":4747",
+		Network:   Network{TLS: TLSAuto},
+		Identity:  Identity{Tailscale: TailscaleAuto},
+		Discovery: Discovery{MDNS: true},
+		Policy: Policy{
+			Presence:          PresenceRefuse,
+			ApprovalWindowSec: 600,
+			Durations:         Durations{MaxSec: 3600},
+			Egress:            EgressAsk,
+			ExecApproval:      ExecApprovalOnRisk,
+			Transfer:          Transfer{MaxBytes: 10 << 30, ConfirmBytes: 50 << 20, SecretScan: true},
+			Configure:         ConfigureApproval,
+		},
+	}
+}
+
+// Home is the data root: $REEVE_HOME or ~/reeve.
+func Home() string {
+	if h := os.Getenv("REEVE_HOME"); h != "" {
+		return h
+	}
+	home, err := os.UserHomeDir()
+	if err != nil {
+		home = "."
+	}
+	return filepath.Join(home, "reeve")
+}
+
+// Path is the default reeve.yaml location.
+func Path() string { return filepath.Join(Home(), "config", "reeve.yaml") }
+
+// Load reads reeve.yaml. An empty path means the default location; a missing
+// default file yields the defaults. A missing explicit file is an error.
+func Load(path string) (*Config, error) {
+	explicit := path != ""
+	if !explicit {
+		path = Path()
+	}
+	c := Default()
+	// #nosec G304 -- the path is the user's own reeve.yaml / node key location.
+	raw, err := os.ReadFile(path)
+	if err != nil {
+		if !explicit && errors.Is(err, fs.ErrNotExist) {
+			return c.finalize()
+		}
+		return nil, fmt.Errorf("config: read %s: %w", path, err)
+	}
+	dec := yaml.NewDecoder(bytes.NewReader(raw))
+	dec.KnownFields(true)
+	if err := dec.Decode(c); err != nil {
+		return nil, fmt.Errorf("config: %s: %w", path, err)
+	}
+	var extra any
+	if err := dec.Decode(&extra); err == nil {
+		return nil, fmt.Errorf("config: %s: expected one YAML document", path)
+	}
+	return c, c.finalize2()
+}
+
+func (c *Config) finalize() (*Config, error) {
+	if err := c.finalize2(); err != nil {
+		return nil, err
+	}
+	return c, nil
+}
+
+func (c *Config) finalize2() error {
+	if c.Node.Name == "" {
+		h, err := os.Hostname()
+		if err != nil || h == "" {
+			h = "reeve"
+		}
+		c.Node.Name = strings.ToLower(h)
+	}
+	return c.Validate()
+}
+
+// Validate rejects values the daemon would have to guess about.
+func (c *Config) Validate() error {
+	one := func(field, v string, ok ...string) error {
+		for _, o := range ok {
+			if v == o {
+				return nil
+			}
+		}
+		return fmt.Errorf("config: %s: %q is not one of %s", field, v, strings.Join(ok, ", "))
+	}
+	if c.Listen == "" {
+		return errors.New("config: listen must not be empty")
+	}
+	if err := one("network.tls", c.Network.TLS, TLSAuto, TLSOff, TLSUser); err != nil {
+		return err
+	}
+	if err := one("identity.tailscale", c.Identity.Tailscale, TailscaleAuto, TailscaleOn, TailscaleOff); err != nil {
+		return err
+	}
+	p := c.Policy
+	if err := one("policy.presence", p.Presence, PresenceRefuse, PresenceThrottle, PresenceIgnore); err != nil {
+		return err
+	}
+	if p.ApprovalWindowSec <= 0 {
+		return errors.New("config: policy.approvalWindowSec must be positive")
+	}
+	if err := one("policy.egress", p.Egress, EgressAllow, EgressAsk, EgressDeny); err != nil {
+		return err
+	}
+	if err := one("policy.execApproval", p.ExecApproval, ExecApprovalNever, ExecApprovalOnRisk, ExecApprovalAlways); err != nil {
+		return err
+	}
+	if p.Durations.MaxSec <= 0 {
+		return errors.New("config: policy.durations.maxSec must be positive")
+	}
+	if p.Transfer.MaxBytes <= 0 || p.Transfer.ConfirmBytes < 0 {
+		return errors.New("config: policy.transfer.maxBytes must be positive and confirmBytes non-negative")
+	}
+	return one("policy.configure", p.Configure, ConfigureOwner, ConfigureApproval)
+}
+
+// ByteSize is a byte count that also parses 10GiB / 50MiB / 1.5GB.
+type ByteSize int64
+
+var sizeRe = regexp.MustCompile(`^\s*(\d+(?:\.\d+)?)\s*([kKmMgGtT]?)(i?)[Bb]?\s*$`)
+
+// UnmarshalYAML implements yaml.Unmarshaler.
+func (b *ByteSize) UnmarshalYAML(n *yaml.Node) error {
+	if n.Tag == "!!int" {
+		v, err := strconv.ParseInt(strings.TrimSpace(n.Value), 10, 64)
+		if err != nil {
+			return fmt.Errorf("byte size %q: %w", n.Value, err)
+		}
+		*b = ByteSize(v)
+		return nil
+	}
+	m := sizeRe.FindStringSubmatch(n.Value)
+	if m == nil || (m[2] == "" && m[3] != "") {
+		return fmt.Errorf("byte size %q is not a number or <n><unit>B", n.Value)
+	}
+	num, err := strconv.ParseFloat(m[1], 64)
+	if err != nil {
+		return fmt.Errorf("byte size %q: %w", n.Value, err)
+	}
+	base := 1000.0
+	if m[3] == "i" {
+		base = 1024
+	}
+	pow := map[string]int{"": 0, "k": 1, "m": 2, "g": 3, "t": 4}[strings.ToLower(m[2])]
+	v := num
+	for i := 0; i < pow; i++ {
+		v *= base
+	}
+	*b = ByteSize(int64(v))
+	return nil
+}

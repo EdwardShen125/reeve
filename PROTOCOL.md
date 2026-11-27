@@ -130,7 +130,7 @@ Rules the implementation inherits from RFC 8785:
 - Numbers use the shortest representation that round-trips through an IEEE 754 double: `1.0` becomes `1`, `-0` becomes `0`, `1e21` becomes `1e+21`. Integers above 2^53 are not representable; hashed objects MUST NOT carry them.
 - Strings are UTF-8 with only `"`, `\` and the control characters below 0x20 escaped.
 - No whitespace; arrays keep their order; the input has no duplicate keys (a request body with duplicate keys is `-32602`).
-- Parsing for hashing keeps numbers as written (`json.Number` in Go, never a float detour): a float changes large integers and the hash with them.
+- Parsing for hashing keeps numbers as written (`json.Number` in Go, never a float detour): a float changes large integers and the hash with them. RFC 8785 defines a number as an IEEE 754 double, so an integer beyond 2^53 has no canonical form; an implementation MUST reject it rather than hash a rounded value.
 
 An implementation MUST NOT substitute a language's default serializer for JCS: Go's `encoding/json` sorts map keys by UTF-8 bytes and escapes `<`, `>`, `&`; other stacks differ in other ways. Transmission may use any valid JSON encoding; verification re-parses and canonicalizes, so the two never need to agree byte for byte. An implementation MUST pass the test vectors in Appendix B of RFC 8785.
 

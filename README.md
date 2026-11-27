@@ -4,7 +4,17 @@
 
 Reeve is the device layer for AI agents on machines you own, on any network that already reaches them: a LAN, WireGuard, Tailscale, ZeroTier, Nebula, a VPC subnet. It tells an orchestrating agent what each machine can do and is allowed to do, then runs work there: as a plain command, or as a goal handed to the agent already installed on that machine.
 
-> **Status: pre-code.** The requirements, the design and the wire protocol are written; there is no binary to install yet. [DESIGN.md](DESIGN.md) is the source of truth, [PROTOCOL.md](PROTOCOL.md) specifies the bytes and [ARCHITECTURE.md](ARCHITECTURE.md) the build. The roadmap is at the bottom.
+> **Status: M0 landed, pre-release.** `go build ./cmd/reeve` gives a binary whose `serve` answers `reeve.hello`, `reeve.describe` and `reeve.fleet` with this machine's unsigned card, on macOS, Linux and Windows (CI matrix). Everything after that is still design. [DESIGN.md](DESIGN.md) is the source of truth, [PROTOCOL.md](PROTOCOL.md) specifies the bytes and [ARCHITECTURE.md](ARCHITECTURE.md) the build. The roadmap is at the bottom.
+
+## Build
+
+```sh
+go build ./cmd/reeve   # one binary, no cgo
+./reeve probe          # this machine's card, as JSON
+./reeve serve &        # daemon on :4747; callers on loopback are the owner
+./reeve hello          # reeve.hello over loopback, printed
+make test race lint    # what CI runs
+```
 
 ## The gap
 
@@ -118,7 +128,8 @@ What users may rely on, in every version:
 
 The first deliverable is a demo: an agent running a job on another machine within five minutes of install.
 
-- [ ] Card probe, signing, fleet view (static list, mDNS, Tailscale peers)
+- [x] M0: wire types, JSON-RPC codec, JCS hashing, strict `reeve.yaml`, unsigned card probe, `serve` with `hello` / `describe` / `fleet`, CI on three OSes
+- [ ] Card signing, TTL loop, fleet view (static list, mDNS, Tailscale peers)
 - [ ] exec mode, policy engine, pairing and network identity
 - [ ] MCP face with tool schemas and annotations; one-line registration into Claude Code and Codex
 - [ ] delegate mode: Codex (app server over stdio) and Claude (CLI `stream-json` with an approval bridge, or ACP) adapters

@@ -1,0 +1,97 @@
+package card
+
+import (
+	"testing"
+	"time"
+
+	"github.com/EdwardShen125/reeve/internal/probe"
+	"github.com/EdwardShen125/reeve/internal/wire"
+)
+
+var facts = probe.Facts{
+	Hostname:   "win11-pro",
+	OS:         "windows",
+	Arch:       "amd64",
+	Shell:      "powershell",
+	CPUModel:   "Ryzen 9 7950X",
+	Cores:      16,
+	MemGiB:     64,
+	Toolchains: map[string]string{"dotnet": "9.0.3"},
+	Agents:     []wire.AgentInfo{{Name: "codex", Version: "0.62.0", Auth: "unknown"}},
+	Load1m:     0.12,
+}
+
+func TestBuildProducesUnsignedCard(t *testing.T) {
+	now := time.Unix(0, 0).UTC()
+	c := Build(BuildInput{
+		NodeID:           "ed19:9c1a7f04",
+		Name:             "win11-pro",
+		Facts:            facts,
+		DelegateAllow:    []string{"codex"},
+		TransferMaxBytes: 10 << 30,
+		Now:              now,
+	})
+	if c.Schema != wire.CardSchema || c.NodeID != "ed19:9c1a7f04" || c.Name != "win11-pro" {
+		t.Errorf("identity %+v", c)
+	}
+	if c.OS != "windows" || c.Arch != "amd64" || c.Shell != "powershell" || c.MemGiB != 64 || c.CPU.Model != "Ryzen 9 7950X" || c.CPU.Cores != 16 {
+		t.Errorf("hardware %+v %+v", c.OS, c.CPU)
+	}
+	caps := map[string]wire.Capability{}
+	for _, cap := range c.Capabilities {
+		caps[cap.ID] = cap
+	}
+	if shell := caps["dev.reeve/cap/shell"]; shell.Status != "ok" {
+		t.Errorf("shell %+v", shell)
+	}
+	if dn := caps["dev.reeve/cap/toolchain.dotnet"]; dn.Version != "9.0.3" || dn.Status != "ok" {
+		t.Errorf("dotnet %+v", dn)
+	}
+	if ag := caps["dev.reeve/cap/agent.codex"]; ag.Version != "0.62.0" || ag.Auth != "unknown" || ag.Status != "unknown" {
+		t.Errorf("agent.codex %+v", ag)
+	}
+	if _, ok := caps["dev.reeve/cap/toolchain.go"]; ok {
+		t.Error("a toolchain that was not found got a capability")
+	}
+	if len(c.Toolchains) != 1 || c.Toolchains["dotnet"] != "9.0.3" || len(c.Agents) != 1 || c.Agents[0].Name != "codex" {
+		t.Errorf("toolchains/agents %+v %+v", c.Toolchains, c.Agents)
+	}
+	if c.Presence.State != "unknown" || c.Load.CPU1m != 0.12 || c.Link.Kind != "direct" || c.Link.RTTms == nil || *c.Link.RTTms != 0 {
+		t.Errorf("presence/load/link %+v %+v %+v", c.Presence, c.Load, c.Link)
+	}
+	if !c.Policy.Exec || len(c.Policy.Delegate) != 1 || c.Policy.Delegate[0] != "codex" || c.Policy.TransferMaxBytes != 10<<30 {
+		t.Errorf("policy %+v", c.Policy)
+	}
+	if !c.ProbedAt.Equal(now) || !c.ExpiresAt.Equal(now.Add(wire.CardTTL)) || c.Stale || c.Trimmed || c.Sig != nil {
+		t.Errorf("timing/signature %+v %v %v %v", c.ProbedAt, c.ExpiresAt, c.Stale, c.Sig)
+	}
+	d1, _ := c.Digest()
+	c2 := Build(BuildInput{NodeID: "ed19:9c1a7f04", Name: "win11-pro", Facts: facts, DelegateAllow: []string{"codex"}, TransferMaxBytes: 10 << 30, Now: now})
+	if d2, _ := c2.Digest(); d2 != d1 {
+		t.Fatal("digest is not deterministic")
+	}
+}
+
+func TestBuildDefaultsDelegateToInstalledAgents(t *testing.T) {
+	f := facts
+	f.Agents = append(append([]wire.AgentInfo(nil), facts.Agents...), wire.AgentInfo{Name: "claude", Version: "2.1.296", Auth: "unknown"})
+	c := Build(BuildInput{NodeID: "ed19:x", Name: "m", Facts: f, TransferMaxBytes: 1, Now: time.Unix(0, 0).UTC()})
+	if len(c.Policy.Delegate) != 2 || c.Policy.Delegate[0] != "codex" || c.Policy.Delegate[1] != "claude" {
+		t.Fatalf("delegate %+v", c.Policy.Delegate)
+	}
+}
+
+func TestBuildMarksExpiredAgentsDegraded(t *testing.T) {
+	f := facts
+	f.Agents = []wire.AgentInfo{{Name: "claude", Version: "2.1.296", Auth: "expired"}}
+	c := Build(BuildInput{NodeID: "ed19:x", Name: "m", Facts: f, TransferMaxBytes: 1, Now: time.Unix(0, 0).UTC()})
+	for _, cap := range c.Capabilities {
+		if cap.ID == "dev.reeve/cap/agent.claude" {
+			if cap.Status != "degraded" || cap.Auth != "expired" {
+				t.Fatalf("got %+v", cap)
+			}
+			return
+		}
+	}
+	t.Fatal("no agent capability")
+}
