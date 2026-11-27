@@ -59,7 +59,8 @@ func TestHelperProcess(t *testing.T) {
 		wd, _ := os.Getwd()
 		fmt.Fprintln(os.Stdout, wd)
 	case "env":
-		fmt.Fprintln(os.Stdout, os.Getenv("REEVE_TEST_X")+"|"+os.Getenv("HOME")+os.Getenv("USERPROFILE"))
+		home, _ := os.UserHomeDir()
+		fmt.Fprintln(os.Stdout, os.Getenv("REEVE_TEST_X")+"|"+home)
 	}
 	os.Exit(0)
 }

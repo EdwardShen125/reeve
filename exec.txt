@@ -1,0 +1,6 @@
+plan p-14e5b0f18a6f  go version
+  in home://
+▸ submitted
+▸ working
+go version go1.26.9 darwin/arm64
+job j-afc80d3d2d3e  completed  exit 0  7ms

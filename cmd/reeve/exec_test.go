@@ -134,7 +134,9 @@ func TestExecRunsACommandThroughTheDaemon(t *testing.T) {
 
 // A command the policy denies never becomes a job; the verb names the rule.
 func TestExecDeniedByPolicyNamesTheRule(t *testing.T) {
-	home := startExecDaemon(t, allowPolicy("on-risk"))
+	// No helper path in this policy: a Windows path's backslashes are YAML
+	// escapes inside a double-quoted scalar, and this test needs no helper.
+	home := startExecDaemon(t, "node: { name: testbox }\npolicy:\n  repos: { allow: [home://] }\n  commands: { allow: [\"echo *\"] }\n")
 	// Outside every allowed root: an absolute directory, not under home://.
 	outside := t.TempDir()
 	out, err := runRoot(t, "exec", "--home", home, "--cwd", outside, "--", "go test ./...")

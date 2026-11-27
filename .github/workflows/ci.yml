@@ -30,10 +30,11 @@ jobs:
           if [[ "$RUNNER_OS" == "Windows" ]]; then go test ./...; else go test -race ./...; fi
       - name: build
         run: go build -o reeve-bin ./cmd/reeve
-      - name: hello over the control endpoint (M2.1 done-when)
+      - name: hello over the control endpoint, exec through the gates (M2.1 + M2.4 done-when)
         shell: bash
         run: |
-          mkdir -p "$RUNNER_TEMP/reeve-home"
+          mkdir -p "$RUNNER_TEMP/reeve-home/config"
+          printf 'policy:\n  repos: { allow: [home://] }\n  commands: { allow: ["go version*"] }\n' > "$RUNNER_TEMP/reeve-home/config/reeve.yaml"
           ./reeve-bin serve --home "$RUNNER_TEMP/reeve-home" --listen 127.0.0.1:4747 &
           for i in $(seq 1 50); do
             ./reeve-bin hello --home "$RUNNER_TEMP/reeve-home" > hello.json 2>/dev/null && break
@@ -45,6 +46,13 @@ jobs:
           # A loopback caller on the network face is a stranger: the trimmed card.
           curl -sS http://127.0.0.1:4747/v1/card | tee card.json
           grep -q '"trimmed":true' card.json
+          # (M2.4 done-when) A pre-approved command runs through the gates as a
+          # real process: a process group on unix, a job object on Windows.
+          ./reeve-bin exec --home "$RUNNER_TEMP/reeve-home" --cwd home:// --timeoutSec 60 -- 'go version' < /dev/null | tee exec.txt
+          grep -q 'go version go' exec.txt && grep -q 'exit 0' exec.txt
+          ./reeve-bin jobs --home "$RUNNER_TEMP/reeve-home" completed | grep -q 'completed'
+          ./reeve-bin audit verify --home "$RUNNER_TEMP/reeve-home" | tee audit.txt
+          grep -q 'chain intact' audit.txt
 
   lint:
     runs-on: ubuntu-latest
