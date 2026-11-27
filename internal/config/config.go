@@ -1,6 +1,12 @@
 // Package config loads reeve.yaml strictly: an unknown key is an error, not a
 // silently ignored wish. It also resolves the data root (~/reeve, REEVE_HOME
 // override).
+//
+// Pairing (PROTOCOL section 8.8) has two keys here. owner.nodes lists the
+// node ids (ed19:<16 hex>) that are owners of this machine besides the
+// local control socket: a pairing with one of them is an owner whatever
+// the approval said. policy.pairing.pendingTTL is how long a pairing
+// request waits for the owner before it expires (1h; below 1m is an error).
 package config
 
 import (
@@ -14,6 +20,7 @@ import (
 	"regexp"
 	"strconv"
 	"strings"
+	"time"
 
 	"go.yaml.in/yaml/v3"
 )
@@ -108,6 +115,14 @@ type Policy struct {
 	Transfer          Transfer  `yaml:"transfer"`
 	Resources         Resources `yaml:"resources"`
 	Configure         string    `yaml:"configure"`
+	Pairing           Pairing   `yaml:"pairing"`
+}
+
+// Pairing is the pairing policy.
+type Pairing struct {
+	// PendingTTL is how long a pairing request waits for the owner before
+	// it expires (PROTOCOL section 15: 1h, policy-overridable).
+	PendingTTL Duration `yaml:"pendingTTL"`
 }
 
 // Repos is the repository allow list (globs under home://).
@@ -190,6 +205,7 @@ func Default() *Config {
 			ExecApproval:      ExecApprovalOnRisk,
 			Transfer:          Transfer{MaxBytes: 10 << 30, ConfirmBytes: 50 << 20, SecretScan: true},
 			Configure:         ConfigureApproval,
+			Pairing:           Pairing{PendingTTL: DefaultPendingTTL},
 		},
 	}
 }
@@ -315,7 +331,43 @@ func (c *Config) Validate() error {
 	if p.Transfer.MaxBytes <= 0 || p.Transfer.ConfirmBytes < 0 {
 		return errors.New("config: policy.transfer.maxBytes must be positive and confirmBytes non-negative")
 	}
+	for _, n := range c.Owner.Nodes {
+		if !nodeIDRe.MatchString(n) {
+			return fmt.Errorf("config: owner.nodes: %q is not a node id (ed19: plus 16 hex digits)", n)
+		}
+	}
+	if p.Pairing.PendingTTL < MinPendingTTL {
+		return fmt.Errorf("config: policy.pairing.pendingTTL must be at least %s, got %s", time.Duration(MinPendingTTL), time.Duration(p.Pairing.PendingTTL))
+	}
 	return one("policy.configure", p.Configure, ConfigureOwner, ConfigureApproval)
+}
+
+// Pending pairing expiry: the default and the floor (PROTOCOL section 15).
+const (
+	DefaultPendingTTL = Duration(time.Hour)
+	MinPendingTTL     = Duration(time.Minute)
+)
+
+// nodeIDRe is an ed19 node id: the prefix and the first 8 bytes in hex.
+var nodeIDRe = regexp.MustCompile(`^ed19:[0-9a-f]{16}$`)
+
+// Duration is a time.Duration that also parses from YAML: a Go duration
+// string with a unit (1h, 90s, 1h30m). A bare number is refused, since
+// "3600" would be read as nanoseconds by time.ParseDuration and as seconds
+// by everyone else.
+type Duration time.Duration
+
+// UnmarshalYAML implements yaml.Unmarshaler.
+func (d *Duration) UnmarshalYAML(n *yaml.Node) error {
+	v, err := time.ParseDuration(strings.TrimSpace(n.Value))
+	if err != nil || n.Tag != "!!str" {
+		return fmt.Errorf("config: duration %q: write it with a unit, e.g. 1h, 30m, 90s", n.Value)
+	}
+	if v <= 0 {
+		return fmt.Errorf("config: duration %q must be positive", n.Value)
+	}
+	*d = Duration(v)
+	return nil
 }
 
 // ByteSize is a byte count that also parses 10GiB / 50MiB / 1.5GB.

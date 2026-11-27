@@ -103,15 +103,24 @@ func EnsureNodeKey(home string) (ed25519.PrivateKey, error) {
 // see a short or empty file: that is waited for, briefly. A file that stays
 // unparsable is reported as what it then is, a damaged key.
 func readPublishedKey(path string) (ed25519.PrivateKey, error) {
+	return readPublished(path, readNodeKey)
+}
+
+// readPublished is the key at path after this process published one. On
+// the O_EXCL fallback the winner's copy is not atomic, so a starter that
+// lost the race may read the file while the winner is still writing it and
+// see a short or empty file: that is waited for, briefly. A file that stays
+// unparsable is reported as what it then is, a damaged key.
+func readPublished[T any](path string, read func(string) (T, error)) (T, error) {
+	var zero, v T
 	var err error
 	for range 50 {
-		var key ed25519.PrivateKey
-		if key, err = readNodeKey(path); err == nil {
-			return key, nil
+		if v, err = read(path); err == nil {
+			return v, nil
 		}
 		time.Sleep(10 * time.Millisecond)
 	}
-	return nil, err
+	return zero, err
 }
 
 // readNodeKey is the key at path. A file that is not an ed25519 private key

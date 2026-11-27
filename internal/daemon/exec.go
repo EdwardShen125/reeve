@@ -117,19 +117,40 @@ func withinBudget(evs []wire.Event, limit int) []wire.Event {
 	return kept
 }
 
-// ownersOnly reports whether the method is on the owner's surface only: a
-// paired peer may read jobs, never run a plan or approve one.
+// ownersOnly reports whether the method is on the owner's surface only:
+// approvals, the pairing administration (pending.*, revoke) are never a
+// peer's, whatever its pairing granted (PROTOCOL section 7). exec.* is not
+// here: a paired node may call it when its surfaces include exec, which
+// handleJobMethod checks before the dispatch and the policy's surface gate
+// decides again.
 func ownersOnly(method string) bool {
-	return strings.HasPrefix(method, "reeve.exec.") || strings.HasPrefix(method, "reeve.approvals.")
+	return strings.HasPrefix(method, "reeve.approvals.") || ownerPairMethod(method)
 }
 
-// handleJobMethod serves exec.* , jobs.* and approvals.*. The caller has
-// already resolved the principal.
+// surfaceForMethod is the surface a method needs from a paired principal:
+// exec for exec.*, none for the rest (jobs.* are readable by every paired
+// principal).
+func surfaceForMethod(method string) string {
+	if strings.HasPrefix(method, "reeve.exec.") {
+		return policy.SurfaceExec
+	}
+	return ""
+}
+
+// handleJobMethod serves exec.*, jobs.*, approvals.* and the owner's
+// pairing methods (pending.*, revoke). The caller has already resolved
+// the principal.
 func (s *Server) handleJobMethod(ctx context.Context, req *wire.Request, principal wire.Principal) (any, *wire.Error) {
-	// exec.* and approvals.* are the owner's surface (PROTOCOL section 3);
-	// the check is before any dispatch, so nothing is stored for a peer.
+	// approvals.* and the pairing administration are the owner's surface
+	// (PROTOCOL section 3); the check is before any dispatch, so nothing
+	// is stored for a peer.
 	if ownersOnly(req.Method) && !principal.Owner {
 		return nil, wire.Errf(wire.CodePolicyDenied, "surface.exec", "exec and approvals are the owner's surface")
+	}
+	// exec.* passes for the owner or for a principal whose pairing granted
+	// the exec surface; the policy's gate 2 decides the same again per plan.
+	if surf := surfaceForMethod(req.Method); surf != "" && !principal.Owner && !slices.Contains(principal.Surfaces, surf) {
+		return nil, wire.Errf(wire.CodePolicyDenied, "surface.exec", "%s is not a surface granted to %s", surf, principal.Subject)
 	}
 	switch req.Method {
 	case "reeve.exec.prepare":
@@ -233,6 +254,16 @@ func (s *Server) handleJobMethod(ctx context.Context, req *wire.Request, princip
 			return nil, e
 		}
 		return s.approvalDecide(principal, p.JobID, p.RequestID, p.Outcome)
+	case "reeve.pending.list":
+		return s.pendingList()
+	case "reeve.pending.approve":
+		return s.pendingApprove(principal, req)
+	case "reeve.pending.deny":
+		return s.pendingDeny(principal, req)
+	case "reeve.pairings":
+		return s.pairingsList()
+	case "reeve.revoke":
+		return s.revoke(principal, req)
 	}
 	return nil, wire.Errf(wire.CodeMethodNotFound, "method_not_found", "method %q not found", req.Method)
 }

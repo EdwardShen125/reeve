@@ -1,13 +1,16 @@
 // Package rpcclient is the internal RPC client the one-shot verbs and the
 // proxy use: JSON-RPC 2.0 and GET over the same HTTP face a daemon serves on
 // the control endpoint (unix socket, named pipe) or on the network (http,
-// https). It never speaks MCP and never carries a credential: that is M2's
-// pairing.
+// https). It never speaks MCP. A client built for the control endpoint
+// carries no credential and never signs; a client built with Credentials
+// signs every request with the node key and carries the pairing token
+// (PROTOCOL sections 3 and 8.8).
 package rpcclient
 
 import (
 	"bytes"
 	"context"
+	"crypto/ed25519"
 	"encoding/json"
 	"fmt"
 	"io"
@@ -17,12 +20,23 @@ import (
 	"time"
 
 	"github.com/EdwardShen125/reeve/internal/control"
+	"github.com/EdwardShen125/reeve/internal/pairing"
 	"github.com/EdwardShen125/reeve/internal/wire"
 )
 
 // DefaultTimeout bounds one call: a daemon answers hello, describe and fleet
 // in milliseconds; a job verb will set its own.
 const DefaultTimeout = 10 * time.Second
+
+// Credentials are what a paired client presents on every call: the bearer
+// token the server sealed to this node's enc key, and the node's ed25519
+// key, which signs the request (PROTOCOL section 3). A key without a token
+// signs but carries no Authorization header: that is a pairing request or
+// poll, which are signed and tokenless.
+type Credentials struct {
+	Token string
+	Key   ed25519.PrivateKey
+}
 
 // DialError is a transport failure: nothing answered. It is distinct from a
 // daemon's error answer (a *wire.Error), so a verb can tell "no daemon" from
@@ -41,32 +55,53 @@ type Client struct {
 	target string
 	base   string
 	http   *http.Client
+	creds  Credentials
+	has    bool
+	now    func() time.Time
 }
 
 // New parses a target: unix:///abs/path (a control socket), pipe:<name> (a
 // Windows named pipe) or http(s)://host:port. Anything else is refused here,
-// before a request is built around it.
-func New(target string) (*Client, error) {
+// before a request is built around it. At most one Credentials may be
+// given: with one, every request is signed and carries the token.
+func New(target string, creds ...Credentials) (*Client, error) {
+	if len(creds) > 1 {
+		return nil, fmt.Errorf("rpcclient: %q: at most one credential", target)
+	}
+	c := &Client{target: target, now: time.Now}
+	if len(creds) == 1 {
+		if len(creds[0].Key) != 0 && len(creds[0].Key) != ed25519.PrivateKeySize {
+			return nil, fmt.Errorf("rpcclient: %q: the signing key is %d bytes, want %d", target, len(creds[0].Key), ed25519.PrivateKeySize)
+		}
+		c.creds, c.has = creds[0], true
+	}
 	switch {
 	case strings.HasPrefix(target, "unix://"):
 		path := strings.TrimPrefix(target, "unix://")
 		if !strings.HasPrefix(path, "/") {
 			return nil, fmt.Errorf("rpcclient: %q: a unix socket path is absolute", target)
 		}
-		return &Client{target: target, base: "http://reeve", http: over(func(ctx context.Context) (net.Conn, error) {
+		c.base = "http://reeve"
+		c.http = over(func(ctx context.Context) (net.Conn, error) {
 			var d net.Dialer
 			return d.DialContext(ctx, "unix", path)
-		})}, nil
+		})
+		return c, nil
 	case strings.HasPrefix(target, "pipe:"):
 		name := strings.TrimPrefix(target, "pipe:")
 		if name == "" {
 			return nil, fmt.Errorf("rpcclient: %q: the pipe has no name", target)
 		}
-		return &Client{target: target, base: "http://reeve", http: over(func(ctx context.Context) (net.Conn, error) {
+		c.base = "http://reeve"
+		c.http = over(func(ctx context.Context) (net.Conn, error) {
 			return dialPipe(ctx, name)
-		})}, nil
+		})
+		return c, nil
 	case strings.HasPrefix(target, "http://"), strings.HasPrefix(target, "https://"):
-		return &Client{target: strings.TrimRight(target, "/"), base: strings.TrimRight(target, "/"), http: &http.Client{Timeout: DefaultTimeout}}, nil
+		c.target = strings.TrimRight(target, "/")
+		c.base = c.target
+		c.http = &http.Client{Timeout: DefaultTimeout}
+		return c, nil
 	}
 	return nil, fmt.Errorf("rpcclient: %q: want unix:///path, pipe:<name> or http(s)://host:port", target)
 }
@@ -102,7 +137,7 @@ func (c *Client) Call(ctx context.Context, method string, params, out any) error
 	if err != nil {
 		return err
 	}
-	resp, err := c.do(ctx, http.MethodPost, "/v1/rpc", bytes.NewReader(body))
+	resp, err := c.do(ctx, http.MethodPost, "/v1/rpc", body)
 	if err != nil {
 		return err
 	}
@@ -167,14 +202,29 @@ func readAnswer(r io.Reader) ([]byte, error) {
 }
 
 // do sends one request and refuses an answer that does not carry the
-// protocol version header: whatever answered is not a reeve daemon.
-func (c *Client) do(ctx context.Context, method, path string, body io.Reader) (*http.Response, error) {
-	req, err := http.NewRequestWithContext(ctx, method, c.base+path, body)
+// protocol version header: whatever answered is not a reeve daemon. A
+// client with credentials signs the request with the node key (RFC 9421
+// over the body, a fresh nonce per call) and, when it holds a token,
+// carries it as the bearer.
+func (c *Client) do(ctx context.Context, method, path string, body []byte) (*http.Response, error) {
+	var reader io.Reader
+	if body != nil {
+		reader = bytes.NewReader(body)
+	}
+	req, err := http.NewRequestWithContext(ctx, method, c.base+path, reader)
 	if err != nil {
 		return nil, err
 	}
 	req.Header.Set("Content-Type", "application/json")
 	req.Header.Set("Reeve-Protocol-Version", wire.ProtocolVersion)
+	if c.has && c.creds.Key != nil {
+		if c.creds.Token != "" {
+			req.Header.Set("Authorization", "Bearer "+c.creds.Token)
+		}
+		if err := pairing.Sign(req, body, c.creds.Key, c.now()); err != nil {
+			return nil, fmt.Errorf("rpcclient: %s: sign: %w", c.target, err)
+		}
+	}
 	resp, err := c.http.Do(req)
 	if err != nil {
 		return nil, &DialError{Target: c.target, Err: err}

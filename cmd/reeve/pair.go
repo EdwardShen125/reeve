@@ -1,0 +1,290 @@
+package main
+
+import (
+	"crypto/ed25519"
+	"encoding/base64"
+	"errors"
+	"fmt"
+	"strings"
+	"time"
+
+	"github.com/spf13/cobra"
+
+	"github.com/EdwardShen125/reeve/internal/identity"
+	"github.com/EdwardShen125/reeve/internal/pairing"
+	"github.com/EdwardShen125/reeve/internal/rpcclient"
+	"github.com/EdwardShen125/reeve/internal/wire"
+)
+
+// pairPollResult mirrors reeve.pair.poll's result once approved.
+type pairPollResult struct {
+	Token    string   `json:"token"`
+	Surfaces []string `json:"surfaces"`
+}
+
+// pollInterval is how often `reeve pair request` asks for a decision.
+const pollInterval = time.Second
+
+func init() {
+	extraCommands = append(extraCommands, newPairCmd)
+}
+
+// `reeve pair request` asks a target to pair with this machine: it signs
+// the request with the local node key, prints the pairing id and the
+// approve command to run on the target, then polls until the owner decides.
+// On delivery it opens the seal with the local enc key and stores the
+// credential under identity/pairings.json. Ctrl-C leaves the request
+// pending on the target; `reeve pair poll` collects it later.
+func newPairCmd() *cobra.Command {
+	cmd := &cobra.Command{
+		Use:   "pair",
+		Short: "Pair this machine with another reeve node",
+		Args:  cobra.NoArgs,
+	}
+	cmd.AddCommand(newPairRequestCmd(), newPairPollCmd())
+	return cmd
+}
+
+// pairKeys is what a pair verb needs from the data root: the node key that
+// signs and the enc key pair the token is sealed to.
+type pairKeys struct {
+	nodeID string
+	sign   ed25519.PrivateKey
+	enc    []byte
+	encPub []byte
+}
+
+func loadPairKeys(root string) (pairKeys, error) {
+	sign, err := identity.EnsureNodeKey(root)
+	if err != nil {
+		return pairKeys{}, err
+	}
+	enc, encPub, err := identity.EnsureEncKey(root)
+	if err != nil {
+		return pairKeys{}, err
+	}
+	return pairKeys{nodeID: identity.NodeID(sign.Public()), sign: sign, enc: enc, encPub: encPub}, nil
+}
+
+func newPairRequestCmd() *cobra.Command {
+	var home, to, name string
+	var surfaces []string
+	var noWait bool
+	cmd := &cobra.Command{
+		Use:   "request --to <url> --surface exec[,transfer]",
+		Short: "Ask a target to pair with this machine and wait for the owner's decision",
+		Long: "Ask a target to pair with this machine: the request is signed with the local node key,\n" +
+			"the owner approves it on the target with the command printed here, and the sealed\n" +
+			"token is collected and stored under identity/pairings.json (0600; the OS keychain\n" +
+			"replaces that file in M5). Ctrl-C leaves the request pending; `reeve pair poll`\n" +
+			"collects the token later.",
+		Args: cobra.NoArgs,
+		RunE: func(cmd *cobra.Command, _ []string) error {
+			if to == "" {
+				return errors.New("give --to, the target's http(s) URL")
+			}
+			surfs, err := parseSurfaces(surfaces)
+			if err != nil {
+				return err
+			}
+			root, err := dataRoot(home)
+			if err != nil {
+				return err
+			}
+			keys, err := loadPairKeys(root)
+			if err != nil {
+				return err
+			}
+			// Signed with the node key, no token: there is no pairing yet.
+			c, err := rpcclient.New(to, rpcclient.Credentials{Key: keys.sign})
+			if err != nil {
+				return err
+			}
+			clientInfo := map[string]string{}
+			if name != "" {
+				clientInfo["name"] = name
+			}
+			err = c.Call(cmd.Context(), "reeve.pair.request", map[string]any{
+				"nodeId":        keys.nodeID,
+				"signingKey":    base64.StdEncoding.EncodeToString(keys.sign.Public().(ed25519.PublicKey)),
+				"encryptionKey": base64.StdEncoding.EncodeToString(keys.encPub),
+				"surfaces":      surfs,
+				"clientInfo":    clientInfo,
+			}, nil)
+			var we *wire.Error
+			if !errors.As(err, &we) || we.Code != wire.CodePrincipalUnknown || !we.Data.Pending || we.Data.PairingID == "" {
+				return fmt.Errorf("the target did not record the request: %w", err)
+			}
+			id := we.Data.PairingID
+			out := cmd.OutOrStdout()
+			fmt.Fprintf(out, "pairing request %s pending on %s (this node %s)\n", id, to, keys.nodeID)
+			fmt.Fprintf(out, "on the target, run:\n\n  %s\n\n", approveCommand(id, surfs, home))
+			if noWait {
+				fmt.Fprintf(out, "collect the token later: reeve pair poll --to %s --pairing %s%s\n", to, id, homeFlag(home))
+				return nil
+			}
+			return awaitPairing(cmd, c, keys, root, to, id)
+		},
+	}
+	f := cmd.Flags()
+	f.StringVar(&to, "to", "", "the target's http(s) URL")
+	f.StringSliceVar(&surfaces, "surface", []string{"exec"}, "surfaces to ask for (exec, delegate, transfer)")
+	f.StringVar(&home, "home", "", "data root for the node key and the credential (default $REEVE_HOME or ~/reeve)")
+	f.StringVar(&name, "name", "", "what the target's owner sees as this machine's name (clientInfo.name)")
+	f.BoolVar(&noWait, "no-wait", false, "print the request and return; collect it later with `reeve pair poll`")
+	_ = cmd.MarkFlagRequired("to")
+	return cmd
+}
+
+// dataRoot is the --home flag, else the default data root.
+func dataRoot(home string) (string, error) {
+	if home != "" {
+		return home, nil
+	}
+	return configHome()
+}
+
+// awaitPairing polls until the owner decides, then stores the credential.
+// A canceled context (Ctrl-C) leaves the request pending on the target.
+func awaitPairing(cmd *cobra.Command, c *rpcclient.Client, keys pairKeys, root, to, id string) error {
+	out := cmd.OutOrStdout()
+	fmt.Fprintln(out, "waiting for the owner to decide (Ctrl-C leaves the request pending)...")
+	for {
+		var r pairPollResult
+		err := c.Call(cmd.Context(), "reeve.pair.poll", map[string]any{"pairingId": id}, &r)
+		var we *wire.Error
+		switch {
+		case err == nil:
+			return storeDelivered(cmd, c, keys, root, to, r)
+		case errors.As(err, &we) && we.Data.Denied:
+			return fmt.Errorf("the owner denied pairing request %s", id)
+		case errors.As(err, &we) && we.Data.Pending:
+			select {
+			case <-cmd.Context().Done():
+				return fmt.Errorf("interrupted; request %s stays pending on %s, collect it with: reeve pair poll --to %s --pairing %s%s", id, to, to, id, homeFlag(root))
+			case <-time.After(pollInterval):
+			}
+		case errors.As(err, &we) && we.Code == wire.CodePrincipalUnknown:
+			return fmt.Errorf("pairing request %s is no longer pending on %s (it expired or the daemon restarted); request again", id, to)
+		default:
+			return explain(err, "")
+		}
+	}
+}
+
+// storeDelivered opens the seal with the local enc key and writes the
+// credential under identity/pairings.json, keyed by the server's node id.
+func storeDelivered(cmd *cobra.Command, c *rpcclient.Client, keys pairKeys, root, to string, r pairPollResult) error {
+	blob, err := base64.RawURLEncoding.DecodeString(r.Token)
+	if err != nil {
+		return fmt.Errorf("the sealed token is not base64url: %w", err)
+	}
+	token, err := pairing.Open(keys.enc, blob)
+	if err != nil {
+		return fmt.Errorf("the sealed token does not open with this machine's enc key: %w", err)
+	}
+	// The server's node id and name come from its card. The GET is signed
+	// but carries no token, so the stranger's trimmed card is what comes
+	// back, and that has both.
+	var card wire.Card
+	if err := c.Get(cmd.Context(), "/v1/card", &card); err != nil {
+		return err
+	}
+	if card.NodeID == "" {
+		return errors.New("the target's card names no node id")
+	}
+	pairings, err := identity.ReadPairings(root)
+	if err != nil {
+		return err
+	}
+	pairings[card.NodeID] = identity.Pairing{URL: to, Token: string(token), Name: card.Name, Surfaces: r.Surfaces, PairedAt: time.Now().UTC()}
+	if err := identity.WritePairings(root, pairings); err != nil {
+		return err
+	}
+	out := cmd.OutOrStdout()
+	fmt.Fprintf(out, "paired with %s (%s)  surfaces: %s\n", card.Name, card.NodeID, strings.Join(r.Surfaces, ", "))
+	fmt.Fprintf(out, "credential stored in %s\n", identity.PairingsPath(root))
+	return nil
+}
+
+// `reeve pair poll --to <url> --pairing <id>` collects a decision made
+// after the request: the token once approved, the refusal once denied.
+func newPairPollCmd() *cobra.Command {
+	var home, to, pairingID string
+	cmd := &cobra.Command{
+		Use:   "poll --to <url> --pairing <id>",
+		Short: "Collect a pairing token for a request made earlier",
+		Args:  cobra.NoArgs,
+		RunE: func(cmd *cobra.Command, _ []string) error {
+			if to == "" || pairingID == "" {
+				return errors.New("give --to, the target's URL, and --pairing, the pairing id")
+			}
+			root, err := dataRoot(home)
+			if err != nil {
+				return err
+			}
+			keys, err := loadPairKeys(root)
+			if err != nil {
+				return err
+			}
+			c, err := rpcclient.New(to, rpcclient.Credentials{Key: keys.sign})
+			if err != nil {
+				return err
+			}
+			var r pairPollResult
+			err = c.Call(cmd.Context(), "reeve.pair.poll", map[string]any{"pairingId": pairingID}, &r)
+			var we *wire.Error
+			switch {
+			case err == nil:
+				return storeDelivered(cmd, c, keys, root, to, r)
+			case errors.As(err, &we) && we.Data.Denied:
+				return fmt.Errorf("the owner denied pairing request %s", pairingID)
+			case errors.As(err, &we) && we.Data.Pending:
+				fmt.Fprintf(cmd.OutOrStdout(), "pairing request %s is still pending on %s\n", pairingID, to)
+				return nil
+			}
+			return explain(err, "")
+		},
+	}
+	f := cmd.Flags()
+	f.StringVar(&to, "to", "", "the target's http(s) URL")
+	f.StringVar(&pairingID, "pairing", "", "the pairing id `reeve pair request` printed")
+	f.StringVar(&home, "home", "", "data root for the node key and the credential (default $REEVE_HOME or ~/reeve)")
+	_ = cmd.MarkFlagRequired("to")
+	_ = cmd.MarkFlagRequired("pairing")
+	return cmd
+}
+
+// parseSurfaces reads --surface exec,transfer and refuses what is not one.
+func parseSurfaces(flag []string) ([]string, error) {
+	var out []string
+	for _, item := range flag {
+		for _, s := range strings.Split(item, ",") {
+			s = strings.TrimSpace(s)
+			if s == "" {
+				continue
+			}
+			if !pairing.ValidSurface(s) {
+				return nil, fmt.Errorf("--surface: %q is not a surface (exec, delegate, transfer)", s)
+			}
+			out = append(out, s)
+		}
+	}
+	if len(out) == 0 {
+		return nil, errors.New("--surface: name at least one of exec, delegate, transfer")
+	}
+	return out, nil
+}
+
+// approveCommand is the exact command the owner runs on the target.
+func approveCommand(id string, surfaces []string, home string) string {
+	return fmt.Sprintf("reeve pending approve %s --surface %s%s", id, strings.Join(surfaces, ","), homeFlag(home))
+}
+
+// homeFlag is " --home <home>" when a data root was given explicitly.
+func homeFlag(home string) string {
+	if home == "" {
+		return ""
+	}
+	return " --home " + home
+}

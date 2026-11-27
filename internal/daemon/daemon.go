@@ -7,6 +7,7 @@
 package daemon
 
 import (
+	"bytes"
 	"context"
 	"crypto/ed25519"
 	"encoding/json"
@@ -39,8 +40,9 @@ const DefaultRefreshInterval = wire.CardTTL / 3
 type Options struct {
 	Config *config.Config
 	// Resolver maps a request on the network listener to a principal. Nil
-	// resolves nobody: until pairing and network identity land, a network
-	// caller is a stranger. The control endpoint never goes through it.
+	// resolves nobody. With a job store, New appends the pairing resolver
+	// (PROTOCOL section 8.8) as the chain's last step. The control
+	// endpoint never goes through it.
 	Resolver identity.Resolver
 	// Key signs every card the server serves; nil serves unsigned cards.
 	Key ed25519.PrivateKey
@@ -92,6 +94,9 @@ type Server struct {
 	// mcpHandler serves the MCP face (PROTOCOL section 12) stateless on
 	// POST /v1/rpc for the requests that carry the Mcp-Method header.
 	mcpHandler http.Handler
+	// pair is the pairing machinery (PROTOCOL section 8.8); nil without a
+	// job store, since the pairings live in it.
+	pair *pairState
 }
 
 type wellKnown struct {
@@ -128,12 +133,21 @@ func New(opt Options) *Server {
 		if opt.ApprovalWindow <= 0 {
 			opt.ApprovalWindow = time.Duration(opt.Config.Policy.ApprovalWindowSec) * time.Second
 		}
+		// The pairing methods go with the store, which holds the pairings;
+		// "pairing" is advertised as a capability with them.
 		opt.Methods = withMethods(opt.Methods, execMethods...)
+		opt.Methods = withMethods(opt.Methods, pairMethods...)
 	}
 	// The face is always mounted, so it is always advertised; an existing
 	// capability id is kept as it is.
 	opt.Capabilities = withMethods(opt.Capabilities, mcpface.Capability)
+	if opt.Jobs != nil {
+		opt.Capabilities = withMethods(opt.Capabilities, pairingCapability)
+	}
 	s := &Server{opt: opt, log: opt.Log, mux: http.NewServeMux()}
+	if opt.Jobs != nil {
+		s.wirePairing()
+	}
 	s.SetCard(opt.Card)
 	// The MCP face is always mounted: describe and place need no job store,
 	// and the tools that do answer method_not_found without one.
@@ -313,9 +327,21 @@ func (s *Server) handleRPC(w http.ResponseWriter, r *http.Request) {
 		s.writeError(w, status, wire.NullID, rpcErr)
 		return
 	}
+	// The bytes go back on the request before the principal is resolved:
+	// the pairing resolver reads the body to verify Content-Digest, and
+	// restores it the same way for the MCP face, which resolves before
+	// the SDK reads.
+	r.Body = io.NopCloser(bytes.NewReader(body))
 	req, rpcErr := wire.DecodeRequest(body)
 	if rpcErr != nil {
 		s.writeError(w, http.StatusOK, wire.NullID, rpcErr)
+		return
+	}
+	// reeve.pair.request and reeve.pair.poll are answered before any
+	// principal is resolved: the caller is by definition not paired yet,
+	// and the signature inside the request is what the method verifies.
+	if anonymousPairMethod(req.Method) {
+		s.servePairMethod(w, r, req, body)
 		return
 	}
 	principal, ok, err := s.principal(r)
@@ -324,7 +350,7 @@ func (s *Server) handleRPC(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if !ok {
-		s.writeError(w, http.StatusOK, req.ID, wire.NewError(wire.CodePrincipalUnknown, "principal_unknown", "no identity for "+r.RemoteAddr))
+		s.writeError(w, http.StatusOK, req.ID, s.principalUnknown(r))
 		return
 	}
 	var result any
