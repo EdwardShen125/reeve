@@ -38,6 +38,7 @@ Non-goals:
 - Model or cost routing. Which model is cheap enough for a task is the orchestrator's or a gateway's call; reeve answers which machine, which agent, which profile, allowed or not.
 - Silent agent upgrades. An upgrade changes behavior under a running job; it goes through an approval.
 - Holding vendor login tokens. OAuth logins stay with the vendor's own flow on the device; provider API keys the owner hands to reeve are a different thing and live in the target's keychain (FR10).
+- An approval page or notification channel of reeve's own. Approvals reach the human through the orchestrator's existing UI, its phone app included; when the human may be away, the approval window is the lever.
 
 ## 3. Core idea: knowledge lives where it executes
 
@@ -68,7 +69,7 @@ The orchestrator routes on facts only. Once work is delegated, the remote agent 
 |---|---|---|
 | S1 | Claude Code on a Mac runs `dotnet test` on a Windows box | A |
 | S2 | Claude Code on a Mac has Codex on the Windows box make the tests pass | B |
-| S3 | The remote agent hits a permission; the human behind the orchestrator approves from the terminal or a phone | B |
+| S3 | The remote agent hits a permission; the human behind the orchestrator approves in the orchestrator's own prompt, from the terminal or its phone app | B |
 | S4 | A human is heavily using the target; the job is refused or throttled | A/B |
 | S5 | Pick the target by agent quota or load (which Codex subscription is idle) | placement |
 | S6 | Two machines on a plain LAN, no overlay: pair once, then S1 | A |
@@ -186,7 +187,7 @@ Four surfaces:
 |---|---|---|
 | Orchestrator | MCP tools | calls with intent, receives structured results and events |
 | Device owner (once per machine) | CLI: `probe`, `policy edit`, `serve`, `pending`, `doctor`, `setup`, `agent use` | make the card, set policy, run the daemon, approve first-time callers, keep agents installed, logged in and on the right profile |
-| Approver (maybe on a phone) | the orchestrator's native permission prompt, or a network-only page | allow or deny |
+| Approver | the orchestrator's own permission prompt; its phone app when the human is away | allow or deny |
 | Scripts and humans | CLI: `exec`, `run`, `jobs` | use it without an agent |
 
 Walkthrough, mode B:
@@ -234,7 +235,7 @@ Four gates, modeled on the OpenClaw node design:
 
 A plan is prepared before approval. Once approved, the stored plan is what runs; any caller edit to the command, cwd or session is rejected as an approval mismatch, not trusted. Unknown platforms get a conservative default that excludes exec entirely.
 
-Approval routing: the adapter reports a permission request from the target agent; reeve pauses the job, returns `approval_required` with the request (ACP-shaped: a subject and `options[]`) and the plan; the orchestrator's host UI shows it; `approve` names one of the offered options and resumes with the stored plan. An option that was not offered is rejected as `approval_outcome_invalid`, never read as approval. Timeout denies.
+Approval routing: the adapter reports a permission request from the target agent; reeve pauses the job, returns `approval_required` with the request (ACP-shaped: a subject and `options[]`) and the plan; the orchestrator's host UI shows it; `approve` names one of the offered options and resumes with the stored plan. An option that was not offered is rejected as `approval_outcome_invalid`, never read as approval. Timeout denies. The approval window (`approvalWindowSec`, 10 minutes by default) is the lever when the human may be away: raise it rather than build another channel.
 
 Headless agents that cannot pause for permission (`claude -p` without a prompt tool denies what it cannot ask about, and older versions waited forever) must go through an adapter that surfaces the request (Claude's `--permission-prompt-tool` on a reeve bridge, ACP, the Codex app server). Reeve never "fixes" this with skip-permissions.
 
@@ -367,4 +368,4 @@ Reuse: ahpd as the mode B host skeleton; OpenClaw's four gates as the approval d
 - Quota-aware placement beyond "logged in or not".
 - Whether the card format is worth proposing upstream (OASF, A2A) once it has survived three machines.
 - Fleet-wide fan-out of `agent_configure`; Codex app-server per-thread configuration overrides (fallback: start it with `--config`); a blocking `waitSec` on `delegate`.
-- Anchoring the audit head off the machine; a notify channel for approvals (iMessage, Telegram) as a P2 plugin.
+- Anchoring the audit head off the machine.

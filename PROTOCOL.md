@@ -548,7 +548,7 @@ All three map to `approval.requested{kind: command | file-write | egress, option
 |---|---|---|
 | card TTL / probe period | 60 s | no |
 | SSE heartbeat | 15 s | no |
-| approval window | 10 min | yes |
+| approval window | 10 min | yes; raise it when the human may be away, since the orchestrator's own UI is the only approval path |
 | profile verify call | one model request, 60 s cap | no |
 | signature nonce and clock window | 5 min | no |
 | pending pairing expiry | 1 h | yes |
