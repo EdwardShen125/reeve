@@ -92,7 +92,7 @@ means reeve relies on something it does not provide.
 | Take over the control endpoint | a live daemon is detected before its socket is touched (a second start is refused); a socket left by a dead daemon is taken over; the socket is never reachable by others even while it is created, because the directory is 0700 first | landed |
 | Race the node key at first start | the key is written to a temp file, fsynced and published with an atomic link (`O_EXCL` fallback where hard links are unsupported), then always re-read from disk: two concurrent starts end on one key, and a corrupt file is an error, never a regeneration | landed |
 | Use loopback as the owner | resolved in M2.1: the owner is whoever reached the daemon over the control endpoint, a unix socket at 0600 under a 0700 directory whose peer uid is read (`SO_PEERCRED`, `LOCAL_PEERCRED`) and closed if it is not the daemon's, or on Windows a named pipe with an owner, SYSTEM and Administrators ACL; a TCP caller from 127.0.0.1 is a stranger like any other | landed |
-| Tamper with the audit log | hash chain; `reeve audit verify` reports the first broken row | designed (M2) |
+| Tamper with the audit log | hash chain (`sha256(JCS(row with prev))`, genesis-anchored first row, fsynced 0600 files in a 0700 directory); `reeve audit verify` names the first edited, removed, reordered or unparsable line, and the daemon refuses to extend a chain whose tail does not verify. A truncated tail is not detectable without anchoring the head elsewhere (PROTOCOL section 18) | landed (M2.2), designed (anchoring) |
 
 ### F. Man in the middle
 

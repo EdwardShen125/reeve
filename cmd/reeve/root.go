@@ -44,7 +44,7 @@ func newRootCmd(out io.Writer) *cobra.Command {
 	}
 	root.SetOut(out)
 	root.SetVersionTemplate("reeve {{.Version}}\n")
-	root.AddCommand(newServeCmd(), newProbeCmd(), newHelloCmd(), newListCmd(), newVersionCmd())
+	root.AddCommand(newServeCmd(), newProbeCmd(), newHelloCmd(), newListCmd(), newAuditCmd(), newVersionCmd())
 	return root
 }
 
@@ -76,6 +76,12 @@ func loadConfig(home string) (*config.Config, string, error) {
 		return nil, "", err
 	}
 	return cfg, root, nil
+}
+
+// configHome is the data root when no --home was given: $REEVE_HOME, else
+// ~/reeve. A verb that only reads files, like audit verify, needs nothing else.
+func configHome() (string, error) {
+	return config.Home()
 }
 
 // clientFor is the client a one-shot verb uses: an explicit target (a URL,

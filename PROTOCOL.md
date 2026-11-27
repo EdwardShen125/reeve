@@ -147,6 +147,7 @@ Recipes:
 | a plan | `JCS(plan without planId and hash)` | approval binding; `run` recomputes and compares |
 | a manifest | `JCS(manifest without manifestHash)` | `manifestHash`: transfer confirmation and `finalize` |
 | a request body | `JCS(params)` | idempotency keys (section 4), scoped to the method and the principal |
+| an audit row | `JCS(row with prev, without hash)`, parsed from the line as written | the chain: `hash` of one row is `prev` of the next; the first row's `prev` is a fixed genesis, so a removed first line shows |
 
 Non-integer numbers appear only in a card's `load` and a job's `usage`; they are there to be signed, never compared for equality.
 

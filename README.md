@@ -134,6 +134,7 @@ The first deliverable is a demo: an agent running a job on another machine withi
 - [x] M1: Ed25519 card signing with per-tier projections, TTL refresh loop, static-list fleet (depth 1), `reeve list`, GoReleaser config, threat model
 - [ ] Fleet discovery beyond the static list (mDNS, Tailscale peers)
 - [x] M2.1: control endpoint (unix socket 0600 / Windows named pipe with an ACL), the CLI over it, loopback-is-owner retired
+- [x] M2.2: audit hash chain (`audit/YYYY-MM-DD.jsonl`) and `reeve audit verify` that names the first broken line
 - [ ] exec mode, policy engine, pairing and network identity
 - [ ] MCP face with tool schemas and annotations; one-line registration into Claude Code and Codex
 - [ ] delegate mode: Codex (app server over stdio) and Claude (CLI `stream-json` with an approval bridge, or ACP) adapters
