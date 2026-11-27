@@ -13,10 +13,10 @@ const ProtocolVersion = "1"
 // CardSchema is the schema field of every card.
 const CardSchema = "reeve.card/v1"
 
-// CardExtensionURI is a placeholder until the extension is published (PROTOCOL §18).
+// CardExtensionURI is a placeholder until the extension is published (PROTOCOL section 18).
 const CardExtensionURI = "https://reeve.dev/ext/card/v1"
 
-// CardTTL is how long a card's facts are trusted (PROTOCOL §15).
+// CardTTL is how long a card's facts are trusted (PROTOCOL section 15).
 const CardTTL = 60 * time.Second
 
 // Operations.
@@ -31,17 +31,22 @@ const (
 	OpUpgrade      = "upgrade"
 )
 
-// Job states (PROTOCOL §5).
+// Job states: the A2A TaskState names (PROTOCOL section 6). submitted is the
+// only entry state; completed, failed, canceled and rejected are terminal and
+// immutable. input-required and auth-required are paused, waiting for the
+// orchestrator; working is the rest.
+//
+// Phases are not states. Job.Phase carries the finer progress inside working:
+// syncing, running, finalizing.
 const (
-	JobQueued          = "queued"
-	JobPreparing       = "preparing"
-	JobRunning         = "running"
-	JobWaitingApproval = "waiting_approval"
-	JobFinalizing      = "finalizing"
-	JobSucceeded       = "succeeded"
-	JobFailed          = "failed"
-	JobRejected        = "rejected"
-	JobCancelled       = "cancelled"
+	JobSubmitted     = "submitted"
+	JobWorking       = "working"
+	JobInputRequired = "input-required"
+	JobAuthRequired  = "auth-required"
+	JobCompleted     = "completed"
+	JobFailed        = "failed"
+	JobCanceled      = "canceled" // one l: the A2A spelling
+	JobRejected      = "rejected"
 )
 
 // Event kinds. Every kind is namespaced; no bare names.
@@ -60,12 +65,21 @@ const (
 	EvAuthRequired      = "dev.reeve/evt/auth.required"
 )
 
-// Approval outcomes.
+// Approval outcomes (PROTOCOL section 5): the human either picked one of the
+// offered options or the request was cancelled. allow and deny are not
+// outcomes; they are option kinds.
 const (
-	ApprovalAllow     = "allow"
-	ApprovalDeny      = "deny"
-	ApprovalCancelled = "cancelled"
 	ApprovalSelected  = "selected"
+	ApprovalCancelled = "cancelled"
+)
+
+// Approval option kinds, the ACP PermissionOptionKind values. The *_always
+// kinds are remembered for the same plan hash inside the same job only.
+const (
+	ApprovalKindAllowOnce    = "allow_once"
+	ApprovalKindAllowAlways  = "allow_always"
+	ApprovalKindRejectOnce   = "reject_once"
+	ApprovalKindRejectAlways = "reject_always"
 )
 
 // Subject is who is asking.
@@ -106,10 +120,11 @@ type Presence struct {
 	IdleSec int    `json:"idleSec,omitempty"`
 }
 
-// Load is the sampled load at probe time.
+// Load is the sampled load at probe time. MemUsed is nil when it was not
+// measured: an unknown is never sent as 0, which reads as an empty machine.
 type Load struct {
-	CPU1m   float64 `json:"cpu1m"`
-	MemUsed float64 `json:"memUsed"`
+	CPU1m   float64  `json:"cpu1m"`
+	MemUsed *float64 `json:"memUsed,omitempty"`
 }
 
 // Link is how the prober reached the machine.
@@ -135,14 +150,17 @@ type AgentInfo struct {
 	Endpoint string `json:"endpoint,omitempty"`
 }
 
-// Signature covers sha256(JCS(card without sig)).
+// Signature covers the card without sig and stale: sig = Ed25519(nodeKey,
+// DigestBytes(card without sig and stale)), the 32 bytes of
+// sha256(JCS(card without sig and stale)). stale is a serving hint set after
+// signing, so it must stay outside the signature.
 type Signature struct {
 	Alg   string `json:"alg"`
 	KeyID string `json:"keyId"`
 	Value string `json:"value"`
 }
 
-// Card is the signed machine description (PROTOCOL §5).
+// Card is the signed machine description (PROTOCOL section 5).
 type Card struct {
 	Schema       string            `json:"schema"`
 	NodeID       string            `json:"nodeId"`
@@ -168,11 +186,27 @@ type Card struct {
 }
 
 // Digest is the hash a signature covers: the card without its sig and with
-// stale cleared. stale is a serving hint set after signing, so it must stay
-// outside the signature.
+// stale cleared, as the "sha256:<hex>" string. stale is a serving hint set
+// after signing, so it must stay outside the signature. DigestBytes returns
+// the same digest as the 32 bytes a signature is made over.
 func (c Card) Digest() (string, error) {
 	c.Sig, c.Stale = nil, false
 	return Hash(c)
+}
+
+// TrimmedCard is the projection for a caller with neither a pairing nor a
+// recognized network identity (PROTOCOL section 5): schema, nodeId, name, os,
+// presence.state collapsed to busy | unavailable (active is busy, everything
+// else unavailable) and trimmed:true, nothing else. It is never signed and
+// never carries profile, model or endpoint. It is its own type, with no
+// zero-valued Card fields to leak, so the key set is exact on the wire.
+type TrimmedCard struct {
+	Schema   string   `json:"schema"`
+	NodeID   string   `json:"nodeId"`
+	Name     string   `json:"name"`
+	OS       string   `json:"os"`
+	Presence Presence `json:"presence"`
+	Trimmed  bool     `json:"trimmed"`
 }
 
 // Condition is one filter comparison.
@@ -310,12 +344,14 @@ type ApprovalOutcome struct {
 	OptionID string `json:"optionId,omitempty"`
 }
 
-// ManifestFile is one entry of a transfer manifest.
+// ManifestFile is one entry of a transfer manifest. Mode is the integer a
+// JSON number can carry (420 is 0644); 0 means the mode was not recorded and
+// is omitted rather than sent as a real mode.
 type ManifestFile struct {
 	Path   string `json:"path"`
 	Size   int64  `json:"size"`
 	SHA256 string `json:"sha256"`
-	Mode   string `json:"mode,omitempty"`
+	Mode   int    `json:"mode,omitempty"`
 }
 
 // Chunk is a contiguous run of files sent as one unit.
@@ -333,7 +369,7 @@ type Excluded struct {
 	Reason string `json:"reason"`
 }
 
-// Manifest is sent before any byte (PROTOCOL §8.4).
+// Manifest is sent before any byte (PROTOCOL section 8.4).
 type Manifest struct {
 	ManifestHash string         `json:"manifestHash"`
 	Root         string         `json:"root"`
@@ -364,14 +400,19 @@ type HelloResult struct {
 	Capabilities []string   `json:"capabilities"`
 }
 
-// ServerInfo names the daemon.
+// ServerInfo names the daemon. Methods lists the RPC methods this daemon
+// answers. It is not the same list as hello.capabilities: capabilities is the
+// fixed vocabulary from PROTOCOL section 3 (mcp.tasks, mcp.mrtr,
+// transfer.chunks, resources.artifacts, a2a.face), which names features, not
+// methods.
 type ServerInfo struct {
-	Name    string `json:"name"`
-	Version string `json:"version"`
-	NodeID  string `json:"nodeId"`
+	Name    string   `json:"name"`
+	Version string   `json:"version"`
+	NodeID  string   `json:"nodeId"`
+	Methods []string `json:"methods,omitempty"`
 }
 
-// Principal is the resolved caller identity (PROTOCOL §3).
+// Principal is the resolved caller identity (PROTOCOL section 3).
 type Principal struct {
 	Subject    string   `json:"subject"`
 	Kind       string   `json:"kind"`

@@ -24,9 +24,9 @@ import (
 	"github.com/EdwardShen125/reeve/internal/wire"
 )
 
-// RefreshInterval is how often the daemon re-probes itself: a third of the
-// card TTL, so two refreshes can fail before a served card goes stale.
-const RefreshInterval = wire.CardTTL / 3
+// DefaultRefreshInterval is how often the daemon re-probes itself: a third of
+// the card TTL, so two refreshes can fail before a served card goes stale.
+const DefaultRefreshInterval = wire.CardTTL / 3
 
 // Options wires the server.
 type Options struct {
@@ -38,15 +38,24 @@ type Options struct {
 	// Card is the starting card; SetCard signs it when a key is present.
 	Card wire.Card
 	// Probe produces a fresh unsigned card for this machine. With a positive
-	// RefreshInterval, Run calls it on that cadence.
+	// RefreshInterval, Run calls it on that cadence; a failed or cancelled
+	// probe keeps the last card.
 	Probe           func(ctx context.Context) (wire.Card, error)
 	RefreshInterval time.Duration
 	// Fleet holds the other nodes this daemon can reach; nil means none.
-	Fleet        *fleet.Fleet
-	Now          func() time.Time
-	Version      string
+	Fleet   *fleet.Fleet
+	Now     func() time.Time
+	Version string
+	// Capabilities is hello.capabilities: the fixed vocabulary of PROTOCOL
+	// section 3 (mcp.tasks, mcp.mrtr, transfer.chunks, resources.artifacts,
+	// a2a.face), which names features, not methods. A daemon with none of
+	// them, M1 included, answers an empty list, never nil.
 	Capabilities []string
-	Log          *slog.Logger
+	// Methods is serverInfo.methods: the RPC method names this daemon
+	// answers (reeve.hello, reeve.describe, reeve.fleet in M1). It is not
+	// the capabilities list.
+	Methods []string
+	Log     *slog.Logger
 }
 
 // Server serves one node.
@@ -78,12 +87,28 @@ func New(opt Options) *Server {
 	if opt.Now == nil {
 		opt.Now = time.Now
 	}
+	if opt.Capabilities == nil {
+		opt.Capabilities = []string{}
+	}
 	s := &Server{opt: opt, log: opt.Log, mux: http.NewServeMux()}
 	s.SetCard(opt.Card)
 	s.mux.HandleFunc("POST /v1/rpc", s.handleRPC)
 	s.mux.HandleFunc("GET /v1/card", s.handleCard)
 	s.mux.HandleFunc("GET /.well-known/reeve.json", s.handleWellKnown)
 	return s
+}
+
+// NewHTTPServer is the daemon's http.Server. Reads are bounded against a
+// slowloris (ReadTimeout covers headers and body) and an idle keep-alive is
+// closed after IdleTimeout. WriteTimeout stays unset on purpose: an SSE
+// response in M3 stays open for as long as the job runs.
+func NewHTTPServer(h http.Handler) *http.Server {
+	return &http.Server{
+		Handler:           h,
+		ReadHeaderTimeout: 10 * time.Second,
+		ReadTimeout:       30 * time.Second,
+		IdleTimeout:       120 * time.Second,
+	}
 }
 
 // SetCard is the one way a card enters the server, so a card is signed exactly
@@ -103,25 +128,46 @@ func (s *Server) SetCard(c wire.Card) {
 // Card is this node's card as the owner sees it.
 func (s *Server) Card() wire.Card { return *s.card.Load() }
 
-// view projects the card into the caller's tier and applies the stale hint.
-func (s *Server) view(resolved bool, p wire.Principal) wire.Card {
-	c := s.Card()
+// view projects this node's card into the caller's tier and applies the stale
+// hint. An unresolved caller gets the trimmed projection, which is a
+// TrimmedCard rather than a Card, hence any. The stranger view carries no
+// expiresAt, so stale never applies to it; a resolved principal sees
+// stale:true once the card is past expiresAt.
+func (s *Server) view(resolved bool, p wire.Principal) any {
 	if !resolved {
-		return card.Project(c, card.TierStranger, nil)
+		return card.StrangerView(s.Card())
 	}
-	c = card.Project(c, card.TierFor(p), s.opt.Key)
+	return s.viewCard(p)
+}
+
+// viewCard is view for a resolved principal.
+func (s *Server) viewCard(p wire.Principal) wire.Card {
+	c := card.Project(s.Card(), card.TierFor(p), s.opt.Key)
 	if !c.ExpiresAt.IsZero() && s.opt.Now().After(c.ExpiresAt) {
 		c = card.WithStale(c, true)
 	}
 	return c
 }
 
+// peerView is a cached peer card as the caller may see it. The owner gets it
+// as cached. Anyone else gets the principal projection: profile, model and
+// endpoint dropped, and the signature dropped with them, since this daemon
+// cannot re-sign another node's card and the peer's signature would not
+// cover the projection anyway.
+func peerView(p wire.Principal, c wire.Card) wire.Card {
+	if p.Owner {
+		return c
+	}
+	return card.Project(c, card.TierPrincipal, nil)
+}
+
 // Run re-probes this machine on the refresh cadence until ctx ends. A failed
-// probe keeps the last card; staleness is left to the card's own expiry.
+// probe, a cancelled one included, keeps the last card; staleness is left to
+// the card's own expiry.
 func (s *Server) Run(ctx context.Context) error {
 	interval := s.opt.RefreshInterval
 	if interval == 0 {
-		interval = RefreshInterval
+		interval = DefaultRefreshInterval
 	}
 	if s.opt.Probe == nil || interval < 0 {
 		<-ctx.Done()
@@ -156,45 +202,56 @@ func (s *Server) Handler() http.Handler {
 	})
 }
 
+// serverInfo names this daemon and lists the methods it answers.
 func (s *Server) serverInfo() wire.ServerInfo {
-	return wire.ServerInfo{Name: "reeve", Version: s.opt.Version, NodeID: s.Card().NodeID}
+	return wire.ServerInfo{Name: "reeve", Version: s.opt.Version, NodeID: s.Card().NodeID, Methods: s.opt.Methods}
+}
+
+// supportedVersion compares the major version only (PROTOCOL section 3): a
+// server rejects an unsupported major version, and a minor revision only
+// adds optional fields. "1", "1.1" and "1.12" are supported; "2", "10" and
+// "" are not.
+func supportedVersion(v string) bool {
+	major, _, _ := strings.Cut(v, ".")
+	return major == wire.ProtocolVersion
 }
 
 func (s *Server) handleRPC(w http.ResponseWriter, r *http.Request) {
-	if v := r.Header.Get("Reeve-Protocol-Version"); v != "" && v != wire.ProtocolVersion {
-		s.writeError(w, wire.NullID, wire.Errf(wire.CodeUnsupportedVersion, "unsupported_version", "protocol version %q is not supported", v))
+	if v := r.Header.Get("Reeve-Protocol-Version"); v != "" && !supportedVersion(v) {
+		s.writeError(w, http.StatusOK, wire.NullID, wire.Errf(wire.CodeUnsupportedVersion, "unsupported_version", "protocol version %q is not supported", v))
 		return
 	}
 	body, err := io.ReadAll(http.MaxBytesReader(w, r.Body, wire.MaxBody))
 	if err != nil {
+		// The status travels with the envelope: writeResponse writes the
+		// header exactly once, with this status.
+		status, rpcErr := http.StatusBadRequest, wire.NewError(wire.CodeInvalidRequest, "invalid_request", "request body could not be read")
 		var tooBig *http.MaxBytesError
-		code, rpcErr := http.StatusBadRequest, wire.NewError(wire.CodeInvalidRequest, "invalid_request", "request body could not be read")
 		if errors.As(err, &tooBig) {
-			code, rpcErr = http.StatusRequestEntityTooLarge, wire.NewError(wire.CodeInvalidRequest, "invalid_request", "request body exceeds 1 MiB")
+			status, rpcErr = http.StatusRequestEntityTooLarge, wire.NewError(wire.CodeInvalidRequest, "invalid_request", "request body exceeds 1 MiB")
 		}
-		w.WriteHeader(code)
-		s.writeError(w, wire.NullID, rpcErr)
+		s.writeError(w, status, wire.NullID, rpcErr)
 		return
 	}
 	req, rpcErr := wire.DecodeRequest(body)
 	if rpcErr != nil {
-		s.writeError(w, wire.NullID, rpcErr)
+		s.writeError(w, http.StatusOK, wire.NullID, rpcErr)
 		return
 	}
 	principal, ok, err := s.opt.Resolver.Resolve(r.RemoteAddr)
 	if err != nil {
-		s.writeError(w, req.ID, wire.NewError(wire.CodeInternalError, "internal_error", "identity resolution failed"))
+		s.writeError(w, http.StatusOK, req.ID, wire.NewError(wire.CodeInternalError, "internal_error", "identity resolution failed"))
 		return
 	}
 	if !ok {
-		s.writeError(w, req.ID, wire.NewError(wire.CodePrincipalUnknown, "principal_unknown", "no identity for "+r.RemoteAddr))
+		s.writeError(w, http.StatusOK, req.ID, wire.NewError(wire.CodePrincipalUnknown, "principal_unknown", "no identity for "+r.RemoteAddr))
 		return
 	}
 	var result any
 	switch req.Method {
 	case "reeve.hello":
 		var p wire.HelloParams
-		if rpcErr = wire.DecodeParams(req, &p); rpcErr == nil && p.ProtocolVersion != wire.ProtocolVersion {
+		if rpcErr = wire.DecodeParams(req, &p); rpcErr == nil && !supportedVersion(p.ProtocolVersion) {
 			rpcErr = wire.Errf(wire.CodeUnsupportedVersion, "unsupported_version", "protocol version %q is not supported", p.ProtocolVersion)
 		}
 		if rpcErr == nil {
@@ -212,22 +269,42 @@ func (s *Server) handleRPC(w http.ResponseWriter, r *http.Request) {
 				c, ok := s.peer(p.Target)
 				if !ok {
 					rpcErr = wire.Errf(wire.CodeTargetUnavailable, "target_unavailable", "unknown target %q", p.Target)
+				} else {
+					result = peerView(principal, c)
 				}
-				result = c
 			}
 		}
 	case "reeve.fleet":
-		result = s.fleet(principal)
+		var p struct {
+			Depth int `json:"depth"`
+		}
+		// Depth is 1 at most in M1 (PROTOCOL section 15); absent or 0 means 1.
+		if rpcErr = wire.DecodeParams(req, &p); rpcErr == nil && (p.Depth < 0 || p.Depth > 1) {
+			rpcErr = wire.Errf(wire.CodeInvalidParams, "invalid_params", "depth %d is not supported; fleet depth is 1 at most", p.Depth)
+		}
+		if rpcErr == nil {
+			result = s.fleet(principal)
+		}
 	default:
 		rpcErr = wire.Errf(wire.CodeMethodNotFound, "method_not_found", "method %q not found", req.Method)
 	}
 	if rpcErr != nil {
-		s.log.Info("rpc", "method", req.Method, "principal", principal.Subject, "code", rpcErr.Code, "reason", rpcErr.Data.Reason)
-		s.writeError(w, req.ID, rpcErr)
+		s.log.Info("rpc", "method", req.Method, "principal", principal.Subject, "code", rpcErr.Code, "reason", errorReason(rpcErr))
+		s.writeError(w, http.StatusOK, req.ID, rpcErr)
 		return
 	}
 	s.log.Info("rpc", "method", req.Method, "principal", principal.Subject)
-	s.writeResponse(w, &wire.Response{ID: req.ID, Result: result})
+	s.writeResponse(w, http.StatusOK, &wire.Response{ID: req.ID, Result: result})
+}
+
+// errorReason is an error's machine-readable reason. Data is required by the
+// protocol, but an error object decoded from a peer may lack it; a log line
+// must not panic over that.
+func errorReason(e *wire.Error) string {
+	if e == nil || e.Data == nil {
+		return ""
+	}
+	return e.Data.Reason
 }
 
 // peer looks a target up among the cached peers.
@@ -238,13 +315,15 @@ func (s *Server) peer(target string) (wire.Card, bool) {
 	return s.opt.Fleet.Lookup(target)
 }
 
-// fleet is this node plus the cached peers, by name.
+// fleet is this node plus the cached peers, by name, each in the caller's tier.
 func (s *Server) fleet(p wire.Principal) []wire.Card {
-	cards := []wire.Card{s.view(true, p)}
+	cards := []wire.Card{s.viewCard(p)}
 	if s.opt.Fleet != nil {
-		cards = append(cards, s.opt.Fleet.Cards()...)
+		for _, c := range s.opt.Fleet.Cards() {
+			cards = append(cards, peerView(p, c))
+		}
 	}
-	slices.SortFunc(cards, func(a, b wire.Card) int { return strings.Compare(a.Name, b.Name) })
+	slices.SortStableFunc(cards, func(a, b wire.Card) int { return strings.Compare(a.Name, b.Name) })
 	return cards
 }
 
@@ -258,25 +337,28 @@ func (s *Server) handleWellKnown(w http.ResponseWriter, _ *http.Request) {
 		NodeID:          s.Card().NodeID,
 		ProtocolVersion: wire.ProtocolVersion,
 		ServerVersion:   s.opt.Version,
-		Endpoints:       map[string]string{"rpc": "/v1/rpc", "card": "/v1/card", "events": "/v1/events"},
+		// Only what is served: the event stream arrives in M3.
+		Endpoints: map[string]string{"rpc": "/v1/rpc", "card": "/v1/card"},
 	})
 }
 
-func (s *Server) writeError(w http.ResponseWriter, id json.RawMessage, e *wire.Error) {
-	s.writeResponse(w, &wire.Response{ID: id, Error: e})
+func (s *Server) writeError(w http.ResponseWriter, status int, id json.RawMessage, e *wire.Error) {
+	s.writeResponse(w, status, &wire.Response{ID: id, Error: e})
 }
 
 // writeResponse is the only place a response envelope is serialized, so every
-// one of them carries jsonrpc 2.0.
-func (s *Server) writeResponse(w http.ResponseWriter, resp *wire.Response) {
+// one of them carries jsonrpc 2.0 and the header is written exactly once,
+// with the status the caller chose.
+func (s *Server) writeResponse(w http.ResponseWriter, status int, resp *wire.Response) {
 	b, err := wire.EncodeResponse(resp)
 	if err != nil {
 		s.log.Error("encode response", "err", err.Error())
+		// Nothing has been written yet, so http.Error sends the one header.
 		http.Error(w, `{"jsonrpc":"2.0","id":null,"error":{"code":-32603,"message":"encode failed","data":{"reason":"internal_error"}}}`, http.StatusInternalServerError)
 		return
 	}
 	w.Header().Set("Content-Type", "application/json")
-	w.WriteHeader(http.StatusOK)
+	w.WriteHeader(status)
 	_, _ = w.Write(b)
 }
 

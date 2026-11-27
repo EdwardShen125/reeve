@@ -50,7 +50,9 @@ means reeve relies on something it does not provide.
 | Threat | Control | Status |
 |---|---|---|
 | Call any RPC | every method requires a resolved principal; otherwise `-32001 principal_unknown` | landed |
-| Read machine facts | `GET /v1/card` returns the trimmed projection: schema, node id, name, os, presence collapsed to `busy` / `unavailable`, no signature, nothing else | landed |
+| Read machine facts | `GET /v1/card` returns the trimmed projection: schema, node id, name, os, presence collapsed to `busy` / `unavailable`, no signature, nothing else. It is a separate six-field type, not a zero-valued card, and the daemon test asserts the exact key set | landed |
+| Slow or ambiguous request body | `ReadTimeout` 30 s and `IdleTimeout` 120 s on the HTTP server, a 1 MiB body cap; duplicate keys at any depth, a non-scalar `id` and a number that underflows to zero are rejected before decoding | landed |
+| Reach a plaintext daemon from the network | the listener defaults to `127.0.0.1:4747`; `serve` refuses a non-loopback listener until `network.trusted: true` | landed (loopback default), designed (TLS auto, M2) |
 | Learn the fleet | `.well-known/reeve.json` publishes node id, versions and endpoint paths only | landed |
 | Become a principal | pairing is a request the human approves on the device; the token is sealed to the requester's key | designed (M2) |
 | Replay a request | RFC 9421 signature per request over `@method @target-uri content-digest reeve-protocol-version`, nonce cached 5 minutes, clock window | designed (M2) |
@@ -80,13 +82,14 @@ means reeve relies on something it does not provide.
 |---|---|---|
 | Escape the job | each job works in its own worktree under `~/reeve/worktrees/`; repos are restricted to the `repos.allow` globs | designed (M2) |
 | Exfiltrate | `policy.egress` defaults to `ask`; transfers need a manifest and are capped by `transferMaxBytes`; `denyGlobs` and the secret scan refuse files | designed (M2, M4) |
-| Run forever | `policy.durations.maxSec` and per-plan `timeoutSec` | landed (config), designed (enforcement, M2) |
+| Run forever | `policy.durations.maxSec` and per-plan `timeoutSec`; `maxSec` and `approvalWindowSec` below 1 are startup errors | landed (config), designed (enforcement, M2) |
 
 ### E. Another local user or process
 
 | Threat | Control | Status |
 |---|---|---|
 | Read the node key | `node.key` is 0600 under a 0700 directory; on Windows the profile ACL is the protection | landed |
+| Race the node key at first start | the key is written to a temp file, fsynced and published with an atomic link (`O_EXCL` fallback where hard links are unsupported), then always re-read from disk: two concurrent starts end on one key, and a corrupt file is an error, never a regeneration | landed |
 | Use loopback as the owner | **assumption**: in M0 and M1 a loopback caller is the owner, which is only right on a single-user machine. M2 adds peer-credential checks on the control socket and stops treating the TCP listener's loopback callers as owner unless `owner.nodes` says so | assumption, scheduled (M2) |
 | Tamper with the audit log | hash chain; `reeve audit verify` reports the first broken row | designed (M2) |
 
@@ -95,6 +98,7 @@ means reeve relies on something it does not provide.
 | Threat | Control | Status |
 |---|---|---|
 | Alter a card | the signature covers the card; a changed card fails verification by anyone holding the pinned key | landed |
+| Poison the fleet cache | entries are keyed by peer address, never by a claimed `nodeId`; a card is cached only if trimmed or verified against a pinned key; a card claiming this node's own id or name is rejected; peer strings lose control characters before any cache, response or terminal | landed |
 | Alter a request or a chunk | RFC 9421 `content-digest` on requests (M2); every chunk carries `size + sha256` and is verified before it is written (M4) | designed |
 | Read traffic | plaintext HTTP only when `network.trusted` is set or an encrypted overlay is detected; otherwise TLS with a self-signed certificate (`tls: auto`) | designed (M2) |
 | Downgrade to plaintext | a daemon configured with TLS refuses plaintext; `network.trusted` is an explicit owner decision | designed (M2) |
@@ -104,11 +108,11 @@ means reeve relies on something it does not provide.
 | Threat | Control | Status |
 |---|---|---|
 | Tainted update | release manifest signed with a key pinned in the binary (minisign), asset sha256, `reeve.prev` kept, the new process must answer `hello` before the job completes | designed (M6) |
-| Tainted dependency | `go.sum`, `go mod tidy`, govulncheck in CI, the dependency table in ARCHITECTURE.md with a reason per module | landed (CI), govulncheck added with the first release |
+| Tainted dependency | `go.sum`, `go mod tidy`, govulncheck in CI, the dependency table in ARCHITECTURE.md with a reason per module | landed (CI runs govulncheck; `toolchain go1.26.11` is pinned for two stdlib findings) |
 
 ## 5. What a signature proves
 
-A verified card signature proves two things: the card was produced by the holder of the pinned key, and it was not changed on the way. It does not prove the machine is healthy, that the facts were true when signed, or that the key holder is benevolent. `nodeId` is the first 8 bytes of the public key and is a label, not an identity; identity comes from the pinned key. A static-list peer without pairing is transport trust only, which is why it receives the trimmed projection.
+A verified card signature proves two things: the card was produced by the holder of the pinned key, and it was not changed on the way. It does not prove the machine is healthy, that the facts were true when signed, or that the key holder is benevolent. `nodeId` is the first 8 bytes of the public key and is a label, not an identity; identity comes from the pinned key. A static-list peer without pairing is transport trust only, which is why it receives the trimmed projection, and why its own card is cached only as that trimmed projection or as a signature a pinned key verifies.
 
 ## 6. Residual risks and assumptions
 

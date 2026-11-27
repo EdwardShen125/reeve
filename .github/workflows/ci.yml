@@ -54,6 +54,22 @@ jobs:
       - uses: golangci/golangci-lint-action@v8
         with:
           version: v2.12.2
+      # ARCHITECTURE section 10 claims gofumpt: the formatter must be a gate,
+      # not a habit. The diff goes to a file first, so the step's exit status
+      # is this check's and not the pipe's.
+      - name: gofumpt (golangci-lint fmt --diff must print nothing)
+        run: |
+          golangci-lint fmt --diff > fmt.diff || true
+          if [ -s fmt.diff ]; then
+            echo "::error::golangci-lint fmt --diff reported changes; run: golangci-lint fmt"
+            cat fmt.diff
+            exit 1
+          fi
+      # govulncheck (ARCHITECTURE section 10) runs with the Go the setup-go
+      # step installed above, so it checks the toolchain CI builds with.
+      - uses: golang/govulncheck-action@v1
+        with:
+          go-package: ./...
 
   cross:
     runs-on: ubuntu-latest

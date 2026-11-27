@@ -1,5 +1,6 @@
 // Package card turns probed facts into the wire Card and applies the tiers:
-// full for a resolved principal, trimmed for everyone else.
+// full for the owner, re-signed without profile for a principal, a trimmed
+// TrimmedCard for everyone else.
 package card
 
 import (
@@ -24,20 +25,17 @@ type BuildInput struct {
 	NodeID           string
 	Name             string
 	Facts            probe.Facts
-	DelegateAllow    []string // policy.delegate.allow; empty means every installed agent
+	DelegateAllow    []string // policy.delegate.allow, copied onto the card as-is; empty means no agent may be delegated to
 	TransferMaxBytes int64
 	Now              time.Time
 }
 
-// Build produces an unsigned card. Signing is M1 and covers Digest().
+// Build produces an unsigned card; Sign (sign.go) signs DigestBytes of it.
+// The card is conservative (ARCHITECTURE section 8): exec is false until an
+// exec handler exists, and delegate is exactly policy.delegate.allow.
 func Build(in BuildInput) wire.Card {
 	f := in.Facts
 	delegate := in.DelegateAllow
-	if len(delegate) == 0 {
-		for _, a := range f.Agents {
-			delegate = append(delegate, a.Name)
-		}
-	}
 	if delegate == nil {
 		delegate = []string{}
 	}
@@ -56,9 +54,9 @@ func Build(in BuildInput) wire.Card {
 		Toolchains:   map[string]string{},
 		Agents:       []wire.AgentInfo{},
 		Presence:     wire.Presence{State: "unknown"},
-		Load:         wire.Load{CPU1m: f.Load1m, MemUsed: 0},
+		Load:         wire.Load{CPU1m: f.Load1m}, // MemUsed stays nil: not measured
 		Link:         wire.Link{Kind: "direct", RTTms: &zero},
-		Policy:       wire.CardPolicy{Exec: true, Delegate: delegate, TransferMaxBytes: in.TransferMaxBytes},
+		Policy:       wire.CardPolicy{Exec: false, Delegate: delegate, TransferMaxBytes: in.TransferMaxBytes},
 		ProbedAt:     in.Now,
 		ExpiresAt:    in.Now.Add(wire.CardTTL),
 	}
@@ -73,7 +71,9 @@ func Build(in BuildInput) wire.Card {
 	return c
 }
 
-// AgentStatus maps an agent's auth state to its capability status.
+// AgentStatus maps an agent's auth state to its capability status, which is
+// always one of the PROTOCOL section 5 values ok | degraded | unavailable |
+// denied: an auth state this daemon does not know is unavailable.
 func AgentStatus(auth string) string {
 	switch auth {
 	case AuthOK:
@@ -81,6 +81,6 @@ func AgentStatus(auth string) string {
 	case AuthExpired:
 		return "degraded"
 	default:
-		return "unknown"
+		return "unavailable"
 	}
 }

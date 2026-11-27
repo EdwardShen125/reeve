@@ -2,6 +2,8 @@ module github.com/EdwardShen125/reeve
 
 go 1.26
 
+toolchain go1.26.11
+
 require (
 	github.com/gowebpki/jcs v1.0.2
 	github.com/spf13/cobra v1.10.2

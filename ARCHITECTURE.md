@@ -1,6 +1,6 @@
 # Reeve architecture
 
-How reeve is built. [DESIGN.md](DESIGN.md) owns the what, [PROTOCOL.md](PROTOCOL.md) owns the bytes, this document owns the how: stack, process model, packages, state on disk, platform hazards, build order. Stack facts below were checked against the toolchain and the module index on 2026-11-27 (Go 1.26.9, darwin/arm64; codex-cli 0.144.6; Claude Code 2.1.296).
+How reeve is built. [DESIGN.md](DESIGN.md) owns the what, [PROTOCOL.md](PROTOCOL.md) owns the bytes, this document owns the how: stack, process model, packages, state on disk, platform hazards, build order. Stack facts below were checked against the toolchain and the module index on 2026-11-27 (Go 1.26.11, darwin/arm64; codex-cli 0.144.6; Claude Code 2.1.296).
 
 ## 1. Constraints that decide the stack
 
@@ -13,7 +13,7 @@ How reeve is built. [DESIGN.md](DESIGN.md) owns the what, [PROTOCOL.md](PROTOCOL
 
 | Concern | Choice | Why | Rejected |
 |---|---|---|---|
-| Language | Go 1.26 (`go.mod` says `go 1.26`; local toolchain 1.26.9) | static single binary; cross-compiles to `windows/amd64` and `linux/*` from an arm64 Mac with `CGO_ENABLED=0`; stdlib `crypto/ed25519`, `net/http` (pattern routing since 1.22), `os/exec`, `log/slog`; a goroutine per job is the whole concurrency model | Rust: slower iteration before a first demo, same Windows session work; TypeScript (OpenClaw's choice): no clean single binary on Windows, weaker process control; Python: packaging on Windows |
+| Language | Go 1.26 (`go.mod` says `go 1.26` and pins `toolchain go1.26.11`, the version CI's `setup-go` resolves; the pin closes two stdlib findings govulncheck reported) | static single binary; cross-compiles to `windows/amd64` and `linux/*` from an arm64 Mac with `CGO_ENABLED=0`; stdlib `crypto/ed25519`, `net/http` (pattern routing since 1.22), `os/exec`, `log/slog`; a goroutine per job is the whole concurrency model | Rust: slower iteration before a first demo, same Windows session work; TypeScript (OpenClaw's choice): no clean single binary on Windows, weaker process control; Python: packaging on Windows |
 | HTTP server | `net/http` stdlib, HTTP/2 through stdlib TLS | six endpoints | gin, chi, echo: nothing to gain |
 | JSON-RPC 2.0 | hand-rolled in `internal/wire` | a six-page spec; we need custom codes (`-3200x`), a machine-readable `data.reason`, no batch, and JCS hashing of params for plan ids | `sourcegraph/jsonrpc2` v0.2.3: a dependency whose error type cannot carry our `data` |
 | MCP | `github.com/modelcontextprotocol/go-sdk` v1.8.0 | official; full `2026-07-28` support since v1.7.0: stateless streamable HTTP (`StreamableHTTPOptions.Stateless = true`, required for that version), `Mcp-Method` / `Mcp-Name` / `Mcp-Protocol-Version` headers, MRTR, `subscriptions/listen`, `server/discover`; stdio server transport for the proxy and the approval bridge; request-cancellation propagation and stream keep-alive in the v1.8 line | hand-rolling MCP: hundreds of pages; the TypeScript SDK: wrong runtime |
@@ -39,7 +39,7 @@ Direct dependencies: eleven modules once every milestone lands; three in M0, and
 
 ### Hashing in `internal/wire`
 
-`wire.Canonical(v any) ([]byte, error)` and `wire.Hash(v any) (string, error)` are the only two functions allowed to produce bytes for a hash; both go through `gowebpki/jcs`. Rules (PROTOCOL.md section 5, Canonical form and hashes): parse with `json.Decoder.UseNumber`, never through `float64`; integers a double cannot hold exactly (beyond 2^53) are rejected by `checkIntegers`, because the library itself works in float64; the result is `sha256:<hex>` of the canonical bytes; `sig`, `planId`, `hash` or `manifestHash` are stripped before hashing, as the recipe table says, and so is `stale`: it is a serving hint set after signing, so a card served stale still verifies. `wire.Digest` returns the 32 raw bytes a signature covers. Transmission uses `encoding/json` and is never hashed as received: a verifier re-parses and canonicalizes. The fuzz target feeds the RFC 8785 Appendix B vectors and random trees; the failure it guards against is two implementations that agree inside one language and disagree across two.
+`wire.Canonical(v any) ([]byte, error)`, `wire.Hash(v any) (string, error)` and `wire.DigestBytes(v any) ([]byte, error)` are the only functions allowed to produce bytes for a hash; both go through `gowebpki/jcs`. Rules (PROTOCOL.md section 5, Canonical form and hashes): parse with `json.Decoder.UseNumber`, never through `float64`; integers a double cannot hold exactly (beyond 2^53) and non-zero literals that underflow to zero (`1e-400`, which would hash like `0`) are rejected by `checkIntegers`, because the library itself works in float64; the result is `sha256:<hex>` of the canonical bytes; `sig`, `planId`, `hash` or `manifestHash` are stripped before hashing, as the recipe table says, and so is `stale`: it is a serving hint set after signing, so a card served stale still verifies. `wire.DigestBytes` returns the 32 raw bytes a signature covers; `Card.Digest()` and `Plan.Digest()` return the `sha256:<hex>` string form. Transmission uses `encoding/json` and is never hashed as received: a verifier re-parses and canonicalizes. The fuzz target feeds the RFC 8785 Appendix B vectors and random trees; the failure it guards against is two implementations that agree inside one language and disagree across two.
 
 ## 3. Process model
 
@@ -64,7 +64,7 @@ Mac (orchestrator)                                   Windows (target)
 
 Rules:
 
-- **Daemon.** One per user per machine. Listens on all interfaces at `:4747` (proposed default; the protocol does not depend on it, mDNS advertises the real port). A second listener is loopback-only, `~/reeve/run/control.sock` (named pipe `\\.\pipe\reeve-<user>` on Windows), mode 0600: the local CLI and the approval bridge use it; its only authentication is filesystem permission.
+- **Daemon.** One per user per machine. Listens at `127.0.0.1:4747` by default (port 4747 is the default; the protocol does not depend on it, mDNS advertises the real port). Until `tls: auto` lands in M2, `serve` refuses a non-loopback listener unless `network.trusted: true` names an already-encrypted or otherwise trusted network: plaintext on every interface is the one thing the default must never do. A second listener is loopback-only, `~/reeve/run/control.sock` (named pipe `\\.\pipe\reeve-<user>` on Windows), mode 0600: the local CLI and the approval bridge use it; its only authentication is filesystem permission.
 - **Proxy** (`reeve mcp serve`). An MCP stdio server on one side, a reeve client on the other. It talks to target daemons directly, because the surface gate refuses `exec` and `delegate` from peer daemons; it discovers targets with the same `discovery` package the daemon uses. It holds the pairing tokens as keychain entries (`reeve.pair.<nodeId>`; `~/reeve/identity/peers.json` keeps node ids, addresses and surfaces, no secrets), computes manifests, moves bytes, and signs every request it makes.
 - **Approval bridge** (`reeve approve-bridge --job <id>`). An MCP stdio server with one tool, `approve`, spawned by Claude Code through `--mcp-config` and named by `--permission-prompt-tool mcp__reeve__approve`. It forwards the permission request over the control socket and blocks until the daemon returns the orchestrator's decision or the approval window closes. The daemon emits `approval.requested` for every such request, so the orchestrator sees it whatever adapter produced it.
 - **Jobs are detached.** The request that starts a job returns; a goroutine owns the child process and the adapter. An SSE disconnect drops the stream, never the job. Only `jobs.cancel`, the plan's timeout, or daemon shutdown ends it. Shutdown is SIGTERM (or a control-socket `stop`): cancel running jobs (kill the process group on Unix, close the job object on Windows), flush the store, exit within 10 s.
@@ -82,7 +82,7 @@ internal/wire/        Card, Plan, Job, Event, ApprovalRequest, Manifest, Filter;
 internal/config/      reeve.yaml (strict), paths (data root ~/reeve, REEVE_HOME override), env
 internal/identity/    Principal; ordered resolvers (tailscale, mtls, paired token plus RFC 9421 signature); pairing handshake (pending, sealed token), owner set, revoke
 internal/card/        build, sign, verify, per-tier projection (stranger / principal / owner); the stale hint
-internal/fleet/        depth-1 cache of peer cards, static list first; a signature is verified against a pinned key or dropped
+internal/fleet/        depth-1 cache of peer cards keyed by peer address, static list first; a card is cached only if trimmed or verified against a pinned key
 internal/probe/       host, toolchain, agents, gpu, presence, link probers behind one Probe interface, each with a deadline; "unknown" is a value
 internal/place/       Filter evaluation; the --where sugar compiler
 internal/policy/      four gates, plan binding, allowlist matching. Pure: no I/O except loading the file
@@ -129,7 +129,7 @@ type Sink interface {                                      // adapter to reeve
 type Run interface{ Wait() (Result, error); Cancel() }
 
 // internal/identity
-type Resolver interface { Resolve(ctx context.Context, r *http.Request) (Principal, bool, error) }
+type Resolver interface { Resolve(remoteAddr string) (Principal, bool, error) } // M2 widens the input to the request once TLS peer certificates and overlay whois need more than the address
 // ordered; the first that answers wins; an error is never an allow.
 
 // internal/policy
@@ -207,10 +207,10 @@ Finalized with the policy engine in M2; the shape it will keep:
 ```yaml
 node:
   name: win11-pro                 # default: hostname
-listen: ":4747"
+listen: "127.0.0.1:4747"         # loopback by default; a non-loopback listener needs network.trusted until tls: auto lands
 network:
   trusted: false                  # plaintext only when true or an overlay is detected
-  tls: auto                       # auto: self-signed when not trusted
+  tls: auto                       # auto | off | user: auto = self-signed when not trusted (M2); until then a non-loopback listen needs network.trusted
 identity:
   tailscale: auto                 # auto | on | off
   mtls: { ca: home://reeve/config/ca.pem }
@@ -223,7 +223,7 @@ policy:
   approvalWindowSec: 600
   repos:    { allow: [home://src/*] }
   commands: { allow: ["dotnet *", "go test*", "npm *"], deny: ["rm -rf *"] }
-  delegate:  { default: codex, defaultProfile: gateway, allow: [codex, claude] }   # allow feeds the card; empty = every installed agent
+  delegate:  { default: codex, defaultProfile: gateway, allow: [codex, claude] }   # allow is exactly what the card's policy.delegate lists; empty = no delegation
   durations: { maxSec: 3600 }
   egress: ask                     # allow | ask | deny
   execApproval: on-risk           # never | on-risk | always
@@ -231,14 +231,14 @@ policy:
   resources: { cpuCores: 0, gpus: [] }
 ```
 
-An unknown platform, a missing file or an unknown key yields the conservative policy: no exec, no delegate, cards only.
+An unknown key in `reeve.yaml` is a startup error that names the key; a missing or empty file means all defaults. Until exec and delegate land (M2, M5) every card says `exec:false` with an empty `delegate` list, whatever is installed: a card states what the daemon does.
 
 ## 9. Build order
 
 | Milestone | Delivers | Done when |
 |---|---|---|
 | M0 (landed) | `internal/wire` (types, codec, JCS hashing with RFC 8785 vectors and a fuzz target); `internal/config` (strict `reeve.yaml`, paths); `internal/identity` (node key, loopback resolver); `internal/probe` and `internal/card` (unsigned card); `internal/daemon` serving `reeve.hello`, `reeve.describe` and `reeve.fleet`; `cmd/reeve` with `serve`, `probe`, `hello`; CI matrix on ubuntu, macOS, Windows | `curl` of `hello` returns the principal and capabilities on all three |
-| M1 (landed) | signing (Ed25519 over the card digest, with `stale` outside it), per-tier projections, the TTL refresh loop (`daemon.Run`: re-probe every TTL/3, a failed probe keeps the last card), static fleet (`internal/fleet`: refresh at start, every TTL/3, every 2 s while a peer fails), `reeve probe` (signed) and `reeve list`; `.goreleaser.yaml`; THREAT_MODEL.md | AC1: `reeve list` shows this node and its static peers, with stale and trimmed marked |
+| M1 (landed) | signing (Ed25519 over the card digest, with `stale` outside it), per-tier projections, the TTL refresh loop (`daemon.Run`: re-probe every TTL/3, a failed probe keeps the last card), static fleet (`internal/fleet`: refresh at start, every TTL/3, every 2 s while a peer fails), `reeve probe` (signed) and `reeve list`; `GET /v1/card` pulls cached under the peer address (trimmed or verified, never a stripped signature); `serverInfo.methods`; the review fix cycle (duplicate-key and scalar-id checks, the six-field trimmed card, concurrent tool probes with deadlines, atomic node-key creation, loopback default listener, per-verb files in `cmd/reeve`, JSON logs); govulncheck and `golangci-lint fmt --diff` in CI; `.goreleaser.yaml`; THREAT_MODEL.md | AC1: `reeve list` shows this node and its static peers, with stale and trimmed marked |
 | M2 | exec runner, policy engine (four gates, plan binding), pairing handshake with RFC 9421 (`pair.request`, `pending`, sealed `pair.poll`, `revoke`), audit hash chain, TLS auto, Tailscale resolver on Linux | AC2, AC5, AC10, AC19, AC21 |
 | M3 | MCP face on the daemon (`Stateless: true`), `reeve mcp serve` proxy, one-line registration, `approval_required` + `approve` | AC11, first five-minute demo |
 | M4 | transfer: manifest, CAS chunks, bundle, tar+zstd, pull URLs, fetch | AC7, AC8, AC9 |
@@ -249,7 +249,7 @@ Tests precede features where it is cheap (wire, filter, policy, manifest, path s
 
 ## 10. CI and tests
 
-- GitHub Actions matrix (ubuntu, macOS, Windows): `gofumpt -l`, `go vet`, `golangci-lint`, `go test -race` (race on ubuntu and macOS; it needs cgo on Windows), `CGO_ENABLED=0 GOOS=windows go build ./...` on every leg, `govulncheck`.
+- GitHub Actions matrix (ubuntu, macOS, Windows): `golangci-lint fmt --diff` (gofumpt, fails on any diff), `go vet`, `golangci-lint`, `govulncheck`, `go test -race` (race on ubuntu and macOS; it needs cgo on Windows), `CGO_ENABLED=0 GOOS=windows go build ./...` on every leg, `govulncheck`.
 - Unit, table-driven: wire error encoding, filter operators including semver `ge`, policy gates and plan binding, manifest hashing, Windows path rejection.
 - Fuzz: JCS hash against the RFC 8785 vectors; `--where` compiler round trip (sugar, filter, evaluate); manifest over random trees with ignored and secret files.
 - Integration with `httptest`: daemon plus `rpcclient` end to end with a fake runner; SSE resume with `Last-Event-ID`; approval timeout; idempotency conflict; trimmed cards by principal.
@@ -260,7 +260,7 @@ Tests precede features where it is cheap (wire, filter, policy, manifest, path s
 
 ## 11. Open decisions
 
-- Until pairing and network identity land in M2, a caller on loopback counts as the owner (same trust as the control socket) and every other caller gets `principal_unknown`.
+- Until pairing and network identity land in M2, a caller on loopback counts as the owner (same trust as the control socket) and every other caller gets `principal_unknown`. For the same reason the listener defaults to loopback; `network.trusted: true` is the explicit decision to widen it. A consequence for development: a static peer on a loopback address answers with its owner-tier signed card, and with no pinned key the fleet cache rejects it, so two daemons on one loopback do not see each other in `reeve list` until pairing pins keys; a peer reached over a LAN address serves the trimmed card and is cached.
 
 - Default port `4747` is a proposal.
 - Where OTel spans go when export is added, and in what form the threat model is published.

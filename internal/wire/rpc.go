@@ -6,7 +6,7 @@ import (
 	"fmt"
 )
 
-// MaxBody caps a request body (PROTOCOL §15).
+// MaxBody caps a request body (PROTOCOL section 15).
 const MaxBody = 1 << 20
 
 // Request is a JSON-RPC 2.0 request. Notifications are not used: id is required.
@@ -31,6 +31,9 @@ func DecodeRequest(body []byte) (*Request, *Error) {
 	if !json.Valid(body) {
 		return nil, NewError(CodeParseError, "parse_error", "request body is not valid JSON")
 	}
+	if key, dup := duplicateKey(body); dup {
+		return nil, Errf(CodeInvalidParams, "invalid_params", "duplicate object key %q", key)
+	}
 	var req Request
 	if err := unmarshal(body, &req); err != nil {
 		return nil, NewError(CodeInvalidRequest, "invalid_request", "request must be a JSON object")
@@ -44,8 +47,77 @@ func DecodeRequest(body []byte) (*Request, *Error) {
 	if len(req.ID) == 0 || bytes.Equal(req.ID, []byte("null")) {
 		return nil, NewError(CodeInvalidRequest, "invalid_request", "id is required; notifications are not supported")
 	}
+	// JSON-RPC 2.2: the id is a string, a number or null; null is refused
+	// above. Anything else must not be echoed back as a correlation id. The
+	// id stays opaque otherwise: 1.5 is answered with 1.5.
+	if id := bytes.TrimLeft(req.ID, " 	\r\n"); len(id) > 0 && id[0] != '"' && id[0] != '-' && (id[0] < '0' || id[0] > '9') {
+		return nil, NewError(CodeInvalidRequest, "invalid_request", "id must be a string or a number")
+	}
 	return &req, nil
 }
+
+// duplicateKey walks the raw tokens of body and returns the first key that
+// appears twice in one object, at any depth (PROTOCOL section 5: the input
+// has no duplicate keys). A decoded tree cannot answer this: encoding/json
+// has already kept only the last value. The same key in two different
+// objects is not a duplicate.
+//
+// body must be valid JSON, which DecodeRequest guarantees before calling.
+// On a token error the walk stops: the decoder does not move past a bad
+// byte, so More would keep offering it forever.
+func duplicateKey(body []byte) (string, bool) {
+	return (&keyWalker{dec: json.NewDecoder(bytes.NewReader(body))}).value()
+}
+
+// keyWalker is the state of one duplicateKey walk.
+type keyWalker struct {
+	dec    *json.Decoder
+	broken bool // a token error; every loop must stop
+}
+
+// value consumes one value and reports a duplicate key inside it.
+func (w *keyWalker) value() (string, bool) {
+	tok, err := w.dec.Token()
+	if err != nil {
+		w.broken = true
+		return "", false
+	}
+	delim, ok := tok.(json.Delim)
+	if !ok || delim != '{' && delim != '[' {
+		return "", false // a scalar value
+	}
+	if delim == '{' {
+		seen := map[string]struct{}{}
+		for w.more() {
+			keyTok, err := w.dec.Token()
+			if err != nil {
+				w.broken = true
+				return "", false
+			}
+			key := keyTok.(string) // inside an object every other token is a key
+			if _, dup := seen[key]; dup {
+				return key, true
+			}
+			seen[key] = struct{}{}
+			if k, dup := w.value(); dup {
+				return k, true
+			}
+		}
+	} else {
+		for w.more() {
+			if k, dup := w.value(); dup {
+				return k, true
+			}
+		}
+	}
+	if !w.broken {
+		_, _ = w.dec.Token() // the closing brace or bracket
+	}
+	return "", false
+}
+
+// more reports whether the container being walked has another element.
+func (w *keyWalker) more() bool { return !w.broken && w.dec.More() }
 
 // DecodeParams fills v from req.Params. Absent params leave v untouched.
 func DecodeParams(req *Request, v any) *Error {

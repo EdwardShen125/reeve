@@ -56,6 +56,22 @@ func TestCanonicalJSONRejectsUnrepresentableIntegers(t *testing.T) {
 	}
 }
 
+// jcs works in float64, so a non-zero literal that underflows to zero (1e-400)
+// would hash exactly like 0 while claiming to be something else. Canonical
+// must refuse it; a literal that is written as zero is fine however spelled.
+func TestCanonicalJSONRejectsUnderflowToZero(t *testing.T) {
+	for _, bad := range []string{`{"a":1e-400}`, `{"a":1e-324}`, `{"a":-1e-400}`, `{"a":1.5e-324}`, `{"a":{"b":[0.1e-400]}}`, `[2e-400]`} {
+		if _, err := CanonicalJSON([]byte(bad)); err == nil {
+			t.Errorf("%s underflows to zero and was accepted", bad)
+		}
+	}
+	for _, ok := range []string{`{"a":0}`, `{"a":-0.0}`, `{"a":0.0}`, `{"a":0e5}`, `{"a":-0e-5}`, `{"a":0.000}`, `{"a":5e-324}`, `{"a":1e-323}`} {
+		if _, err := CanonicalJSON([]byte(ok)); err != nil {
+			t.Errorf("%s rejected: %v", ok, err)
+		}
+	}
+}
+
 // Vectors from RFC 8785 Appendix B (the ones with unambiguous output).
 func TestRFC8785Vectors(t *testing.T) {
 	cases := map[string]string{

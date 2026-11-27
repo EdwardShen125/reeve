@@ -61,7 +61,7 @@ Revision 2 changes: the public interface is the MCP face and nothing else (secti
 - **Request signing.** RFC 9421, `alg="ed25519"`. Covered components: `@method`, `@target-uri`, `content-digest`, `reeve-protocol-version`, plus the `created`, `expires` and `nonce` parameters. The server rejects a reused nonce, a `created` or `expires` more than 5 minutes from its clock, and a `Content-Digest` that does not match the body. Chunk endpoints are signed the same way; signed download URLs (section 8.3) carry their own HMAC. An MCP client cannot sign, so on a network without identity it goes through the local proxy, which signs.
 - **`onBehalfOf`.** `_meta.onBehalfOf = {"subject": "user:alice", "kind": "human" | "agent", "name": "Alice"}` names who the orchestrator acts for. The audit row records principal and `onBehalfOf`; an approval decision records the deciding principal the same way. Policy MAY require `onBehalfOf` for `delegate`.
 - Every request carries `traceparent` (W3C Trace Context). The daemon stamps the trace id on every event and audit row. Span names are the method names; attributes are `reeve.node.id`, `reeve.job.id`, `reeve.target`, `reeve.event.kind`, `reeve.decision`. OpenTelemetry GenAI semantic conventions do not cover device execution yet; these stay `reeve.*` until a convention exists.
-- `Reeve-Protocol-Version: 1` on every request. A server MUST reject an unsupported major version with reason `unsupported_version`. Minor revisions only add optional fields; clients MUST ignore unknown fields and servers MUST accept them. `hello` returns the server's `capabilities` list (`mcp.tasks`, `mcp.mrtr`, `transfer.chunks`, `resources.artifacts`, `a2a.face`); a client MUST tolerate their absence. A method or field is marked deprecated in this document for one minor revision before removal in the next major; clients MUST treat `-32601` on an optional method as "unsupported", not as an error to surface.
+- `Reeve-Protocol-Version: 1` on every request. A server MUST reject an unsupported major version with reason `unsupported_version`. Minor revisions only add optional fields; clients MUST ignore unknown fields and servers MUST accept them. `hello` returns the server's `capabilities` list (`mcp.tasks`, `mcp.mrtr`, `transfer.chunks`, `resources.artifacts`, `a2a.face`); a client MUST tolerate their absence. `capabilities` is never a method list: `serverInfo.methods` names the internal RPC methods this server answers (section 7). A method or field is marked deprecated in this document for one minor revision before removal in the next major; clients MUST treat `-32601` on an optional method as "unsupported", not as an error to surface.
 - Request signing (HTTP Message Signatures, RFC 9421) is deferred; see section 18.
 
 ## 4. Envelope
@@ -117,6 +117,11 @@ Content-Type: application/json
 | -32010 | `approval_outcome_invalid` | an option id that was not offered, or an unknown outcome |
 | -32011 | `upgrade_failed` | the release manifest or asset failed verification, or the swap failed; the previous binary keeps running |
 | -32602 | `profile_unknown`, `worktree_gone` | a profile that does not exist on the target; a follow-up on a job whose worktree has been cleaned up (sync again) |
+| -32700 | `parse_error` | the body is not JSON |
+| -32600 | `invalid_request` | not a JSON object, `jsonrpc` is not `"2.0"`, `method` or `id` missing (notifications are not accepted), `id` is not a string or a number |
+| -32601 | `method_not_found` | unknown method; on an optional method it means unsupported |
+| -32602 | `invalid_params` | params do not decode, a key is duplicated anywhere in the body (section 5), `reeve.fleet` with `depth` above 1 |
+| -32603 | `internal_error` | an unexpected server fault |
 
 ## 5. Objects
 
@@ -174,8 +179,9 @@ Non-integer numbers appear only in a card's `load` and a job's `usage`; they are
 
 - `sig` = Ed25519 over the 32 raw bytes of `sha256(JCS(card without sig and stale))` (recipe above). `stale` is a serving hint set after signing, so a card served stale still verifies. `nodeId` is the first 8 bytes of the public key, hex, prefixed `ed19:`. The signing key is the node identity.
 - `capabilities[]` is the general fact list: `id` is namespaced, `status` in `ok | degraded | unavailable | denied`, optional `version`, `auth` (for `agent.*`) in `ok | expired | unknown`, and free `detail`. Third parties add their own ids. `toolchains` and `agents` are projections of `capabilities[]` for the common coding case and MUST be consistent with it; consumers SHOULD read `capabilities[]`.
-- Agent entries (`agent.*` capabilities and their `agents[]` projection) carry `profile` (the active reeve profile, `null` for the vendor's own default), `model` (the model the profile declares) and `endpoint` (the host of a custom base URL, `null` for the vendor's). They describe what the daemon applies at spawn, not what the vendor's files say; the vendor's files are never edited (section 8.6).
+- Agent entries (`agent.*` capabilities and their `agents[]` projection) carry `profile` (the active reeve profile, `null` for the vendor's own default), `model` (the model the profile declares) and `endpoint` (the host of a custom base URL, `null` for the vendor's). A `null` value means the vendor's own default and appears only on an owner's card; on every other tier the three keys are absent. They describe what the daemon applies at spawn, not what the vendor's files say; the vendor's files are never edited (section 8.6).
 - `presence.state` in `active | idle | locked | unknown`. `link.kind` in `lan | direct | relayed | unknown`.
+- `load.memUsed` is omitted while the daemon has not measured it; it is never written as `0`. `policy.exec` is `false` and `policy.delegate` is `[]` until the daemon can run them: a card states what the daemon does, not what is installed.
 - A card older than `expiresAt` is served with `stale:true`; placement treats `auth`, `presence` and `link` on a stale card as unknown and says so in `reason`.
 - A trimmed card (`trimmed:true`, no signature) is the projection for a principal with neither a pairing nor a recognized network identity: `schema`, `nodeId`, `name`, `os`, `presence.state` collapsed to `busy | unavailable` (`active` is busy, everything else unavailable), nothing else. A paired principal that is not the owner gets the full card re-signed without `profile`, `model` and `endpoint`, so the tiers cannot be relabelled. A paired principal or a recognized network identity gets the full signed card; `profile`, `model` and `endpoint` are present only for an owner principal (section 8.8). Serving an unsigned projection is not standard practice; it rests on transport trust. Signed per-principal projections are an open question (section 18). A trimmed card never carries `profile`, `model` or `endpoint`: an endpoint host can be an internal address.
 
@@ -284,9 +290,9 @@ Internal: proxy to daemon, daemon to daemon. Orchestrators never see this table;
 
 | Method | Params | Result |
 |---|---|---|
-| `reeve.hello` | `protocolVersion`, `clientInfo` | `serverInfo`, `principal`, `capabilities` |
+| `reeve.hello` | `protocolVersion`, `clientInfo` | `serverInfo` (name, version, `methods[]`), `principal`, `capabilities` |
 | `reeve.describe` | `target?`, `includeStale?` | Card |
-| `reeve.fleet` | `filter?`, `depth?` | Card[] (depth 1 max) |
+| `reeve.fleet` | `filter?`, `depth?` (default 1; above 1 is `-32602`) | Card[] (depth 1 max) |
 | `reeve.place` | `filter`, `limit?` | `{targets:[{card, reason}]}` |
 | `reeve.exec.prepare` | `target, cmd, cwd, env?, timeoutSec?, stdin?, egress?` | Plan |
 | `reeve.exec.run` | `planId` | Job |
@@ -466,7 +472,7 @@ data: {"seq":18,"kind":"dev.reeve/evt/approval.requested",...}
 
 ## 10. Peer rules
 
-- Peers find each other through a static list, mDNS `_reeve._tcp`, or overlay peer enumeration. Each daemon pulls cards (`fleet` with `depth:1`) and caches them until `expiresAt`. A pulled card's signature is verified only against a key pinned by pairing (section 8.8); without a pinned key the signature is dropped before caching, so an unverified signature is never passed on as a verified one. Refresh runs at once at start, then every TTL/3, and every 2 seconds while any peer is failing; a peer that stops answering keeps its last card, served with `stale:true` once it expires.
+- Peers find each other through a static list, mDNS `_reeve._tcp`, or overlay peer enumeration. Each daemon pulls each peer's `GET /v1/card` (what `reeve.fleet` with `depth:1` returns) and caches it under the peer's address, never under the `nodeId` the card claims. A pulled card is cached only if it is a trimmed card (no signature, `trimmed:true`) or its signature verifies against a key pinned by pairing (section 8.8); a signed card with no pinned key, an unsigned full card, a malformed `nodeId`, and a card claiming this node's own id or name are rejected, not cached. Strings from a peer lose their control characters at the cache boundary, before they reach a cache, a response or a terminal. Refresh runs at once at start, then every TTL/3, and every 2 seconds while any peer is failing; a peer that stops answering keeps its last card, served with `stale:true` once it expires.
 - Fleet merging never recurses more than one hop; loops are impossible because `depth` is capped.
 - Leases (`lease.acquire{resource:"gpu:0", ttl}`) are advisory and per node; placement honors them as a filter term.
 
@@ -547,6 +553,7 @@ All three map to `approval.requested{kind: command | file-write | egress, option
 | Setting | Value | Policy-overridable |
 |---|---|---|
 | card TTL / probe period | 60 s | no |
+| listen address | `127.0.0.1:4747` | yes; a non-loopback plaintext listener needs `network.trusted: true` until `tls: auto` lands |
 | SSE heartbeat | 15 s | no |
 | approval window | 10 min | yes; raise it when the human may be away, since the orchestrator's own UI is the only approval path |
 | profile verify call | one model request, 60 s cap | no |
@@ -568,11 +575,12 @@ All three map to `approval.requested{kind: command | file-write | egress, option
 A server MUST:
 
 - refuse a request with no principal (`-32001`) and never resolve to allow;
+- reject a body with duplicate keys, a non-scalar `id`, or a number that underflows to zero (`-32602`, `-32600`), so no two byte encodings of a request hash alike by accident;
 - recompute the plan hash on `run` and fail with `-32006` on mismatch;
 - match `optionId` against the offered options and treat anything else as not approved (`-32010`);
 - run the stored plan after approval and ignore later parameter edits;
 - include `reason` in every error and `rule` in every policy denial;
-- verify a pulled card's signature against the pinned key when there is one, and drop the signature when there is none;
+- cache a pulled card only when it is trimmed or its signature verifies against a pinned key, keyed by peer address and never by the `nodeId` the card claims;
 - serve trimmed cards to principals outside the owner's;
 - keep `toolchains` and `agents` consistent with `capabilities[]`;
 - canonicalize with RFC 8785 before every hash and signature, parse numbers without a float detour, and pass the RFC 8785 test vectors;
@@ -588,7 +596,7 @@ A server MUST:
 - write audit rows as a hash chain, `hash = sha256(JCS(row with prev))` with `prev` the previous row's hash, and make `reeve audit verify` fail on any edited, removed or reordered row;
 - verify the release manifest signature and the asset sha256 before swapping a binary, keep `reeve.prev`, and keep the previous binary running on any failure;
 - ignore event kinds it does not know;
-- refuse plaintext on a network not marked trusted and not encrypted by an overlay.
+- listen on loopback by default, and refuse a non-loopback plaintext listener unless the network is marked trusted or encrypted by an overlay.
 
 A client MUST:
 

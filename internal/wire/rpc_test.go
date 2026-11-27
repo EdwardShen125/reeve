@@ -47,6 +47,83 @@ func TestDecodeRequestRejects(t *testing.T) {
 	}
 }
 
+// PROTOCOL section 5: the input has no duplicate keys, and a request body with
+// duplicate keys is -32602. encoding/json keeps only the last one, so two
+// signers could read two different requests from the same bytes.
+func TestDecodeRequestRejectsDuplicateKeys(t *testing.T) {
+	cases := []struct{ name, body, key string }{
+		{"top level", `{"jsonrpc":"2.0","jsonrpc":"2.0","id":1,"method":"reeve.hello"}`, "jsonrpc"},
+		{"in params", `{"jsonrpc":"2.0","id":1,"method":"reeve.exec.run","params":{"planId":"p-1","planId":"p-2"}}`, "planId"},
+		{"nested in params", `{"jsonrpc":"2.0","id":1,"method":"reeve.exec.run","params":{"env":{"DOTNET_CLI_TELEMETRY_OPTOUT":"1","DOTNET_CLI_TELEMETRY_OPTOUT":"0"}}}`, "DOTNET_CLI_TELEMETRY_OPTOUT"},
+		{"inside an array element", `{"jsonrpc":"2.0","id":1,"method":"reeve.fleet","params":{"filter":{"all":[{"field":"os","field":"arch"}]}}}`, "field"},
+		{"in meta", `{"jsonrpc":"2.0","id":1,"method":"m","params":{"_meta":{"onBehalfOf":{"subject":"user:alice","subject":"user:mallory"}}}}`, "subject"},
+		{"duplicate id", `{"jsonrpc":"2.0","id":1,"id":2,"method":"reeve.hello"}`, "id"},
+	}
+	for _, c := range cases {
+		req, rpcErr := DecodeRequest([]byte(c.body))
+		if req != nil || rpcErr == nil {
+			t.Fatalf("%s: expected an rpc error", c.name)
+		}
+		if rpcErr.Code != CodeInvalidParams || rpcErr.Data == nil || rpcErr.Data.Reason != "invalid_params" {
+			t.Errorf("%s: got code=%d data=%+v", c.name, rpcErr.Code, rpcErr.Data)
+		}
+		if !strings.Contains(rpcErr.Message, c.key) {
+			t.Errorf("%s: message %q does not name the key %q", c.name, rpcErr.Message, c.key)
+		}
+	}
+	// The same key in two different objects is not a duplicate.
+	for _, ok := range []string{
+		`{"jsonrpc":"2.0","id":1,"method":"reeve.fleet","params":{"filter":{"all":[{"field":"os","op":"eq"},{"field":"arch","op":"eq"}]}}}`,
+		`{"jsonrpc":"2.0","id":1,"method":"m","params":{"a":{"b":1},"c":{"b":2},"d":[{"e":{"b":3}}]}}`,
+	} {
+		if _, rpcErr := DecodeRequest([]byte(ok)); rpcErr != nil {
+			t.Errorf("%s rejected: %+v", ok, rpcErr)
+		}
+	}
+}
+
+// A token error must stop the duplicate-key walk: the decoder does not move
+// past a bad byte, so a loop that only asks More spins forever. DecodeRequest
+// never hands the walk invalid JSON, and this test would hang if it did.
+func TestDecodeRequestMalformedInputIsAParseError(t *testing.T) {
+	for _, body := range []string{"[[[[[[\x84\x84\x84[]]]]]]]", `{"a":"0","a"0`, `{"jsonrpc":"","jsonrpc"`, `{"id":1,"id":`, `{"id":1,}`} {
+		req, rpcErr := DecodeRequest([]byte(body))
+		if req != nil || rpcErr == nil || rpcErr.Code != CodeParseError || rpcErr.Data.Reason != "parse_error" {
+			t.Errorf("%q: got %+v", body, rpcErr)
+		}
+	}
+}
+
+// JSON-RPC 2.2: id is a string, a number or null. An object, an array or a
+// boolean would be echoed back as if it were a valid correlation id.
+func TestDecodeRequestRejectsNonScalarID(t *testing.T) {
+	for _, id := range []string{`{"a":1}`, `[1]`, `[]`, `{}`, `true`, `false`} {
+		req, rpcErr := DecodeRequest([]byte(`{"jsonrpc":"2.0","id":` + id + `,"method":"reeve.hello"}`))
+		if req != nil || rpcErr == nil {
+			t.Fatalf("id %s: expected an rpc error", id)
+		}
+		if rpcErr.Code != CodeInvalidRequest || rpcErr.Data == nil || rpcErr.Data.Reason != "invalid_request" {
+			t.Errorf("id %s: got code=%d data=%+v", id, rpcErr.Code, rpcErr.Data)
+		}
+	}
+	// Numbers of any spelling are echoed as written; the id is opaque.
+	for _, id := range []string{`"abc"`, `""`, `7`, `0`, `-3`, `1.5`, `1e5`, `-0.0`} {
+		req, rpcErr := DecodeRequest([]byte(`{"jsonrpc":"2.0","id":` + id + `,"method":"reeve.hello"}`))
+		if rpcErr != nil {
+			t.Errorf("id %s rejected: %+v", id, rpcErr)
+			continue
+		}
+		if string(req.ID) != id {
+			t.Errorf("id %s echoed as %s", id, req.ID)
+		}
+	}
+	// Whitespace around the id is not part of it.
+	req, rpcErr := DecodeRequest([]byte("{\"jsonrpc\":\"2.0\",\"id\":\n 7 ,\"method\":\"reeve.hello\"}"))
+	if rpcErr != nil || string(req.ID) != "7" {
+		t.Errorf("id with surrounding whitespace: id=%s err=%+v", req.ID, rpcErr)
+	}
+}
+
 func TestDecodeParams(t *testing.T) {
 	var p struct {
 		Target string `json:"target"`

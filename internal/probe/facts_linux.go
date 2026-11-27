@@ -4,12 +4,15 @@ package probe
 
 import (
 	"bufio"
+	"context"
 	"os"
 	"strconv"
 	"strings"
 )
 
-func platformFacts(f *Facts) {
+// platformFacts reads /proc. Linux facts are plain files, so there is no
+// subprocess to bound; ctx is honored by the signature every platform shares.
+func platformFacts(_ context.Context, f *Facts) {
 	if cpu, err := os.Open("/proc/cpuinfo"); err == nil {
 		sc := bufio.NewScanner(cpu)
 		for sc.Scan() {

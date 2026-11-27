@@ -4,6 +4,9 @@ import (
 	"crypto/ed25519"
 	"crypto/rand"
 	"encoding/base64"
+	"encoding/json"
+	"maps"
+	"slices"
 	"testing"
 	"time"
 
@@ -26,6 +29,16 @@ func rich() wire.Card {
 	return c
 }
 
+// clone deep-copies every map and slice a tamper case could write through.
+func clone(c wire.Card) wire.Card {
+	c.Agents = slices.Clone(c.Agents)
+	c.Capabilities = slices.Clone(c.Capabilities)
+	c.GPUs = slices.Clone(c.GPUs)
+	c.Toolchains = maps.Clone(c.Toolchains)
+	c.Policy.Delegate = slices.Clone(c.Policy.Delegate)
+	return c
+}
+
 func TestSignAndVerify(t *testing.T) {
 	pub, priv := key(t)
 	signed, err := Sign(rich(), priv)
@@ -41,20 +54,26 @@ func TestSignAndVerify(t *testing.T) {
 	if err := Verify(signed, pub); err != nil {
 		t.Fatalf("a freshly signed card did not verify: %v", err)
 	}
-	tampered := signed
-	tampered.Name = "evil"
-	if err := Verify(tampered, pub); err == nil {
-		t.Error("a renamed card verified")
+	cases := []struct {
+		name   string
+		tamper func(c *wire.Card)
+	}{
+		{"a renamed card", func(c *wire.Card) { c.Name = "evil" }},
+		{"a relabelled trimmed flag", func(c *wire.Card) { c.Trimmed = true }},
+		{"an upgraded auth state", func(c *wire.Card) { c.Agents[0].Auth = "ok" }},
+		{"an upgraded capability status", func(c *wire.Card) { c.Capabilities[2].Status = "ok" }},
+		{"an added agent", func(c *wire.Card) { c.Agents = append(c.Agents, wire.AgentInfo{Name: "claude", Auth: "ok"}) }},
 	}
-	tampered = signed
-	tampered.Trimmed = true
-	if err := Verify(tampered, pub); err == nil {
-		t.Error("a relabelled trimmed flag verified")
+	for _, tc := range cases {
+		tampered := clone(signed)
+		tc.tamper(&tampered)
+		if err := Verify(tampered, pub); err == nil {
+			t.Errorf("%s verified", tc.name)
+		}
 	}
-	tampered = signed
-	tampered.Agents[0].Auth = "ok"
-	if err := Verify(tampered, pub); err == nil {
-		t.Error("an upgraded auth state verified")
+	// Every case worked on a copy; the signed card itself must be intact.
+	if err := Verify(signed, pub); err != nil {
+		t.Fatalf("a tamper case wrote through to the signed card: %v", err)
 	}
 	otherPub, _ := key(t)
 	if err := Verify(signed, otherPub); err == nil {
@@ -93,26 +112,61 @@ func TestStaleIsOutsideTheSignature(t *testing.T) {
 	}
 }
 
+// PROTOCOL section 5: a stranger gets schema, nodeId, name, os, a collapsed
+// presence.state and trimmed:true, nothing else, and never a signature. The
+// key set is checked on the marshalled bytes so no extra field can ride along.
 func TestProjectStrangerSeesFactsOnly(t *testing.T) {
 	c := rich()
-	s := Project(c, TierStranger, nil)
-	if !s.Trimmed || s.Sig != nil {
-		t.Fatalf("stranger projection is not unsigned and trimmed: %+v", s.Sig)
+	s := StrangerView(c)
+	b, err := json.Marshal(s)
+	if err != nil {
+		t.Fatal(err)
 	}
-	if s.Schema != wire.CardSchema || s.NodeID != c.NodeID || s.Name != "win11-pro" || s.OS != "windows" {
-		t.Errorf("stranger projection identity %+v", s)
+	want := `{"schema":"reeve.card/v1","nodeId":"ed19:9c1a7f04","name":"win11-pro","os":"windows","presence":{"state":"unavailable"},"trimmed":true}`
+	if string(b) != want {
+		t.Fatalf("stranger projection\n got %s\nwant %s", b, want)
 	}
-	if s.Presence.State != "unavailable" {
-		t.Errorf("unknown presence must collapse to unavailable, got %q", s.Presence.State)
+	var keys map[string]json.RawMessage
+	if err := json.Unmarshal(b, &keys); err != nil {
+		t.Fatal(err)
 	}
-	if s.Arch != "" || s.Shell != "" || s.CPU.Cores != 0 || s.MemGiB != 0 || len(s.GPUs) != 0 || len(s.Capabilities) != 0 ||
-		len(s.Toolchains) != 0 || len(s.Agents) != 0 || s.Load.CPU1m != 0 || s.Link.Kind != "" || s.Policy.Exec || !s.ProbedAt.IsZero() || !s.ExpiresAt.IsZero() || s.Stale {
-		t.Errorf("stranger projection leaks facts: %+v", s)
+	got := slices.Sorted(maps.Keys(keys))
+	if want := []string{"name", "nodeId", "os", "presence", "schema", "trimmed"}; !slices.Equal(got, want) {
+		t.Fatalf("key set %v want %v", got, want)
+	}
+	if string(keys["trimmed"]) != "true" {
+		t.Fatalf("trimmed is %s", keys["trimmed"])
 	}
 	busy := c
 	busy.Presence.State = "active"
-	if got := Project(busy, TierStranger, nil).Presence.State; got != "busy" {
+	if got := StrangerView(busy).Presence.State; got != "busy" {
 		t.Errorf("active presence must collapse to busy, got %q", got)
+	}
+}
+
+// The principal projection is a copy: writing through its map or slices must
+// not reach the owner card it was made from.
+func TestProjectPrincipalOwnsItsMapAndSlices(t *testing.T) {
+	owner := rich()
+	owner.GPUs = []wire.GPU{{Name: "RTX 4090", VRAMGiB: 24}}
+	p := Project(owner, TierPrincipal, nil)
+	p.Toolchains["dotnet"] = "0.0.0"
+	p.Policy.Delegate[0] = "evil"
+	p.GPUs[0].Name = "evil"
+	if owner.Toolchains["dotnet"] != "9.0.3" || owner.Policy.Delegate[0] != "codex" || owner.GPUs[0].Name != "RTX 4090" {
+		t.Fatalf("projection writes reached the owner card: dotnet=%q delegate=%q gpu=%+v", owner.Toolchains["dotnet"], owner.Policy.Delegate[0], owner.GPUs[0])
+	}
+}
+
+// Project knows two tiers. Anything else, TierStranger included, gets the
+// principal projection: the stranger view is a TrimmedCard, not a Card, and
+// the principal projection is the safe one to fall back to.
+func TestProjectUnknownTierIsThePrincipalTier(t *testing.T) {
+	for _, tier := range []Tier{TierStranger, Tier(7)} {
+		p := Project(rich(), tier, nil)
+		if p.Trimmed || p.Agents[0].Profile != "" || p.Toolchains["dotnet"] != "9.0.3" {
+			t.Errorf("tier %d: got a projection that is neither owner nor principal: %+v", tier, p)
+		}
 	}
 }
 
@@ -145,7 +199,7 @@ func TestProjectPrincipalSeesNoProfilesAndIsResigned(t *testing.T) {
 	}
 }
 
-func TestTierFor(t *testing.T) {
+func TestOwnerBitSelectsTheTier(t *testing.T) {
 	if TierFor(wire.Principal{Owner: true}) != TierOwner || TierFor(wire.Principal{Owner: false}) != TierPrincipal {
 		t.Fatal("tier mapping")
 	}

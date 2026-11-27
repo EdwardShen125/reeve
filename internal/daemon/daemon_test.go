@@ -8,9 +8,12 @@ import (
 	"encoding/json"
 	"io"
 	"log/slog"
+	"maps"
 	"net/http"
 	"net/http/httptest"
+	"slices"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -36,12 +39,14 @@ type testSrv struct {
 	priv ed25519.PrivateKey
 }
 
+var testMethods = []string{"reeve.hello", "reeve.describe", "reeve.fleet"}
+
 func builtCard(now time.Time) wire.Card {
 	return card.Build(card.BuildInput{
 		NodeID: "ed19:9c1a7f04", Name: "win11-pro", TransferMaxBytes: 10 << 30, Now: now,
 		Facts: probe.Facts{
 			Hostname: "win11-pro", OS: "windows", Arch: "amd64", Shell: "powershell", Cores: 16,
-			Toolchains: map[string]string{"dotnet": "9.0.3"}, Agents: []wire.AgentInfo{{Name: "codex", Version: "0.62.0", Auth: "unknown", Profile: "gateway"}},
+			Toolchains: map[string]string{"dotnet": "9.0.3"}, Agents: []wire.AgentInfo{{Name: "codex", Version: "0.62.0", Auth: "unknown", Profile: "gateway", Model: "m", Endpoint: "e"}},
 		},
 	})
 }
@@ -58,7 +63,8 @@ func newServerWith(t *testing.T, r identity.Resolver) testSrv {
 		Key:          priv,
 		Card:         builtCard(time.Now().UTC()),
 		Version:      "0.0.0-test",
-		Capabilities: []string{"reeve.hello", "reeve.describe"},
+		Methods:      testMethods,
+		Capabilities: []string{},
 		Log:          slog.New(slog.NewTextHandler(io.Discard, nil)),
 	})
 	return testSrv{s: s, h: s.Handler(), pub: pub, priv: priv}
@@ -107,6 +113,22 @@ func rpc(t *testing.T, h http.Handler, remoteAddr, method string, params any, he
 	return rec, &resp
 }
 
+// rpcRaw sends body verbatim and decodes the answer.
+func rpcRaw(t *testing.T, h http.Handler, remoteAddr, body string) (*httptest.ResponseRecorder, *wire.Response) {
+	t.Helper()
+	r := httptest.NewRequest(http.MethodPost, "/v1/rpc", strings.NewReader(body))
+	r.RemoteAddr = remoteAddr
+	rec := httptest.NewRecorder()
+	h.ServeHTTP(rec, r)
+	var resp wire.Response
+	if strings.Contains(rec.Header().Get("Content-Type"), "json") {
+		if err := json.Unmarshal(rec.Body.Bytes(), &resp); err != nil {
+			t.Fatalf("not a json-rpc body: %v: %s", err, rec.Body.String())
+		}
+	}
+	return rec, &resp
+}
+
 func get(t *testing.T, h http.Handler, path, remoteAddr string) *httptest.ResponseRecorder {
 	t.Helper()
 	r := httptest.NewRequest(http.MethodGet, path, nil)
@@ -116,7 +138,7 @@ func get(t *testing.T, h http.Handler, path, remoteAddr string) *httptest.Respon
 	return rec
 }
 
-func TestHelloReturnsPrincipalAndCapabilities(t *testing.T) {
+func TestHelloReturnsPrincipalMethodsAndCapabilities(t *testing.T) {
 	_, h := newServer(t)
 	rec, resp := rpc(t, h, "127.0.0.1:5000", "reeve.hello", wire.HelloParams{ProtocolVersion: "1"}, nil)
 	if rec.Code != 200 || resp.Error != nil {
@@ -140,11 +162,19 @@ func TestHelloReturnsPrincipalAndCapabilities(t *testing.T) {
 	if out.ServerInfo.Name != "reeve" || out.ServerInfo.Version != "0.0.0-test" || out.ServerInfo.NodeID != "ed19:9c1a7f04" {
 		t.Errorf("serverInfo %+v", out.ServerInfo)
 	}
+	// serverInfo.methods is the RPC surface; capabilities is the hello
+	// vocabulary, which in M1 is empty and still an array, never null.
+	if !slices.Equal(out.ServerInfo.Methods, testMethods) {
+		t.Errorf("serverInfo.methods %v", out.ServerInfo.Methods)
+	}
+	if out.Capabilities == nil || len(out.Capabilities) != 0 {
+		t.Errorf("capabilities %v (nil: %v)", out.Capabilities, out.Capabilities == nil)
+	}
+	if !strings.Contains(rec.Body.String(), `"capabilities":[]`) || strings.Contains(rec.Body.String(), `"capabilities":null`) {
+		t.Errorf("capabilities on the wire: %s", rec.Body.String())
+	}
 	if out.Principal.Subject != "local" || !out.Principal.Owner || out.Principal.Source != "loopback" {
 		t.Errorf("principal %+v", out.Principal)
-	}
-	if len(out.Capabilities) != 2 {
-		t.Errorf("capabilities %v", out.Capabilities)
 	}
 }
 
@@ -188,8 +218,14 @@ func TestCardIsProjectedPerTier(t *testing.T) {
 	} else if err := resultInto(t, resp, &c); err != nil {
 		t.Fatal(err)
 	}
-	if c.Sig == nil || c.Trimmed || c.Agents[0].Profile != "" || c.Agents[0].Name != "codex" {
+	if c.Sig == nil || c.Trimmed || len(c.Agents) != 1 {
 		t.Fatalf("principal tier: %+v / %+v", c.Sig, c.Agents)
+	}
+	if c.Agents[0].Profile != "" || c.Agents[0].Model != "" || c.Agents[0].Endpoint != "" || c.Agents[0].Name != "codex" {
+		t.Fatalf("principal tier leaks owner facts: %+v", c.Agents[0])
+	}
+	if a := agentCapability(c); a == nil || a.Profile != "" || a.Model != "" || a.Endpoint != "" {
+		t.Fatalf("principal tier leaks owner facts in capabilities: %+v", c.Capabilities)
 	}
 	if err := card.Verify(c, ts.pub); err != nil {
 		t.Fatalf("principal tier does not verify: %v", err)
@@ -199,8 +235,88 @@ func TestCardIsProjectedPerTier(t *testing.T) {
 	}
 	rec := get(t, ts.h, "/v1/card", "10.0.0.9:1")
 	var viaHTTP wire.Card
-	if err := json.Unmarshal(rec.Body.Bytes(), &viaHTTP); err != nil || rec.Code != 200 || viaHTTP.Trimmed || viaHTTP.Agents[0].Profile != "" {
+	if err := json.Unmarshal(rec.Body.Bytes(), &viaHTTP); err != nil || rec.Code != 200 || viaHTTP.Trimmed || len(viaHTTP.Agents) != 1 || viaHTTP.Agents[0].Profile != "" {
 		t.Fatalf("principal tier over HTTP: %d %s (%v)", rec.Code, rec.Body.String(), err)
+	}
+}
+
+// A peer's cached card reaches a non-owner the way this node's own card
+// does: without profile, model and endpoint, and without the signature,
+// which cannot cover the projection. The owner gets it as cached.
+func TestFleetProjectsPeerCardsForNonOwners(t *testing.T) {
+	now := time.Now().UTC()
+	peer := builtCard(now)
+	peer.NodeID, peer.Name, peer.OS = "ed19:0a0b0c0d0e0f1011", "mac-studio", "macos"
+	peerPub, peerPriv, _ := ed25519.GenerateKey(rand.Reader)
+	signed, err := card.Sign(peer, peerPriv)
+	if err != nil {
+		t.Fatal(err)
+	}
+	newFleet := func() *fleet.Fleet {
+		fl := fleet.New(fleet.Options{Keys: func(string) (ed25519.PublicKey, bool) { return peerPub, true }})
+		if err := fl.Put("http://10.0.0.5:4747", signed, now); err != nil {
+			t.Fatal(err)
+		}
+		return fl
+	}
+	peerCardOf := func(t *testing.T, cards []wire.Card) wire.Card {
+		t.Helper()
+		for _, c := range cards {
+			if c.NodeID == peer.NodeID {
+				return c
+			}
+		}
+		t.Fatalf("peer missing from %+v", cards)
+		return wire.Card{}
+	}
+
+	ts := newServerWith(t, fakeResolver{owner: false})
+	ts.s.opt.Fleet = newFleet()
+	var cards []wire.Card
+	if _, resp := rpc(t, ts.h, "10.0.0.9:1", "reeve.fleet", nil, nil); resp.Error != nil {
+		t.Fatal(resp.Error)
+	} else if err := resultInto(t, resp, &cards); err != nil {
+		t.Fatal(err)
+	}
+	if len(cards) != 2 {
+		t.Fatalf("fleet %+v", cards)
+	}
+	got := peerCardOf(t, cards)
+	if got.Sig != nil || got.Trimmed || len(got.Agents) != 1 || got.Agents[0].Profile != "" || got.Agents[0].Model != "" || got.Agents[0].Endpoint != "" {
+		t.Fatalf("peer card served to a non-owner unprojected: sig=%+v agents=%+v", got.Sig, got.Agents)
+	}
+	if a := agentCapability(got); a == nil || a.Profile != "" || a.Endpoint != "" {
+		t.Fatalf("peer capabilities served to a non-owner unprojected: %+v", got.Capabilities)
+	}
+	// This node's own card is still a signed card of the caller's tier.
+	if own := cards[len(cards)-1]; own.NodeID != ts.s.Card().NodeID {
+		t.Fatalf("order %+v", cards)
+	} else if own.Sig == nil || own.Agents[0].Profile != "" {
+		t.Fatalf("own card for a non-owner: %+v", own)
+	}
+	var described wire.Card
+	if _, resp := rpc(t, ts.h, "10.0.0.9:1", "reeve.describe", map[string]any{"target": "mac-studio"}, nil); resp.Error != nil {
+		t.Fatal(resp.Error)
+	} else if err := resultInto(t, resp, &described); err != nil {
+		t.Fatal(err)
+	}
+	if described.Sig != nil || described.Agents[0].Profile != "" {
+		t.Fatalf("describe of a peer served to a non-owner unprojected: %+v", described)
+	}
+
+	// The owner gets the cached card as-is, signature and profile included.
+	ts = newServerWith(t, identity.Chain{identity.Loopback{}})
+	ts.s.opt.Fleet = newFleet()
+	if _, resp := rpc(t, ts.h, "127.0.0.1:1", "reeve.fleet", nil, nil); resp.Error != nil {
+		t.Fatal(resp.Error)
+	} else if err := resultInto(t, resp, &cards); err != nil {
+		t.Fatal(err)
+	}
+	if got = peerCardOf(t, cards); got.Sig == nil || got.Sig.Value != signed.Sig.Value || got.Agents[0].Profile != "gateway" {
+		t.Fatalf("owner's view of a peer card: sig=%+v agents=%+v", got.Sig, got.Agents)
+	}
+	if err := card.Verify(got, peerPub); err != nil {
+		t.Fatalf("the owner's copy of a peer card no longer verifies: %v", err)
 	}
 }
 
@@ -223,6 +339,16 @@ func TestStaleCardIsServedWithTheHint(t *testing.T) {
 	if !strings.Contains(rec.Body.String(), `"stale":true`) {
 		t.Fatalf("GET /v1/card hid staleness: %s", rec.Body.String())
 	}
+	// The stranger view has no expiry, so it is never stale, even when the
+	// card behind it is.
+	rec = get(t, ts.h, "/v1/card", "192.0.2.9:1")
+	var stranger map[string]json.RawMessage
+	if err := json.Unmarshal(rec.Body.Bytes(), &stranger); err != nil {
+		t.Fatal(err)
+	}
+	if _, has := stranger["stale"]; has || strings.Contains(rec.Body.String(), "stale") {
+		t.Fatalf("the stranger view carries a stale hint: %s", rec.Body.String())
+	}
 }
 
 func TestFleetListsOnlyThisNode(t *testing.T) {
@@ -237,6 +363,24 @@ func TestFleetListsOnlyThisNode(t *testing.T) {
 	}
 }
 
+// reeve.fleet takes {depth}. Absent or 0 means 1, and 1 is the only depth
+// there is: anything else is invalid_params.
+func TestFleetDepthParam(t *testing.T) {
+	_, h := newServer(t)
+	for _, p := range []string{`{"depth":1}`, `{"depth":0}`, `{"depth":null}`} {
+		_, resp := rpcRaw(t, h, "127.0.0.1:1", `{"jsonrpc":"2.0","id":1,"method":"reeve.fleet","params":`+p+`}`)
+		if resp.Error != nil {
+			t.Errorf("%s: %+v", p, resp.Error)
+		}
+	}
+	for _, p := range []string{`{"depth":2}`, `{"depth":3}`, `{"depth":-1}`, `{"depth":1.5}`, `{"depth":"1"}`, `{"depth":true}`, `"x"`, `[]`} {
+		_, resp := rpcRaw(t, h, "127.0.0.1:1", `{"jsonrpc":"2.0","id":1,"method":"reeve.fleet","params":`+p+`}`)
+		if resp.Error == nil || resp.Error.Code != wire.CodeInvalidParams || resp.Error.Data.Reason != "invalid_params" {
+			t.Errorf("%s: got %+v, want -32602 invalid_params", p, resp.Error)
+		}
+	}
+}
+
 func TestUnknownMethod(t *testing.T) {
 	_, h := newServer(t)
 	for _, m := range []string{"reeve.exec.run", "tools/list"} {
@@ -247,29 +391,39 @@ func TestUnknownMethod(t *testing.T) {
 	}
 }
 
+// The version is a major with minor revisions: the major must be 1, and
+// anything after the dot is accepted.
 func TestVersionNegotiation(t *testing.T) {
 	_, h := newServer(t)
-	_, resp := rpc(t, h, "127.0.0.1:1", "reeve.hello", wire.HelloParams{ProtocolVersion: "1"}, map[string]string{"Reeve-Protocol-Version": "2"})
-	if resp.Error == nil || resp.Error.Code != wire.CodeUnsupportedVersion {
-		t.Errorf("header version 2: %+v", resp.Error)
+	for _, v := range []string{"1", "1.1", "1.0", "1.12"} {
+		_, resp := rpc(t, h, "127.0.0.1:1", "reeve.hello", wire.HelloParams{ProtocolVersion: "1"}, map[string]string{"Reeve-Protocol-Version": v})
+		if resp.Error != nil {
+			t.Errorf("header version %s: %+v", v, resp.Error)
+		}
+		_, resp = rpc(t, h, "127.0.0.1:1", "reeve.hello", wire.HelloParams{ProtocolVersion: v}, nil)
+		if resp.Error != nil {
+			t.Errorf("hello version %s: %+v", v, resp.Error)
+		}
 	}
-	_, resp = rpc(t, h, "127.0.0.1:1", "reeve.hello", wire.HelloParams{ProtocolVersion: "9"}, nil)
-	if resp.Error == nil || resp.Error.Code != wire.CodeUnsupportedVersion {
-		t.Errorf("hello version 9: %+v", resp.Error)
+	for _, v := range []string{"2", "10", "0", "2.0", "1x", "x1", "", " 1"} {
+		_, resp := rpc(t, h, "127.0.0.1:1", "reeve.hello", wire.HelloParams{ProtocolVersion: v}, nil)
+		if resp.Error == nil || resp.Error.Code != wire.CodeUnsupportedVersion {
+			t.Errorf("hello version %q: %+v", v, resp.Error)
+		}
+		if v == "" {
+			continue // an absent header is fine
+		}
+		_, resp = rpc(t, h, "127.0.0.1:1", "reeve.hello", wire.HelloParams{ProtocolVersion: "1"}, map[string]string{"Reeve-Protocol-Version": v})
+		if resp.Error == nil || resp.Error.Code != wire.CodeUnsupportedVersion {
+			t.Errorf("header version %q: %+v", v, resp.Error)
+		}
 	}
 }
 
 func TestEnvelopeErrors(t *testing.T) {
 	_, h := newServer(t)
 	raw := func(body string) *wire.Error {
-		r := httptest.NewRequest(http.MethodPost, "/v1/rpc", strings.NewReader(body))
-		r.RemoteAddr = "127.0.0.1:1"
-		rec := httptest.NewRecorder()
-		h.ServeHTTP(rec, r)
-		var resp wire.Response
-		if err := json.Unmarshal(rec.Body.Bytes(), &resp); err != nil {
-			t.Fatalf("%s: %v", body, err)
-		}
+		_, resp := rpcRaw(t, h, "127.0.0.1:1", body)
 		return resp.Error
 	}
 	if e := raw(`{`); e == nil || e.Code != wire.CodeParseError {
@@ -280,6 +434,38 @@ func TestEnvelopeErrors(t *testing.T) {
 	}
 	if e := raw(`{"jsonrpc":"2.0","id":1,"method":"reeve.hello","params":"x"}`); e == nil || e.Code != wire.CodeInvalidParams {
 		t.Errorf("params: %+v", e)
+	}
+}
+
+// headerCounter counts WriteHeader calls: net/http logs a superfluous one
+// and keeps the first status, so the test must see every call.
+type headerCounter struct {
+	http.ResponseWriter
+	calls atomic.Int32
+}
+
+func (h *headerCounter) WriteHeader(code int) {
+	h.calls.Add(1)
+	h.ResponseWriter.WriteHeader(code)
+}
+
+func TestOversizedBodyWritesTheHeaderOnce(t *testing.T) {
+	_, h := newServer(t)
+	body, _ := json.Marshal(map[string]any{"jsonrpc": "2.0", "id": 1, "method": "reeve.hello", "params": map[string]string{"pad": strings.Repeat("x", wire.MaxBody)}})
+	r := httptest.NewRequest(http.MethodPost, "/v1/rpc", bytes.NewReader(body))
+	r.RemoteAddr = "127.0.0.1:1"
+	rec := httptest.NewRecorder()
+	hc := &headerCounter{ResponseWriter: rec}
+	h.ServeHTTP(hc, r)
+	if rec.Code != http.StatusRequestEntityTooLarge {
+		t.Errorf("status %d, body %s", rec.Code, rec.Body.String())
+	}
+	if n := hc.calls.Load(); n != 1 {
+		t.Errorf("WriteHeader called %d times, want exactly 1", n)
+	}
+	var resp wire.Response
+	if err := json.Unmarshal(rec.Body.Bytes(), &resp); err != nil || resp.Error == nil || resp.Error.Code != wire.CodeInvalidRequest {
+		t.Errorf("error body: %s (%v)", rec.Body.String(), err)
 	}
 }
 
@@ -295,19 +481,66 @@ func TestHTTPSurfaces(t *testing.T) {
 	if err := json.Unmarshal(rec.Body.Bytes(), &wk); err != nil || rec.Code != 200 || wk.NodeID != "ed19:9c1a7f04" || wk.ProtocolVersion != "1" || wk.ServerVersion != "0.0.0-test" || wk.Endpoints["rpc"] != "/v1/rpc" {
 		t.Fatalf("well-known %d %s (%v)", rec.Code, rec.Body.String(), err)
 	}
+	// Only what is served is advertised: rpc and card until the event stream lands.
+	if want := map[string]string{"rpc": "/v1/rpc", "card": "/v1/card"}; !maps.Equal(wk.Endpoints, want) {
+		t.Fatalf("endpoints %v, want %v", wk.Endpoints, want)
+	}
 	rec = get(t, ts.h, "/v1/card", "192.0.2.1:1")
-	var stranger wire.Card
+	var stranger map[string]json.RawMessage
 	if err := json.Unmarshal(rec.Body.Bytes(), &stranger); err != nil || rec.Code != 200 {
 		t.Fatalf("stranger card %d %s (%v)", rec.Code, rec.Body.String(), err)
 	}
-	// The stranger projection is facts only and unsigned (PROTOCOL §5).
-	if !stranger.Trimmed || stranger.Sig != nil || stranger.Name != "win11-pro" || stranger.OS != "windows" || len(stranger.Agents) != 0 ||
-		len(stranger.Capabilities) != 0 || len(stranger.Toolchains) != 0 || stranger.Arch != "" || stranger.Policy.Exec {
-		t.Fatalf("stranger card leaks facts: %s", rec.Body.String())
+	// The stranger projection is facts only and unsigned (PROTOCOL section 5):
+	// exactly these six keys, so no zero-valued card field can ride along.
+	if got := slices.Sorted(maps.Keys(stranger)); !slices.Equal(got, []string{"name", "nodeId", "os", "presence", "schema", "trimmed"}) {
+		t.Fatalf("stranger card keys %v: %s", got, rec.Body.String())
+	}
+	if _, has := stranger["sig"]; has || strings.Contains(rec.Body.String(), `"sig"`) {
+		t.Fatalf("stranger card carries a signature: %s", rec.Body.String())
+	}
+	if string(stranger["trimmed"]) != "true" || string(stranger["name"]) != `"win11-pro"` || string(stranger["os"]) != `"windows"` {
+		t.Fatalf("stranger card facts: %s", rec.Body.String())
 	}
 	if rec = get(t, ts.h, "/v1/rpc", "127.0.0.1:1"); rec.Code != http.StatusMethodNotAllowed {
 		t.Errorf("GET /v1/rpc: %d", rec.Code)
 	}
+}
+
+// The listener's slowloris bounds: reads are bounded, idle keep-alives are
+// closed, and writes are not, because an SSE response in M3 stays open for
+// as long as the job runs.
+func TestNewHTTPServerTimeouts(t *testing.T) {
+	srv := NewHTTPServer(http.NotFoundHandler())
+	if srv.ReadTimeout != 30*time.Second || srv.IdleTimeout != 120*time.Second || srv.ReadHeaderTimeout != 10*time.Second {
+		t.Errorf("timeouts: read %v idle %v header %v", srv.ReadTimeout, srv.IdleTimeout, srv.ReadHeaderTimeout)
+	}
+	if srv.WriteTimeout != 0 {
+		t.Errorf("WriteTimeout %v must stay unset for SSE", srv.WriteTimeout)
+	}
+}
+
+// An error from a peer may carry no data; logging its reason must not panic.
+func TestReasonOfAnErrorWithoutData(t *testing.T) {
+	if got := errorReason(nil); got != "" {
+		t.Errorf("nil error: %q", got)
+	}
+	if got := errorReason(&wire.Error{Code: wire.CodeInternalError, Message: "x"}); got != "" {
+		t.Errorf("error without data: %q", got)
+	}
+	if got := errorReason(wire.NewError(wire.CodePolicyDenied, "policy_denied", "x")); got != "policy_denied" {
+		t.Errorf("error with data: %q", got)
+	}
+}
+
+// agentCapability is the card's agent.codex capability, the one that carries
+// profile, model and endpoint for the owner.
+func agentCapability(c wire.Card) *wire.Capability {
+	for i := range c.Capabilities {
+		if c.Capabilities[i].ID == card.CapPrefix+"agent.codex" {
+			return &c.Capabilities[i]
+		}
+	}
+	return nil
 }
 
 func waitFor(t *testing.T, what string, cond func() bool) {
@@ -347,12 +580,19 @@ func TestRefreshLoopReplacesAndSignsTheCard(t *testing.T) {
 func TestRefreshFailureKeepsTheLastCard(t *testing.T) {
 	ts := newServerWith(t, identity.Chain{identity.Loopback{}})
 	before := ts.s.Card()
-	ts.s.opt.Probe = func(context.Context) (wire.Card, error) { return wire.Card{}, context.DeadlineExceeded }
+	// Every probe fails, and each one announces itself, so the test knows
+	// the loop saw the failure and went on rather than guessing by sleeping.
+	calls := make(chan struct{}, 16)
+	ts.s.opt.Probe = func(context.Context) (wire.Card, error) {
+		calls <- struct{}{}
+		return wire.Card{}, context.DeadlineExceeded
+	}
 	ts.s.opt.RefreshInterval = 5 * time.Millisecond
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
 	go func() { _ = ts.s.Run(ctx) }()
-	time.Sleep(60 * time.Millisecond)
+	<-calls
+	<-calls // the loop survived one failure and probed again
 	after := ts.s.Card()
 	if !after.ProbedAt.Equal(before.ProbedAt) || after.Sig == nil {
 		t.Fatal("a failed refresh replaced or unsigned the card")
@@ -365,10 +605,18 @@ func TestRefreshFailureKeepsTheLastCard(t *testing.T) {
 
 func TestFleetIncludesPeersAndDescribeResolvesThem(t *testing.T) {
 	ts := newServerWith(t, identity.Chain{identity.Loopback{}})
-	fl := fleet.New(fleet.Options{})
-	peer := builtCard(time.Now().UTC())
-	peer.NodeID, peer.Name, peer.Sig = "ed19:0a0b0c0d0e0f1011", "mac-studio", nil
-	fl.Put(peer, time.Now())
+	now := time.Now().UTC()
+	peerPub, peerPriv, _ := ed25519.GenerateKey(rand.Reader)
+	peer := builtCard(now)
+	peer.NodeID, peer.Name = "ed19:0a0b0c0d0e0f1011", "mac-studio"
+	signed, err := card.Sign(peer, peerPriv)
+	if err != nil {
+		t.Fatal(err)
+	}
+	fl := fleet.New(fleet.Options{Keys: func(string) (ed25519.PublicKey, bool) { return peerPub, true }})
+	if err := fl.Put("http://10.0.0.5:4747", signed, now); err != nil {
+		t.Fatal(err)
+	}
 	ts.s.opt.Fleet = fl
 
 	var cards []wire.Card
@@ -390,10 +638,31 @@ func TestFleetIncludesPeersAndDescribeResolvesThem(t *testing.T) {
 	} else if err := resultInto(t, resp, &c); err != nil {
 		t.Fatal(err)
 	}
-	if c.Name != "mac-studio" || c.NodeID != "ed19:0a0b0c0d0e0f1011" {
+	if c.Name != "mac-studio" || c.NodeID != "ed19:0a0b0c0d0e0f1011" || c.Sig == nil {
 		t.Fatalf("describe resolved the wrong card: %+v", c)
 	}
 	if _, resp := rpc(t, ts.h, "127.0.0.1:1", "reeve.describe", map[string]any{"target": "nope"}, nil); resp.Error == nil || resp.Error.Code != wire.CodeTargetUnavailable {
 		t.Fatalf("unknown target: %+v", resp.Error)
+	}
+}
+
+// A probe that ends with a context error is a failed probe like any other.
+func TestRunKeepsTheLastCardWhenTheProbeReportsTheContext(t *testing.T) {
+	ts := newServerWith(t, identity.Chain{identity.Loopback{}})
+	before := ts.s.Card()
+	calls := make(chan struct{}, 16)
+	ts.s.opt.Probe = func(context.Context) (wire.Card, error) {
+		calls <- struct{}{}
+		// A card and an error together: the error wins.
+		return builtCard(time.Now()), context.DeadlineExceeded
+	}
+	ts.s.opt.RefreshInterval = 5 * time.Millisecond
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	go func() { _ = ts.s.Run(ctx) }()
+	<-calls
+	<-calls
+	if after := ts.s.Card(); !after.ProbedAt.Equal(before.ProbedAt) {
+		t.Fatal("a card from an expired probe context replaced the last card")
 	}
 }

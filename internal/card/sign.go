@@ -5,16 +5,20 @@ import (
 	"encoding/base64"
 	"errors"
 	"fmt"
+	"maps"
+	"slices"
 
 	"github.com/EdwardShen125/reeve/internal/wire"
 )
 
-// Tier is how much of a card a caller may see (PROTOCOL §5, §8.8).
+// Tier is how much of a card a caller may see (PROTOCOL section 5, section 8.8).
 type Tier int
 
 const (
-	// TierStranger: no pairing and no recognized network identity. An unsigned
-	// projection with name, os and a collapsed presence state, nothing else.
+	// TierStranger: no pairing and no recognized network identity. The
+	// projection is a TrimmedCard (StrangerView), not a Card, so Project has
+	// no branch for it; passed to Project all the same, it yields the
+	// principal projection, the safe one.
 	TierStranger Tier = iota
 	// TierPrincipal: paired or recognized. The signed card without profile,
 	// model and endpoint.
@@ -35,7 +39,7 @@ func TierFor(p wire.Principal) Tier {
 // keyId is the node id, which is the first 8 bytes of the public key.
 func Sign(c wire.Card, key ed25519.PrivateKey) (wire.Card, error) {
 	c.Sig, c.Stale = nil, false
-	sum, err := wire.Digest(c)
+	sum, err := wire.DigestBytes(c)
 	if err != nil {
 		return wire.Card{}, fmt.Errorf("card: sign: %w", err)
 	}
@@ -59,7 +63,7 @@ func Verify(c wire.Card, pub ed25519.PublicKey) error {
 		return errors.New("card: malformed signature")
 	}
 	c.Sig, c.Stale = nil, false
-	sum, err := wire.Digest(c)
+	sum, err := wire.DigestBytes(c)
 	if err != nil {
 		return fmt.Errorf("card: verify: %w", err)
 	}
@@ -76,43 +80,54 @@ func WithStale(c wire.Card, stale bool) wire.Card {
 	return c
 }
 
+// StrangerView is the projection for an unresolved caller (PROTOCOL section
+// 5): schema, nodeId, name, os, presence.state collapsed to busy | unavailable
+// and trimmed:true. active is busy; everything else, unknown included, is
+// unavailable. It is never signed and carries no other fact.
+func StrangerView(c wire.Card) wire.TrimmedCard {
+	state := "unavailable"
+	if c.Presence.State == "active" {
+		state = "busy"
+	}
+	return wire.TrimmedCard{
+		Schema:   wire.CardSchema,
+		NodeID:   c.NodeID,
+		Name:     c.Name,
+		OS:       c.OS,
+		Presence: wire.Presence{State: state},
+		Trimmed:  true,
+	}
+}
+
 // Project returns the card as seen from a tier. The principal tier is
-// re-signed with key when the input is signed; the stranger tier is always
-// unsigned and carries facts only.
+// re-signed with key when the input is signed, and is a copy: its toolchains
+// map, delegate list and GPUs are cloned, so nothing the caller does to the
+// projection reaches the owner card. Project knows two tiers, owner and
+// principal; any other tier value, TierStranger included, is treated as the
+// principal tier, the safe one. An unresolved caller gets StrangerView, which
+// is a different shape.
 func Project(c wire.Card, tier Tier, key ed25519.PrivateKey) wire.Card {
-	switch tier {
-	case TierOwner:
+	if tier == TierOwner {
 		return c
-	case TierPrincipal:
-		c.Capabilities = append([]wire.Capability(nil), c.Capabilities...)
-		c.Agents = append([]wire.AgentInfo(nil), c.Agents...)
-		for i := range c.Capabilities {
-			c.Capabilities[i].Profile, c.Capabilities[i].Model, c.Capabilities[i].Endpoint = "", "", ""
-		}
-		for i := range c.Agents {
-			c.Agents[i].Profile, c.Agents[i].Model, c.Agents[i].Endpoint = "", "", ""
-		}
-		if c.Sig != nil {
-			c.Sig = nil
-			if key != nil {
-				if signed, err := Sign(c, key); err == nil {
-					c = signed
-				}
+	}
+	c.Toolchains = maps.Clone(c.Toolchains)
+	c.GPUs = slices.Clone(c.GPUs)
+	c.Policy.Delegate = slices.Clone(c.Policy.Delegate)
+	c.Capabilities = append([]wire.Capability(nil), c.Capabilities...)
+	c.Agents = append([]wire.AgentInfo(nil), c.Agents...)
+	for i := range c.Capabilities {
+		c.Capabilities[i].Profile, c.Capabilities[i].Model, c.Capabilities[i].Endpoint = "", "", ""
+	}
+	for i := range c.Agents {
+		c.Agents[i].Profile, c.Agents[i].Model, c.Agents[i].Endpoint = "", "", ""
+	}
+	if c.Sig != nil {
+		c.Sig = nil
+		if key != nil {
+			if signed, err := Sign(c, key); err == nil {
+				c = signed
 			}
 		}
-		return c
-	default:
-		state := "unavailable"
-		if c.Presence.State == "active" {
-			state = "busy"
-		}
-		return wire.Card{
-			Schema:   wire.CardSchema,
-			NodeID:   c.NodeID,
-			Name:     c.Name,
-			OS:       c.OS,
-			Presence: wire.Presence{State: state},
-			Trimmed:  true,
-		}
 	}
+	return c
 }

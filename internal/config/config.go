@@ -7,6 +7,7 @@ import (
 	"bytes"
 	"errors"
 	"fmt"
+	"io"
 	"io/fs"
 	"os"
 	"path/filepath"
@@ -45,7 +46,11 @@ const (
 
 // Config is reeve.yaml.
 type Config struct {
-	Node          Node                    `yaml:"node"`
+	Node Node `yaml:"node"`
+	// Listen is where the daemon accepts connections. The default is
+	// loopback only: TLS does not exist until M2 and an untrusted network
+	// must not see plaintext, so serve refuses ":4747" (every interface)
+	// unless network.trusted is true.
 	Listen        string                  `yaml:"listen"`
 	Network       Network                 `yaml:"network"`
 	Identity      Identity                `yaml:"identity"`
@@ -66,7 +71,7 @@ type Network struct {
 	TLS     string `yaml:"tls"`
 }
 
-// Identity selects network-identity sources (PROTOCOL §3).
+// Identity selects network-identity sources (PROTOCOL section 3).
 type Identity struct {
 	Tailscale string `yaml:"tailscale"`
 	MTLS      MTLS   `yaml:"mtls"`
@@ -173,7 +178,7 @@ type ClaudeProfile struct {
 // Default is the documented default configuration.
 func Default() *Config {
 	return &Config{
-		Listen:    ":4747",
+		Listen:    "127.0.0.1:4747",
 		Network:   Network{TLS: TLSAuto},
 		Identity:  Identity{Tailscale: TailscaleAuto},
 		Discovery: Discovery{MDNS: true},
@@ -189,57 +194,79 @@ func Default() *Config {
 	}
 }
 
-// Home is the data root: $REEVE_HOME or ~/reeve.
-func Home() string {
+// Home is the data root: $REEVE_HOME, else ~/reeve. Without either it is an
+// error that names the fix: there is no sensible default for where a node
+// key lives, and "." would put it wherever the daemon happened to start.
+func Home() (string, error) {
 	if h := os.Getenv("REEVE_HOME"); h != "" {
-		return h
+		return h, nil
 	}
 	home, err := os.UserHomeDir()
-	if err != nil {
-		home = "."
+	if err != nil || home == "" {
+		return "", errors.New("config: cannot determine the user home directory and REEVE_HOME is not set; set REEVE_HOME to the reeve data root")
 	}
-	return filepath.Join(home, "reeve")
+	return filepath.Join(home, "reeve"), nil
 }
 
 // Path is the default reeve.yaml location.
-func Path() string { return filepath.Join(Home(), "config", "reeve.yaml") }
+func Path() (string, error) {
+	home, err := Home()
+	if err != nil {
+		return "", err
+	}
+	return filepath.Join(home, "config", "reeve.yaml"), nil
+}
 
 // Load reads reeve.yaml. An empty path means the default location; a missing
 // default file yields the defaults. A missing explicit file is an error.
 func Load(path string) (*Config, error) {
-	explicit := path != ""
-	if !explicit {
-		path = Path()
+	if path != "" {
+		return load(path, true)
 	}
+	path, err := Path()
+	if err != nil {
+		return nil, err
+	}
+	return load(path, false)
+}
+
+// LoadFrom reads <home>/config/reeve.yaml under a data root the caller names
+// (a --home flag, typically), so nothing has to touch the environment. A
+// missing file is the defaults.
+func LoadFrom(home string) (*Config, error) {
+	return load(filepath.Join(home, "config", "reeve.yaml"), false)
+}
+
+// load is Load for one file. An empty or comment-only file is a file with no
+// settings, so the decoder's io.EOF means the defaults too.
+func load(path string, explicit bool) (*Config, error) {
 	c := Default()
 	// #nosec G304 -- the path is the user's own reeve.yaml / node key location.
 	raw, err := os.ReadFile(path)
 	if err != nil {
 		if !explicit && errors.Is(err, fs.ErrNotExist) {
-			return c.finalize()
+			return c, c.defaultsAndValidate()
 		}
 		return nil, fmt.Errorf("config: read %s: %w", path, err)
 	}
 	dec := yaml.NewDecoder(bytes.NewReader(raw))
 	dec.KnownFields(true)
-	if err := dec.Decode(c); err != nil {
+	if err := dec.Decode(c); err != nil && !errors.Is(err, io.EOF) {
 		return nil, fmt.Errorf("config: %s: %w", path, err)
 	}
 	var extra any
 	if err := dec.Decode(&extra); err == nil {
 		return nil, fmt.Errorf("config: %s: expected one YAML document", path)
 	}
-	return c, c.finalize2()
-}
-
-func (c *Config) finalize() (*Config, error) {
-	if err := c.finalize2(); err != nil {
+	if err := c.defaultsAndValidate(); err != nil {
 		return nil, err
 	}
 	return c, nil
 }
 
-func (c *Config) finalize2() error {
+// defaultsAndValidate fills what the file left unset and refuses values the
+// daemon would have to guess about.
+func (c *Config) defaultsAndValidate() error {
 	if c.Node.Name == "" {
 		h, err := os.Hostname()
 		if err != nil || h == "" {
@@ -301,18 +328,18 @@ func (b *ByteSize) UnmarshalYAML(n *yaml.Node) error {
 	if n.Tag == "!!int" {
 		v, err := strconv.ParseInt(strings.TrimSpace(n.Value), 10, 64)
 		if err != nil {
-			return fmt.Errorf("byte size %q: %w", n.Value, err)
+			return fmt.Errorf("config: byte size %q: %w", n.Value, err)
 		}
 		*b = ByteSize(v)
 		return nil
 	}
 	m := sizeRe.FindStringSubmatch(n.Value)
 	if m == nil || (m[2] == "" && m[3] != "") {
-		return fmt.Errorf("byte size %q is not a number or <n><unit>B", n.Value)
+		return fmt.Errorf("config: byte size %q is not a number or <n><unit>B", n.Value)
 	}
 	num, err := strconv.ParseFloat(m[1], 64)
 	if err != nil {
-		return fmt.Errorf("byte size %q: %w", n.Value, err)
+		return fmt.Errorf("config: byte size %q: %w", n.Value, err)
 	}
 	base := 1000.0
 	if m[3] == "i" {

@@ -4,6 +4,9 @@ import (
 	"context"
 	"errors"
 	"os/exec"
+	"strings"
+	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -48,7 +51,10 @@ func TestCollectReportsOnlyWhatAnswers(t *testing.T) {
 			return "", errors.New("exit status 1")
 		},
 	}
-	f := Collect(context.Background(), opts)
+	f, err := Collect(context.Background(), opts)
+	if err != nil {
+		t.Fatal(err)
+	}
 	if len(f.Toolchains) != 1 || f.Toolchains["git"] != "2.39.5" {
 		t.Errorf("toolchains %+v", f.Toolchains)
 	}
@@ -60,39 +66,174 @@ func TestCollectReportsOnlyWhatAnswers(t *testing.T) {
 	}
 }
 
+// A cancelled probe is an error, never a partial set of facts that would
+// replace a complete card.
+func TestCollectCancelledContextReturnsAnError(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	_, err := Collect(ctx, Options{})
+	if !errors.Is(err, context.Canceled) {
+		t.Fatalf("got %v, want context.Canceled", err)
+	}
+
+	// The same holds when the context ends while the tools are running, even
+	// though every command then answers with the same error.
+	ctx, cancel = context.WithCancel(context.Background())
+	opts := Options{
+		Toolchains: []string{"git"},
+		LookPath:   func(string) (string, error) { return "/x/git", nil },
+		Run: func(cctx context.Context, _ string) (string, error) {
+			cancel()
+			<-cctx.Done()
+			return "git version 2.39.5", nil
+		},
+	}
+	_, err = Collect(ctx, opts)
+	if !errors.Is(err, context.Canceled) {
+		t.Fatalf("context ended mid-probe: got %v, want context.Canceled", err)
+	}
+}
+
+// A tool that never finishes is absent, never present, and does not hold up
+// the probe past its deadline, whichever list it is on.
 func TestCollectSkipsCommandsThatMissTheDeadline(t *testing.T) {
 	opts := Options{
-		Toolchains: []string{"slow"},
+		Toolchains: []string{"slow", "git"},
+		Agents:     []string{"slow-agent", "codex"},
 		Timeout:    50 * time.Millisecond,
-		LookPath:   func(string) (string, error) { return "/bin/slow", nil },
-		Run: func(ctx context.Context, _ string) (string, error) {
+		LookPath:   func(string) (string, error) { return "/bin/x", nil },
+		Run: func(ctx context.Context, name string) (string, error) {
+			if name == "git" {
+				return "git version 2.39.5", nil
+			}
+			if name == "codex" {
+				return "codex-cli 0.144.6", nil
+			}
 			<-ctx.Done()
 			return "", ctx.Err()
 		},
 	}
 	started := time.Now()
-	f := Collect(context.Background(), opts)
-	if _, ok := f.Toolchains["slow"]; ok {
-		t.Fatal("a command that never answered was reported")
+	f, err := Collect(context.Background(), opts)
+	if err != nil {
+		t.Fatal(err)
 	}
-	if time.Since(started) > 2*time.Second {
-		t.Fatal("the deadline was not enforced")
+	if elapsed := time.Since(started); elapsed > 2*time.Second {
+		t.Fatalf("the deadline was not enforced: %v", elapsed)
+	}
+	// Two tools that each take the whole timeout still take one timeout, not
+	// two: the probes run concurrently.
+	if elapsed := time.Since(started); elapsed >= 2*opts.Timeout-20*time.Millisecond {
+		t.Fatalf("the probes ran one after the other: %v", elapsed)
+	}
+	if _, ok := f.Toolchains["slow"]; ok {
+		t.Fatal("a toolchain that never answered was reported")
+	}
+	for _, a := range f.Agents {
+		if a.Name == "slow-agent" {
+			t.Fatalf("an agent that never answered was reported: %+v", a)
+		}
+	}
+	if f.Toolchains["git"] != "2.39.5" || len(f.Agents) != 1 || f.Agents[0].Name != "codex" {
+		t.Fatalf("the tools that answered were lost: %+v %+v", f.Toolchains, f.Agents)
+	}
+}
+
+// Output order is the configured order, whatever order the probes finish in.
+func TestCollectOutputOrderIsDeterministic(t *testing.T) {
+	tools := []string{"a-first", "b-second", "c-third", "d-fourth", "e-fifth"}
+	agents := []string{"codex", "claude", "aider", "gemini"}
+	opts := Options{
+		Toolchains: tools,
+		Agents:     agents,
+		Timeout:    5 * time.Second,
+		LookPath:   func(string) (string, error) { return "/x", nil },
+		Run: func(_ context.Context, name string) (string, error) {
+			// The first name waits the longest, so the probes finish in
+			// reverse order.
+			for i, n := range append(append([]string{}, tools...), agents...) {
+				if n == name {
+					time.Sleep(time.Duration(len(tools)+len(agents)-i) * 3 * time.Millisecond)
+				}
+			}
+			return name + " 1.2.3", nil
+		},
+	}
+	for range 5 {
+		f, err := Collect(context.Background(), opts)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if got := f.SortedToolchains(); len(got) != len(tools) {
+			t.Fatalf("toolchains %v", got)
+		}
+		if len(f.Agents) != len(agents) {
+			t.Fatalf("agents %+v", f.Agents)
+		}
+		for i, a := range f.Agents {
+			if a.Name != agents[i] || a.Version != "1.2.3" {
+				t.Fatalf("agent %d is %s, want %s (configured order %v)", i, a.Name, agents[i], agents)
+			}
+		}
+	}
+}
+
+// A tool name is a command: anything outside [A-Za-z0-9_.-] is refused
+// before anything is looked up or run.
+func TestCollectRejectsInvalidToolNames(t *testing.T) {
+	for _, name := range []string{"git; rm -rf /", "../bin/git", "git --version", "git|cat", "git$(id)", "", "git\n", "gït", "a/b", "git\x00", "x y"} {
+		var calls atomic.Int32
+		opts := Options{
+			Toolchains: []string{"git", name},
+			LookPath:   func(string) (string, error) { calls.Add(1); return "/x", nil },
+			Run:        func(context.Context, string) (string, error) { calls.Add(1); return "", nil },
+		}
+		_, err := Collect(context.Background(), opts)
+		if err == nil || !strings.Contains(err.Error(), "tool name") {
+			t.Errorf("%q: accepted (%v)", name, err)
+		}
+		if n := calls.Load(); n != 0 {
+			t.Errorf("%q: LookPath or Run was called %d times", name, n)
+		}
+		opts.Toolchains, opts.Agents = nil, []string{name}
+		if _, err := Collect(context.Background(), opts); err == nil || !strings.Contains(err.Error(), "tool name") {
+			t.Errorf("agent %q: accepted (%v)", name, err)
+		}
+	}
+	// The documented names all pass.
+	for _, name := range append(append([]string{}, DefaultToolchains...), DefaultAgents...) {
+		if err := checkToolNames("toolchains", []string{name}); err != nil {
+			t.Errorf("%q: %v", name, err)
+		}
 	}
 }
 
 func TestCollectDefaultsCoverTheDocumentedToolchains(t *testing.T) {
-	var seen []string
+	// The collector probes concurrently, so the recording needs a lock.
+	var (
+		mu   sync.Mutex
+		seen = map[string]int{}
+	)
 	opts := Options{
 		LookPath: func(string) (string, error) { return "/x", nil },
 		Run: func(_ context.Context, name string) (string, error) {
-			seen = append(seen, name)
+			mu.Lock()
+			seen[name]++
+			mu.Unlock()
 			return "", errors.New("no")
 		},
 	}
-	Collect(context.Background(), opts)
+	if _, err := Collect(context.Background(), opts); err != nil {
+		t.Fatal(err)
+	}
 	want := map[string]bool{"git": true, "go": true, "node": true, "dotnet": true, "docker": true, "codex": true, "claude": true}
-	for _, n := range seen {
-		delete(want, n)
+	mu.Lock()
+	defer mu.Unlock()
+	for name, count := range seen {
+		delete(want, name)
+		if count != 1 {
+			t.Errorf("%s probed %d times", name, count)
+		}
 	}
 	if len(want) != 0 {
 		t.Fatalf("not probed: %v", want)

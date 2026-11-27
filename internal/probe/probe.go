@@ -5,6 +5,7 @@ package probe
 
 import (
 	"context"
+	"fmt"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -12,10 +13,16 @@ import (
 	"runtime"
 	"sort"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/EdwardShen125/reeve/internal/wire"
 )
+
+// PlatformTimeout bounds the platform fact probes as a group: the sysctl
+// calls on darwin, reg query and PowerShell on Windows. PowerShell's first
+// start can be slow, so a fact that misses it is left unknown, not guessed.
+const PlatformTimeout = 5 * time.Second
 
 // Facts is what the probe learned about this machine.
 type Facts struct {
@@ -47,9 +54,19 @@ var (
 	DefaultTimeout    = 5 * time.Second
 )
 
-// Collect runs the probes in order. Order is fixed so a card built from the
-// facts digests the same on every run of the same machine state.
-func Collect(ctx context.Context, opts Options) Facts {
+// toolNameRe is the only shape a tool name may have. A tool name is a
+// command that is looked up on PATH and run, so it is a plain word: no
+// separators, no shell syntax, no leading dash.
+var toolNameRe = regexp.MustCompile(`^[A-Za-z0-9_.-]+$`)
+
+// Collect runs the probes and returns what they learned. The platform facts
+// run first under PlatformTimeout; the tool probes run concurrently after
+// that, each under opts.Timeout, and land in the configured order so a card
+// built from the facts digests the same on every run of the same machine
+// state. The error is non-nil when ctx ended before the probe finished: the
+// facts are then partial and a caller must keep its last complete card
+// rather than build one from them.
+func Collect(ctx context.Context, opts Options) (Facts, error) {
 	if len(opts.Toolchains) == 0 {
 		opts.Toolchains = DefaultToolchains
 	}
@@ -58,6 +75,12 @@ func Collect(ctx context.Context, opts Options) Facts {
 	}
 	if opts.Timeout <= 0 {
 		opts.Timeout = DefaultTimeout
+	}
+	if err := checkToolNames("toolchain", opts.Toolchains); err != nil {
+		return Facts{}, err
+	}
+	if err := checkToolNames("agent", opts.Agents); err != nil {
+		return Facts{}, err
 	}
 	look, run := opts.LookPath, opts.Run
 	if look == nil {
@@ -69,21 +92,65 @@ func Collect(ctx context.Context, opts Options) Facts {
 	f := Facts{Cores: runtime.NumCPU(), Toolchains: map[string]string{}, Agents: []wire.AgentInfo{}}
 	f.Hostname, _ = os.Hostname()
 	f.OS, f.Arch, f.Shell = osName(runtime.GOOS), runtime.GOARCH, shell(look)
-	platformFacts(&f)
-	for _, name := range opts.Toolchains {
-		if v := version(ctx, look, run, name, opts.Timeout); v != "" {
-			f.Toolchains[name] = v
+	pctx, cancel := context.WithTimeout(ctx, PlatformTimeout)
+	platformFacts(pctx, &f)
+	cancel()
+
+	// Each tool may take up to opts.Timeout, and run one after the other
+	// seven would outlast the refresh budget, so they run concurrently. The
+	// results are written by index, so the order never depends on which
+	// probe finished first.
+	chainVersions := make([]string, len(opts.Toolchains))
+	agentVersions := make([]string, len(opts.Agents))
+	var wg sync.WaitGroup
+	for i, name := range opts.Toolchains {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			chainVersions[i] = version(ctx, look, run, name, opts.Timeout)
+		}()
+	}
+	for i, name := range opts.Agents {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			agentVersions[i] = version(ctx, look, run, name, opts.Timeout)
+		}()
+	}
+	wg.Wait()
+	for i, v := range chainVersions {
+		if v != "" {
+			f.Toolchains[opts.Toolchains[i]] = v
 		}
 	}
-	for _, name := range opts.Agents {
-		if v := version(ctx, look, run, name, opts.Timeout); v != "" {
-			f.Agents = append(f.Agents, wire.AgentInfo{Name: name, Version: v, Auth: "unknown"})
+	for i, v := range agentVersions {
+		if v != "" {
+			f.Agents = append(f.Agents, wire.AgentInfo{Name: opts.Agents[i], Version: v, Auth: "unknown"})
 		}
 	}
-	return f
+	if err := ctx.Err(); err != nil {
+		return f, fmt.Errorf("probe: %w", err)
+	}
+	return f, nil
 }
 
+// checkToolNames refuses a name that is not a plain command word, before
+// anything looks it up or runs it.
+func checkToolNames(kind string, names []string) error {
+	for _, name := range names {
+		if !toolNameRe.MatchString(name) {
+			return fmt.Errorf("probe: %s tool name %q is not [A-Za-z0-9_.-]+", kind, name)
+		}
+	}
+	return nil
+}
+
+// version is a tool's version, or "" when it is absent, failed to answer or
+// missed its deadline. An absent tool is never reported as present.
 func version(ctx context.Context, look func(string) (string, error), run func(context.Context, string) (string, error), name string, timeout time.Duration) string {
+	if !toolNameRe.MatchString(name) {
+		return ""
+	}
 	if _, err := look(name); err != nil {
 		return ""
 	}
@@ -105,9 +172,16 @@ func versionArgs(name string) []string {
 	return []string{"--version"}
 }
 
+// waitDelay bounds how long a command may linger after its context ends or
+// its pipes close: a tool that spawned a child holding the pipe must not
+// hold up the probe with it.
+const waitDelay = time.Second
+
 func runVersion(ctx context.Context, name string) (string, error) {
-	// #nosec G204 -- name is one of the fixed tool names in DefaultToolchains / DefaultAgents.
-	out, err := exec.CommandContext(ctx, name, versionArgs(name)...).CombinedOutput()
+	// #nosec G204 -- Collect refuses a name that is not [A-Za-z0-9_.-]+ before it gets here.
+	cmd := exec.CommandContext(ctx, name, versionArgs(name)...)
+	cmd.WaitDelay = waitDelay
+	out, err := cmd.CombinedOutput()
 	return string(out), err
 }
 

@@ -11,7 +11,7 @@ Reeve is the device layer for AI agents on machines you own, on any network that
 ```sh
 go build ./cmd/reeve   # one binary, no cgo
 ./reeve probe          # this machine's card, as JSON
-./reeve serve &        # daemon on :4747; callers on loopback are the owner
+./reeve serve &        # daemon on 127.0.0.1:4747; callers on loopback are the owner
 ./reeve hello          # reeve.hello over loopback, printed
 ./reeve list           # the fleet a daemon sees: itself and its static peers
 make test race lint    # what CI runs
@@ -45,7 +45,7 @@ you:            y
                 -> diff +37/-12, TestResults.trx, 41k tokens, 6m12s
 ```
 
-Setup, once: `reeve probe` then `reeve serve` on each machine (it prints one registration line), and `claude mcp add reeve -- reeve mcp serve` or `codex mcp add reeve -- reeve mcp serve` in the orchestrator. Nothing else is typed by hand.
+Setup, once: `reeve probe` then `reeve serve` on each machine (it prints one registration line; it listens on loopback until `network.trusted: true` in `~/reeve/config/reeve.yaml` widens it to your network, TLS follows in M2), and `claude mcp add reeve -- reeve mcp serve` or `codex mcp add reeve -- reeve mcp serve` in the orchestrator. Nothing else is typed by hand.
 
 ## How it works
 
