@@ -64,7 +64,11 @@ jobs:
           go-version: "1.26"
           check-latest: true
       - run: make cross
-      - name: goreleaser
-        run: |
-          go run github.com/goreleaser/goreleaser/v2@v2.20.3 check
-          go run github.com/goreleaser/goreleaser/v2@v2.20.3 build --snapshot --single-target
+      # The prebuilt binary: goreleaser's own source needs a newer Go than the
+      # repository, and reeve builds with the toolchain it pins.
+      - uses: goreleaser/goreleaser-action@v6
+        with:
+          version: v2.20.3
+          install-only: true
+      - run: goreleaser check
+      - run: goreleaser build --snapshot --single-target
