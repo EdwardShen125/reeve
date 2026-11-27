@@ -132,6 +132,10 @@ func (e *Engine) Evaluate(p wire.Principal, plan wire.Plan) Decision {
 		if !p.Owner && !slices.Contains(p.Surfaces, SurfaceFor(plan.Op)) {
 			return deny("surface.exec", "%s is not a surface granted to %s", SurfaceFor(plan.Op), principalName(p))
 		}
+	case wire.OpTransferPush, wire.OpTransferPull:
+		if !p.Owner && !slices.Contains(p.Surfaces, SurfaceFor(plan.Op)) {
+			return deny("surface.transfer", "%s is not a surface granted to %s", SurfaceFor(plan.Op), principalName(p))
+		}
 	case "":
 		return deny("surface", "the plan names no operation")
 	default:
@@ -143,15 +147,51 @@ func (e *Engine) Evaluate(p wire.Principal, plan wire.Plan) Decision {
 	}
 	// Gate 3 and 4, on the operation.
 	var d Decision
-	if plan.Op == "exec" {
+	switch plan.Op {
+	case "exec":
 		d = e.exec(plan.Exec)
-	} else {
+	case wire.OpTransferPush, wire.OpTransferPull:
+		d = e.transfer(plan.Op, plan.Transfer)
+	default:
 		d = e.delegate(plan.Delegate)
 	}
 	if d.Allowed {
 		d.TimeoutSec = e.timeoutCap(timeout)
 	}
 	return d
+}
+
+// transfer is gate 3 for a file transfer: a push lands only under an
+// allowed root and a pull reads only under one. There is no approval and
+// no command; the bytes themselves are checked by the transfer store.
+func (e *Engine) transfer(op string, x *wire.TransferPlan) Decision {
+	if x == nil {
+		return deny("surface", "a transfer plan without a direction")
+	}
+	if x.Direction != op {
+		return deny("surface", "the plan is a %s but its transfer is a %s", op, x.Direction)
+	}
+	switch x.Direction {
+	case wire.OpTransferPush:
+		if x.Dest == "" {
+			return deny("repos.allow", "the push names no destination")
+		}
+		if !underAnyRoot(x.Dest, e.r.Repos) {
+			return deny("repos.allow", "%s is not an allowed root (policy.repos.allow)", x.Dest)
+		}
+	case wire.OpTransferPull:
+		if len(x.Paths) == 0 {
+			return deny("repos.allow", "the pull names no paths")
+		}
+		for _, p := range x.Paths {
+			if !underAnyRoot(p, e.r.Repos) {
+				return deny("repos.allow", "%s is not an allowed root (policy.repos.allow)", p)
+			}
+		}
+	default:
+		return deny("surface", "%q is not a transfer direction", x.Direction)
+	}
+	return Decision{Allowed: true}
 }
 
 // timeoutCap is the timeout the daemon enforces: the plan's own, unless

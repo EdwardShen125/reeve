@@ -248,6 +248,15 @@ type TransferRef struct {
 	Direction    string `json:"direction"`
 }
 
+// TransferPlan is a file transfer a plan describes: where a push lands
+// (Dest, a home:// root) or what a pull reads (Paths, home:// paths).
+// Direction is the plan's own op (transfer.push | transfer.pull).
+type TransferPlan struct {
+	Direction string   `json:"direction"`
+	Dest      string   `json:"dest,omitempty"`
+	Paths     []string `json:"paths,omitempty"`
+}
+
 // Plan is what an operation will do, hashed before approval.
 type Plan struct {
 	PlanID        string        `json:"planId"`
@@ -256,6 +265,7 @@ type Plan struct {
 	Target        string        `json:"target"`
 	Exec          *ExecPlan     `json:"exec,omitempty"`
 	Delegate      *DelegatePlan `json:"delegate,omitempty"`
+	Transfer      *TransferPlan `json:"transfer,omitempty"`
 	Transfers     []TransferRef `json:"transfers,omitempty"`
 	NeedsApproval bool          `json:"needsApproval"`
 	ApprovalKinds []string      `json:"approvalKinds,omitempty"`

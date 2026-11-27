@@ -144,6 +144,10 @@ func New(opt Options) *Server {
 	if opt.Jobs != nil {
 		opt.Capabilities = withMethods(opt.Capabilities, pairingCapability)
 	}
+	// The transfer methods go with the data root their store lives under.
+	if opt.Home != "" {
+		opt.Methods = withMethods(opt.Methods, transferMethods...)
+	}
 	s := &Server{opt: opt, log: opt.Log, mux: http.NewServeMux()}
 	if opt.Jobs != nil {
 		s.wirePairing()
@@ -155,6 +159,10 @@ func New(opt Options) *Server {
 	s.mux.HandleFunc("POST /v1/rpc", s.handleRPC)
 	s.mux.HandleFunc("GET /v1/card", s.handleCard)
 	s.mux.HandleFunc("GET /.well-known/reeve.json", s.handleWellKnown)
+	s.mux.HandleFunc("PUT /v1/transfers/{id}/chunks/{n}", s.handleChunkPut)
+	s.mux.HandleFunc("GET /v1/transfers/{id}/chunks/{n}", s.handleChunkGet)
+	s.mux.HandleFunc("GET /v1/transfers/{id}/file", s.handleTransferFile)
+	s.mux.HandleFunc("GET /v1/transfers/{id}/bundle.tar", s.handleTransferBundle)
 	return s
 }
 
@@ -392,7 +400,9 @@ func (s *Server) handleRPC(w http.ResponseWriter, r *http.Request) {
 			result = s.fleet(principal)
 		}
 	default:
-		if s.opt.Jobs != nil {
+		if s.opt.Home != "" && slices.Contains(transferMethods, req.Method) {
+			result, rpcErr = s.handleTransferMethod(req, principal)
+		} else if s.opt.Jobs != nil {
 			result, rpcErr = s.handleJobMethod(r.Context(), req, principal)
 		} else {
 			rpcErr = wire.Errf(wire.CodeMethodNotFound, "method_not_found", "method %q not found", req.Method)
@@ -454,13 +464,18 @@ func (s *Server) handleCard(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) handleWellKnown(w http.ResponseWriter, _ *http.Request) {
+	// Only what is served: the event stream arrives in M3. mcp is the
+	// same rpc endpoint reached with the Mcp-Method header; the chunk
+	// endpoints exist only on a daemon with a home (a store).
+	endpoints := map[string]string{"rpc": "/v1/rpc", "card": "/v1/card", "mcp": "/v1/rpc"}
+	if s.opt.Home != "" {
+		endpoints["transfer"] = "/v1/transfers/{id}/chunks/{n}"
+	}
 	s.writeJSON(w, http.StatusOK, wellKnown{
 		NodeID:          s.Card().NodeID,
 		ProtocolVersion: wire.ProtocolVersion,
 		ServerVersion:   s.opt.Version,
-		// Only what is served: the event stream arrives in M3. mcp is the
-		// same rpc endpoint reached with the Mcp-Method header.
-		Endpoints: map[string]string{"rpc": "/v1/rpc", "card": "/v1/card", "mcp": "/v1/rpc"},
+		Endpoints:       endpoints,
 	})
 }
 
