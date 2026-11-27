@@ -97,7 +97,9 @@ func TestEnsureNodeKeyFallsBackWhenHardLinksFail(t *testing.T) {
 
 	// A publish that cannot create the file is an error, and the candidate
 	// is discarded with it. (Root writes into a 0500 directory regardless.)
-	if os.Geteuid() == 0 {
+	// Windows ignores the mode and protects the directory with an ACL, so
+	// the premise cannot be built there.
+	if os.Geteuid() == 0 || runtime.GOOS == "windows" {
 		return
 	}
 	home := filepath.Join(root, "unwritable")
@@ -109,7 +111,7 @@ func TestEnsureNodeKeyFallsBackWhenHardLinksFail(t *testing.T) {
 	}
 	t.Cleanup(func() { _ = os.Chmod(filepath.Join(home, "identity"), 0o700) })
 	if _, err := EnsureNodeKey(home); err == nil {
-		t.Fatal("a key was returned that is not on disk")
+		t.Fatal("EnsureNodeKey succeeded although the identity directory is not writable")
 	}
 }
 

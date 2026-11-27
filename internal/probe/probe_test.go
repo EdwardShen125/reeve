@@ -102,29 +102,54 @@ func TestCollectSkipsCommandsThatMissTheDeadline(t *testing.T) {
 		Agents:     []string{"slow-agent", "codex"},
 		Timeout:    50 * time.Millisecond,
 		LookPath:   func(string) (string, error) { return "/bin/x", nil },
-		Run: func(ctx context.Context, name string) (string, error) {
-			if name == "git" {
-				return "git version 2.39.5", nil
-			}
-			if name == "codex" {
-				return "codex-cli 0.144.6", nil
-			}
-			<-ctx.Done()
-			return "", ctx.Err()
-		},
 	}
-	started := time.Now()
+	// Concurrency is proven by a barrier, not by the clock: each slow probe
+	// signals that it has entered and then waits for the other one. Run one
+	// after the other, the first would hold the floor until its deadline and
+	// the second would never find a partner; the barrier is met only when
+	// both probes are inside at once, on any scheduler and at any speed.
+	// (Collect runs the real platform facts first, which costs a few
+	// milliseconds of sysctl on macOS and hundreds of reg query and
+	// PowerShell on Windows: a wall-clock bound would measure that instead.)
+	var (
+		mu      sync.Mutex
+		entered int
+		partner = make(chan struct{})
+		met     atomic.Bool
+	)
+	slow := func(ctx context.Context) (string, error) {
+		mu.Lock()
+		entered++
+		if entered == 2 {
+			close(partner)
+		}
+		mu.Unlock()
+		select {
+		case <-partner:
+			met.Store(true)
+			<-ctx.Done() // a real hang stays until its deadline
+		case <-ctx.Done():
+			mu.Lock()
+			entered-- // left without a partner: not inside any more
+			mu.Unlock()
+		}
+		return "", ctx.Err()
+	}
+	opts.Run = func(ctx context.Context, name string) (string, error) {
+		switch name {
+		case "git":
+			return "git version 2.39.5", nil
+		case "codex":
+			return "codex-cli 0.144.6", nil
+		}
+		return slow(ctx)
+	}
 	f, err := Collect(context.Background(), opts)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if elapsed := time.Since(started); elapsed > 2*time.Second {
-		t.Fatalf("the deadline was not enforced: %v", elapsed)
-	}
-	// Two tools that each take the whole timeout still take one timeout, not
-	// two: the probes run concurrently.
-	if elapsed := time.Since(started); elapsed >= 2*opts.Timeout-20*time.Millisecond {
-		t.Fatalf("the probes ran one after the other: %v", elapsed)
+	if !met.Load() {
+		t.Fatal("the probes ran one after the other: the two slow probes were never inside at once")
 	}
 	if _, ok := f.Toolchains["slow"]; ok {
 		t.Fatal("a toolchain that never answered was reported")
