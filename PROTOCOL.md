@@ -4,7 +4,7 @@ Status: normative for the wire. [DESIGN.md](DESIGN.md) owns the requirements; th
 
 Protocol version: `1`, revision 2.
 
-Revision 2 changes: the public interface is the MCP face and nothing else (section 1); filters are structured objects and the DSL is CLI sugar (section 5); approval requests and outcomes follow the ACP option shape (section 5); cards carry a namespaced `capabilities[]` (section 5); event kinds are namespaced (section 5); `_meta.onBehalfOf` records who the orchestrator acts for (section 3); artifacts are readable without a local proxy (section 8.4); `deadline` became `timeoutSec`; `~` is banned from the wire; the canonicalization rules behind every hash are written out (section 5).
+Revision 2 changes: the public interface is the MCP face and nothing else (section 1); filters are structured objects and the DSL is CLI sugar (section 5); approval requests and outcomes follow the ACP option shape (section 5); cards carry a namespaced `capabilities[]` (section 5); event kinds are namespaced (section 5); `_meta.onBehalfOf` records who the orchestrator acts for (section 3); artifacts are readable without a local proxy (section 8.4); `deadline` became `timeoutSec`; `~` is banned from the wire; the canonicalization rules behind every hash are written out (section 5); profiles, doctor, setup and login assistance are specified (sections 5, 7, 8); the terminal `job.phase` event carries the job summary so a polling client gets the whole result (section 5).
 
 ## 0. Principles
 
@@ -150,12 +150,12 @@ Non-integer numbers appear only in a card's `load` and a job's `usage`; they are
    {"id":"dev.reeve/cap/shell","status":"ok"},
    {"id":"dev.reeve/cap/toolchain.dotnet","version":"9.0.3","status":"ok"},
    {"id":"dev.reeve/cap/toolchain.node","version":"22.11.0","status":"ok"},
-   {"id":"dev.reeve/cap/agent.codex","version":"0.62.0","status":"ok","auth":"ok"},
+   {"id":"dev.reeve/cap/agent.codex","version":"0.62.0","status":"ok","auth":"ok","profile":"gateway","model":"gpt-6.1-sol","endpoint":"llm.internal"},
    {"id":"dev.reeve/cap/agent.claude","version":"2.1.4","status":"degraded","auth":"expired"},
    {"id":"dev.reeve/cap/gpu.nvidia","status":"ok","detail":"RTX 4090 24GiB"},
    {"id":"dev.reeve/cap/camera","status":"denied"}],
  "toolchains":{"dotnet":"9.0.3","node":"22.11.0"},
- "agents":[{"name":"codex","version":"0.62.0","auth":"ok"},
+ "agents":[{"name":"codex","version":"0.62.0","auth":"ok","profile":"gateway","model":"gpt-6.1-sol","endpoint":"llm.internal"},
            {"name":"claude","version":"2.1.4","auth":"expired"}],
  "presence":{"state":"idle","idleSec":1200},
  "load":{"cpu1m":0.12,"memUsed":0.31},
@@ -168,9 +168,10 @@ Non-integer numbers appear only in a card's `load` and a job's `usage`; they are
 
 - `sig` = Ed25519 over the digest of `JCS(card without sig)` (recipe above). `nodeId` is the first 8 bytes of the public key, hex, prefixed `ed19:`. The signing key is the node identity.
 - `capabilities[]` is the general fact list: `id` is namespaced, `status` in `ok | degraded | unavailable | denied`, optional `version`, `auth` (for `agent.*`) in `ok | expired | unknown`, and free `detail`. Third parties add their own ids. `toolchains` and `agents` are projections of `capabilities[]` for the common coding case and MUST be consistent with it; consumers SHOULD read `capabilities[]`.
+- Agent entries (`agent.*` capabilities and their `agents[]` projection) carry `profile` (the active reeve profile, `null` for the vendor's own default), `model` (the model the profile declares) and `endpoint` (the host of a custom base URL, `null` for the vendor's). They describe what the daemon applies at spawn, not what the vendor's files say; the vendor's files are never edited (section 8.6).
 - `presence.state` in `active | idle | locked | unknown`. `link.kind` in `lan | direct | relayed | unknown`.
 - A card older than `expiresAt` is served with `stale:true`; placement treats `auth`, `presence` and `link` on a stale card as unknown and says so in `reason`.
-- A trimmed card (`trimmed:true`, no signature) is a projection for a principal outside the owner's: `name`, `os`, `presence.state` collapsed to `busy | unavailable`, nothing else. Serving an unsigned projection is not standard practice; it rests on transport trust. Signed per-principal projections are an open question (section 18).
+- A trimmed card (`trimmed:true`, no signature) is a projection for a principal outside the owner's: `name`, `os`, `presence.state` collapsed to `busy | unavailable`, nothing else. Serving an unsigned projection is not standard practice; it rests on transport trust. Signed per-principal projections are an open question (section 18). A trimmed card never carries `profile`, `model` or `endpoint`: an endpoint host can be an internal address.
 
 ### Filter
 
@@ -207,6 +208,7 @@ Non-integer numbers appear only in a card's `load` and a job's `usage`; they are
  "state":"auth-required","phase":"running",
  "principal":"ed19:0b77…","onBehalfOf":{"subject":"user:alice","kind":"human","name":"Alice"},
  "createdAt":"…","updatedAt":"…","deadline":"…",
+ "sessionId":"…","result":{"baseCommit":"…","headCommit":"…","diffstat":"+37/-12","finalMessage":"…"},
  "history":[...messages...],"artifacts":[...],"usage":{"inputTokens":41200,"outputTokens":3810,"costUsd":null},
  "lastEventSeq":17}
 ```
@@ -226,6 +228,8 @@ Non-integer numbers appear only in a card's `load` and a job's `usage`; they are
 ```
 
 Kinds, all under the `dev.reeve/evt/` prefix: `job.phase`, `sync.progress`, `agent.message`, `tool.call`, `tool.result`, `file.edit`, `approval.requested`, `approval.resolved`, `artifact.created`, `usage.report`, `log.line`. Third-party kinds use their own reverse-domain prefix. A receiver MUST ignore a kind it does not know (it MAY persist the raw event) and MUST NOT treat it as an error.
+
+`job.phase` at a terminal state carries `payload.summary`: the job's `usage`, `artifacts`, `result` and the last agent message. A client that only polls `job_events` therefore holds the whole result without a `jobs.get` call. `auth.required` carries a vendor login URL and code (section 8.7).
 
 ### Approval request and outcome (ACP shape)
 
@@ -295,6 +299,13 @@ Internal: proxy to daemon, daemon to daemon. Orchestrators never see this table;
 | `reeve.pending.list / approve / deny` | `requestId, surface?` | Pairing request |
 | `reeve.revoke` | `principal` | `void` |
 | `reeve.lease.acquire / release` | `resource, ttl` | lease |
+| `reeve.doctor` | `target?` | `{findings:[{subject, state, fix?}]}` |
+| `reeve.setup.prepare` | `target, agent` | Plan whose commands are the vendor's official installers verbatim, `approvalKinds:["install"]` |
+| `reeve.profile.list` | `target?` | Profile[] |
+| `reeve.profile.set` | `target, name, spec` | Card |
+| `reeve.agent.configure` | `target, profile, verify?` | Job: `finalizing` runs the verify call; `completed`, or rolled back and `failed` |
+| `reeve.agent.login` | `target, agent` | Job (detached; events carry `auth.required`) |
+| `reeve.secret.set` | `target, name`; the value travels only in the `X-Reeve-Secret` header | `{name, setAt}` |
 
 Rules:
 
@@ -366,6 +377,47 @@ An orchestrator with no local disk (a web or phone client connected directly to 
 - `resources/list` on the container `reeve://job/{jobId}` returns the job's artifacts.
 - `resources/read` on `reeve://job/{jobId}/artifact/{name}` returns the content inline (`blob`, base64) when it is at most 1 MiB; larger artifacts are returned as a `resource_link` to the signed chunk URL, plus `_meta.reeve.nextOffset` so a client without HTTP fetch ability can page with `_meta.reeve.offset`.
 
+### 8.5 Returning results
+
+Three kinds of result travel by three channels:
+
+| Kind | Examples | Channel |
+|---|---|---|
+| summary | terminal state, diffstat, usage, the agent's final message, `sessionId`, `baseCommit`, `headCommit` | the Job object: `jobs.get`, `tasks/get`, or the terminal `job.phase` summary |
+| process | messages, tool calls, edits, approval requests, log lines | the event stream (section 9) |
+| bytes | `changes.patch`, test results, build output, stdout beyond 1 MiB | artifacts on the target, listed on the job with `size` and `sha256`, fetched with `transfer.pull` or `resources/read` (8.4) |
+
+Finalizing on the target: the daemon stages the worktree (`git add -A`) and diffs it against the WIP commit the orchestrator sent, so untracked files are included; writes `changes.patch` and the declared outputs under `artifacts/<job-id>/`; commits the agent's changes on top as `headCommit`; emits `artifact.created` per file, then `usage.report`, then `job.phase` with the summary. The orchestrator applies the patch to the same base locally, or pushes the branch from the target. A failed finalization ends the job `failed`, but the agent's message, usage and the artifacts already written stay on the job.
+
+### 8.6 Profiles: model and endpoint changes from the orchestrator
+
+A profile is a named set of runtime overrides kept by reeve on the target (`agent_profiles` in `reeve.yaml`) and compiled when the daemon starts the agent: Codex as `--config key=value` arguments (including inline `model_providers.<id>` tables, `model_provider`, `model`, `model_reasoning_effort`) and `--profile`; Claude Code as environment (`ANTHROPIC_MODEL`, `ANTHROPIC_BASE_URL`, `ANTHROPIC_AUTH_TOKEN` or `ANTHROPIC_API_KEY`, `ANTHROPIC_CUSTOM_HEADERS`). The vendor's own configuration files are never written.
+
+Three scopes: `delegate({profile})` applies to one job; `agent.configure({target, profile, verify:true})` changes the machine default and is a policy mutation (approval per `policy.configure`, audit row, card updated); the orchestrator loops over targets for a fleet change. `profile.set` upserts a profile from the orchestrator.
+
+```
+agent_profiles:
+  gateway:
+    codex:  { model: gpt-6.1-sol,
+              provider: { id: gw, base_url: https://llm.internal, env_key: LLAM_KEY, wire_api: responses } }
+    claude: { model: claude-sonnet-5,
+              env: { ANTHROPIC_BASE_URL: https://llm.internal, ANTHROPIC_AUTH_TOKEN_FROM: LLAM_KEY } }
+policy:
+  delegate:  { default: codex, defaultProfile: gateway }
+  configure: approval          # owner | approval
+```
+
+- A profile names secrets (`env_key`, `*_FROM`); it never contains values. Values live in the target's OS keychain, set once by `reeve secret set <target> NAME` (CLI only; reads stdin; sends the value in the `X-Reeve-Secret` header over TLS). They MUST NOT appear in cards, events, logs, audit rows or idempotency storage, and there is no MCP tool for them, because tool arguments end up in orchestrator transcripts.
+- `verify` runs one minimal model call under the new profile before the switch is committed; failure restores the previous profile and puts the vendor's error text on the job. Known limits are reported as doctor findings, not guessed away: Codex `wire_api` must match what the endpoint serves; behind a non-Anthropic `ANTHROPIC_BASE_URL`, Claude Code turns off Remote Control and some connectors.
+- `delegate.default` picks the agent when a call names none; placement falls back along `delegate.defaultProfile` when an agent's `auth` is `expired`.
+
+### 8.7 Setup, doctor and login assistance
+
+- `doctor` turns cards into findings: an agent missing, `auth: expired`, a profile whose endpoint fails, a network without TLS. Each finding carries the exact fix: the vendor's official install command for the platform, the login command, the policy key.
+- `setup.prepare({target, agent})` builds a plan whose commands are the vendor's official installers verbatim (Codex: `chatgpt.com/codex/install.sh` or `install.ps1`, `brew install --cask codex`, `winget install -e --id OpenAI.Codex`; Claude Code: `claude.ai/install.sh` or `install.ps1`, `brew install --cask claude-code`, `winget install Anthropic.ClaudeCode`), with `approvalKinds:["install"]`; approval is always required. The plan runs through the normal exec gates; the daemon re-probes and the card shows the result. Reeve hosts no binaries of its own.
+- `agent.login({target, agent})` runs the vendor's login as a detached job. `codex login --device-auth` prints a URL and a code; they travel as `auth.required` events so the human completes the login from any device. Claude Code's login shows a URL and takes a pasted code on stdin; where that is impossible the finding names `claude setup-token` on a machine with a browser and the `CLAUDE_CODE_OAUTH_TOKEN` placement, with its known costs. The token lands in the vendor's own storage on the target; reeve never reads it.
+- On the orchestrator machine, `reeve setup` registers reeve into the Claude Code and Codex it finds through their own CLIs (`claude mcp add`, `codex mcp add`), never by editing their files.
+
 ## 9. Event stream
 
 ```
@@ -404,7 +456,7 @@ Capability ids are compared by exact string. New ids are added freely; an existi
 
 MCP 2026-07-28 Streamable HTTP on the same endpoint: one `POST /v1/rpc` per request, required `Mcp-Method` and `Mcp-Name` headers, `MCP-Protocol-Version` in the header and `_meta`, no session header. The response to a `tools/call` is either one JSON object or an SSE stream carrying request-scoped notifications and then the final response.
 
-Nine tools. `target` is a node name or node id. `Job`, `Card`, `Event` and `ApprovalRequest` are the objects of section 5.
+Thirteen tools. `target` is a node name or node id. `Job`, `Card`, `Event` and `ApprovalRequest` are the objects of section 5.
 
 | Tool | Input | Output | Annotations |
 |---|---|---|---|
@@ -412,11 +464,15 @@ Nine tools. `target` is a node name or node id. `Job`, `Card`, `Event` and `Appr
 | `place` | `{filter: Filter, limit?: int}` | `{targets:[{card: Card, reason: string}]}` | readOnly, idempotent, openWorld:false |
 | `exec` | `{target: string, cmd: string, cwd?: string, env?: object, timeoutSec?: int, egress?: bool}` | `Job`, or `{status:"approval_required", jobId, request: ApprovalRequest}` | `readOnlyHint:false`, `destructiveHint:true`, `idempotentHint:false`, `openWorldHint:true` |
 | `delegate` | `{target: string, agent: string, task: string, repo?: string, sync?: "wip"\|"head"\|"none", sessionId?: string, timeoutSec?: int}` | `Job`, or `approval_required` as above | `readOnlyHint:false`, `destructiveHint:true`, `idempotentHint:false`, `openWorldHint:true` |
-| `job_events` | `{jobId: string, cursor?: string, limit?: int, waitMs?: int}` | `{events: Event[], nextCursor: string, state: string}` | readOnly, openWorld:false |
+| `job_events` | `{jobId: string, cursor?: string, limit?: int, waitMs?: int}` | `{events: Event[], nextCursor: string, state: string, job?: Job}`; `job` is present once the state is terminal | readOnly, openWorld:false |
 | `approve` | `{jobId: string, requestId: string, outcome: {outcome:"selected", optionId:string} \| {outcome:"cancelled"}}` | `Job` | `readOnlyHint:false`, `destructiveHint:false`, `idempotentHint:false`, `openWorldHint:false` |
 | `push` (proxy only) | `{target: string, src: string, ignore?: string[], txId?: string, confirmHash?: string}` | step 1: `{txId, manifest summary, needsConfirm}`; step 2 (with `txId` and `confirmHash`): `{txId, staged, files, bytes}` | `destructiveHint:true`, `openWorldHint:false` |
 | `pull` (proxy only) | `{target: string, jobId: string, glob: string, dest: string}` | `{files:[{path, size, sha256}]}` | readOnly on the remote, writes `dest` locally; `openWorldHint:false` |
 | `fetch` | `{target: string, url: string, dest: string, sha256: string}` | `Job` | `destructiveHint:true`, `openWorldHint:true` |
+| `doctor` | `{target?: string}` | `{findings:[{subject, state, fix?}]}` | readOnly, idempotent, openWorld:false |
+| `setup` | `{target: string, agent: string}` | `approval_required` with the install plan, then `Job`; the daemon re-probes at the end | `destructiveHint:true`, `idempotentHint:false`, `openWorldHint:true`; approval always |
+| `profile_set` | `{target: string, name: string, spec: object}` | `Card` | `destructiveHint:true`, `openWorldHint:false`; policy mutation |
+| `agent_configure` | `{target: string, profile: string, verify?: bool}` | `Job` | `destructiveHint:true`, `idempotentHint:true`, `openWorldHint:true`; policy mutation |
 
 Input schemas are JSON Schema 2020-12 objects with `additionalProperties:false`; the canonical files land in `schema/` with the first implementation and this table is normative for names until then. A paused job returned as `approval_required` carries the full ACP-shaped request so the orchestrator can render it in its own permission UI; the decision goes back through `approve` with the same `requestId`.
 
@@ -463,6 +519,8 @@ All three map to `approval.requested{kind: command | file-write | egress, option
 | card TTL / probe period | 60 s | no |
 | SSE heartbeat | 15 s | no |
 | approval window | 10 min | yes |
+| profile verify call | one model request, 60 s cap | no |
+| artifact and worktree retention | 7 days | yes |
 | single event | 64 KiB | no |
 | stdout tail kept inline | 1 MiB | yes |
 | inline artifact in `resources/read` | 1 MiB | no |
@@ -488,6 +546,10 @@ A server MUST:
 - verify every chunk and the whole manifest before `finalize` reports success;
 - honor `Last-Event-ID` on `/v1/events`;
 - record `principal` and `onBehalfOf` on the job and on every audit row;
+- carry the job summary on the terminal `job.phase` event and return the job from `job_events` once terminal;
+- treat `profile.set`, `agent.configure` and `setup` as policy mutations: approval per `policy.configure`, an audit row, never without a principal;
+- never write the vendor's configuration files, and never let a secret value reach a card, an event, a log line, an audit row or idempotency storage;
+- roll a profile back when its verify call fails and keep the previous profile on the card;
 - ignore event kinds it does not know;
 - refuse plaintext on a network not marked trusted and not encrypted by an overlay.
 
@@ -496,6 +558,7 @@ A client MUST:
 - send `Reeve-Protocol-Version`, `traceparent`, and `Idempotency-Key` on mutating methods;
 - ignore unknown fields and unknown event kinds;
 - verify signatures by re-parsing and canonicalizing, never by hashing received bytes;
+- send secret values only through `reeve secret set`, never as tool arguments;
 - treat `stale` card fields as unknown;
 - never send a path containing `~`;
 - never present a blanket skip-permissions as a substitute for routing an approval.
@@ -543,3 +606,6 @@ resources/read {"uri":"reeve://job/j-8f2/artifact/model.bin"}
 - The card extension URI and domain, and whether to propose the card as an A2A or OASF extension after three machines run it.
 - Remote-to-remote transfer: whether the originating proxy stays in the loop for confirmation or delegates it to the target owner's policy.
 - Fan-out to several targets and streaming stdin are not modeled; whether they belong in a later revision or in non-goals for good.
+- Whether `codex app-server` accepts per-thread configuration overrides; the fallback is starting it with `--config` arguments.
+- Keychain backends without cgo (macOS `security`, Windows DPAPI, Linux Secret Service over D-Bus) and the 0600 file fallback.
+- A `waitSec` on `delegate` for clients that would rather block than poll.

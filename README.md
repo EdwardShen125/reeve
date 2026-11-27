@@ -45,10 +45,12 @@ Setup, once: `reeve probe` then `reeve serve` on each machine (it prints one reg
 - **Files.** Push a repo with its uncommitted changes as a bundle, or a directory as content-addressed chunks; pull a job's artifacts back; or let the target fetch a large file itself. The manifest goes first: files, bytes and secret hits, then the bytes.
 - **Policy.** Enforced by the daemon on the target, not by prompts: allowed repos, commands, directories, durations, egress. Four gates: pairing, command surface, node policy, exec approval. An approval covers exactly the plan that was shown; changed parameters re-ask.
 - **Network.** Any IP network that reaches the machine. When the network carries identity (Tailscale peer identity, mTLS) reeve uses it; when it does not (a plain LAN) it pairs callers and issues revocable per-caller credentials. No cloud relay.
+- **Profiles.** Switch a machine's agent to another model or endpoint from the orchestrator: a named set of runtime overrides applied when the agent starts, verified by one live call, rolled back if it fails. The vendor's own config files are never edited; secrets are named, never kept in reeve's files.
+- **Doctor.** The card already knows what is missing; `doctor` says what to run, `setup` runs the vendor's official installer with approval and re-probes, `agent login` routes the vendor's device-code login back to wherever you are.
 
 ## Tools
 
-The public interface is MCP. Nine tools, each with a declared schema and annotations:
+The public interface is MCP. Thirteen tools, each with a declared schema and annotations:
 
 | Tool | Does |
 |---|---|
@@ -56,11 +58,15 @@ The public interface is MCP. Nine tools, each with a declared schema and annotat
 | `place` | machines matching a structured filter, each with a reason |
 | `exec` | run a command on a target; may pause for approval |
 | `delegate` | hand a goal to the agent on a target; may pause for approval |
-| `job_events` | a job's events by cursor; long-poll with `waitMs` |
+| `job_events` | a job's events by cursor; long-poll with `waitMs`; the full job once terminal |
 | `approve` | answer an approval with one of the options it offered |
 | `push` | send a local directory to a target (local proxy only) |
 | `pull` | fetch a job's artifacts to this machine (local proxy only) |
 | `fetch` | have the target download a URL itself, hash-checked |
+| `doctor` | what is wrong on a machine, and the exact fix |
+| `setup` | install a vendor's agent on a target with approval; re-probes |
+| `profile_set` | define or update a profile on a target |
+| `agent_configure` | switch a target's agent to a profile, verified |
 
 Artifacts are also MCP resources, so a client with no local disk can read them. Underneath, reeve is JSON-RPC 2.0 over HTTP with A2A's task vocabulary and ACP's permission shape; that layer is internal and may change.
 
@@ -73,7 +79,8 @@ A remote-exec daemon is a botnet primitive, so the defaults are the product:
 - **Approvals bind to a plan.** What gets approved is a hash of the exact plan; the stored plan is what runs; a decision must name an option the request offered. There is no skip-permissions fallback.
 - **Manifest-first transfer.** Files, bytes and secret-pattern hits (`.env`, `id_*`, `.npmrc` excluded by default) are shown before anything moves.
 - **Cards are trimmed per caller.** A principal outside the owner's sees busy or unavailable, not toolchains.
-- **No cloud relay, no vendor credentials.** Delegated work runs under the target machine's own agent login; reeve never holds it.
+- **No cloud relay; no vendor login tokens.** Delegated work runs under the target machine's own agent login. Provider API keys you hand to reeve live in the target's OS keychain and never appear in cards, events, logs or tool arguments.
+- **Vendor files stay untouched.** Model and endpoint changes are runtime overrides applied when the agent starts, verified by a live call, rolled back on failure.
 
 A written threat model lands before the first binary.
 
@@ -97,9 +104,11 @@ What users may rely on, in every version:
 - A card is live-probed and versioned. A stale card is labeled stale, never silently trusted.
 - A rejected action names the rule that rejected it.
 - An approval is bound to the exact plan shown. Changed parameters mean a new approval.
-- Delegated work runs under the target machine's own agent identity. Reeve never holds vendor credentials.
+- Results come back whole: the summary on the job, the process as events, bytes as checksummed artifacts.
+- Reeve never edits a vendor's configuration files; a model or endpoint switch is a verified runtime override.
+- Delegated work runs under the target machine's own agent identity. Reeve never holds vendor login tokens; provider API keys you give it live in the target's keychain.
 - Any IP network that reaches the machine works. Identity comes from the network when it has one, otherwise from a one-time pairing. No cloud relay either way.
-- The public interface is MCP: nine tools with declared schemas and annotations, artifacts as resources. The `reeve.*` RPC underneath is internal and may change between minor revisions.
+- The public interface is MCP: thirteen tools with declared schemas and annotations, artifacts as resources. The `reeve.*` RPC underneath is internal and may change between minor revisions.
 
 ## Roadmap
 
@@ -110,7 +119,9 @@ The first deliverable is a demo: an agent running a job on another machine withi
 - [ ] MCP face with tool schemas and annotations; one-line registration into Claude Code and Codex
 - [ ] delegate mode: Codex (app server over stdio) and Claude (CLI `stream-json` with an approval bridge, or ACP) adapters
 - [ ] Approval routing into the orchestrator's native permission prompt
+- [ ] doctor / setup: findings with exact fixes, approved installs, login assistance
 - [ ] Placement by structured constraints
+- [ ] Profiles: switch model or endpoint from the orchestrator, verified with rollback
 - [ ] Transfer: git bundle, chunked tar, fetch hints
 - [ ] Windows parity
 - [ ] A2A-compatible task wire

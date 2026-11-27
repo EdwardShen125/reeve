@@ -28,12 +28,13 @@ How reeve is built. [DESIGN.md](DESIGN.md) owns the what, [PROTOCOL.md](PROTOCOL
 | CLI | `github.com/spf13/cobra` v1.10.2 | ten verbs, flags with help, shell completion | stdlib `flag`: fine for three verbs |
 | mDNS | `github.com/grandcat/zeroconf` v1.0.0 | the common pure-Go choice; behind the Discovery seam | `hashicorp/mdns` |
 | Windows system calls | `golang.org/x/sys` v0.50.0 for job objects; `syscall.NewLazyDLL("user32.dll")` for `GetLastInputInfo` | no cgo | |
+| Keychain | macOS: `security` CLI; Windows: DPAPI through `syscall`; Linux: Secret Service over D-Bus (`github.com/godbus/dbus`), 0600 file fallback | provider keys a profile names must live on the target, not in reeve's files, and `CGO_ENABLED=0` stays | `zalando/go-keyring`: cgo on macOS |
 | Telemetry | `log/slog` JSON handler; hand-rolled W3C `traceparent` parse and format (one 55-character header) | the protocol requires propagation, not export | `go.opentelemetry.io/otel` v1.47.0 now: several modules for a demo; it goes behind the same seam later |
 | Helpers | `golang.org/x/sync` | errgroup for parallel probes, singleflight for fleet refresh | |
 | Build and release | Makefile; GoReleaser for six targets with checksums | not installed on this machine yet; added in M1 | |
 | Lint and checks | `gofumpt`, `go vet`, `golangci-lint` (installed), `govulncheck` | | |
 
-Direct dependencies: nine modules. Every addition changes this table.
+Direct dependencies: ten modules. Every addition changes this table.
 
 ### Hashing in `internal/wire`
 
@@ -68,11 +69,12 @@ Rules:
 - **Jobs are detached.** The request that starts a job returns; a goroutine owns the child process and the adapter. An SSE disconnect drops the stream, never the job. Only `jobs.cancel`, the plan's timeout, or daemon shutdown ends it. Shutdown is SIGTERM (or a control-socket `stop`): cancel running jobs (kill the process group on Unix, close the job object on Windows), flush the store, exit within 10 s.
 - **`POST /v1/rpc` carries two kinds of traffic.** The daemon reads the body (capped at 1 MiB; chunks have their own endpoints), decodes `method`, and routes by prefix: `reeve.*` to the internal dispatcher, everything else to the MCP `StreamableHTTPHandler` (`Stateless: true`). Same endpoint, same principal, two dispatch tables.
 - **One keypair per machine** (`identity/node.key`, ed25519). It signs cards when the machine serves and identifies the machine as a caller elsewhere. A machine that only orchestrates still has one. There is no separate client credential scheme.
+- **Doctor, setup, configure, login** are ordinary verbs on the same surfaces. `doctor` reads cards and recipes; `setup` builds a plan of the vendor's official install commands and runs it through the exec gates with approval always on; `agent configure` compiles a profile, switches it and runs one verify call with rollback; `agent login` runs the vendor's device-code login as a detached job whose URL and code travel as `auth.required` events. The daemon never writes `~/.codex` or `~/.claude`; secret values move only through `reeve secret set` and the target's keychain.
 
 ## 4. Packages and dependency rules
 
 ```
-cmd/reeve/            main; one file per verb: serve, mcp, probe, list, exec, run, cp, jobs, pending, policy, revoke, approve-bridge
+cmd/reeve/            main; one file per verb: serve, mcp, probe, list, exec, run, cp, jobs, pending, policy, revoke, doctor, setup, agent, secret, approve-bridge
 internal/wire/        Card, Plan, Job, Event, ApprovalRequest, Manifest, Filter; JSON-RPC codec; error codes; JCS hashing. Leaf: no I/O, imports nothing internal
 internal/config/      reeve.yaml (strict), paths (data root ~/reeve, REEVE_HOME override), env
 internal/identity/    Principal; ordered resolvers (tailscale, mtls, bearer); pairing (ed25519 per-caller tokens), pending, revoke
@@ -84,9 +86,11 @@ internal/jobs/         Job state machine, event append and read, idempotency key
 internal/store/       bbolt implementation; TTL GC
 internal/audit/       JSONL audit writer
 internal/exec/        process runner (proc_unix.go, proc_windows.go), stdout tail ring, detached jobs
-internal/agents/      Adapter interface; codex/ (app-server stdio client, vendored schema), claude/ (stream-json, bridge), acp/ (stdio); event normalization
+internal/agents/      Adapter interface; codex/ (app-server stdio client, vendored schema), claude/ (stream-json, bridge), acp/ (stdio); profile/ (runtime-override compiler: Codex `--config`, Claude environment); event normalization
 internal/transfer/    manifest, CAS chunks, bundle, tar+zstd, pull URL signing, fetch
 internal/discovery/   static list, mDNS, Tailscale peer enumeration
+internal/setup/        install recipes per platform and agent (vendor official installers only); doctor findings
+internal/secret/       provider keys by name: macOS security, Windows DPAPI, Linux Secret Service, 0600 file fallback
 internal/daemon/      HTTP wiring, job hub (SSE fan-out with cursors), control socket server
 internal/mcpface/     the nine tool definitions (schema and annotations); backends: local (in-process services) and remote (through rpcclient); stdio proxy and bridge servers
 internal/rpcclient/   internal RPC client: JSON-RPC over HTTP, SSE with Last-Event-ID, chunk upload and download
@@ -139,6 +143,14 @@ type Store  interface {
     // approvals, leases, pairings
 }
 ```
+
+```go
+// internal/agents/profile, internal/secret
+type Compiler interface { Compile(p Profile, agent string) (args []string, env []string, err error) }
+type SecretStore interface { Set(ctx context.Context, name, value string) error; Get(ctx context.Context, name string) (string, error) }
+```
+
+A profile holds names of secrets, never values: the compiler resolves nothing; at spawn the daemon reads the value from the target's keychain and puts it into the child's environment only. Profiles are opaque per-vendor maps, and the compiler is pinned by golden files per validated vendor version.
 
 Adapters:
 
@@ -217,13 +229,13 @@ An unknown platform, a missing file or an unknown key yields the conservative po
 
 | Milestone | Delivers | Done when |
 |---|---|---|
-| M0 | `go.mod` with the nine modules; `internal/wire` (types, codec, JCS hashing with RFC 8785 fuzz vectors); `internal/config`; `internal/daemon` serving `reeve.hello` and an unsigned `describe`; CI matrix on ubuntu, macOS, Windows | `curl` of `hello` returns the principal and capabilities on all three |
+| M0 | `go.mod` with the ten modules; `internal/wire` (types, codec, JCS hashing with RFC 8785 fuzz vectors); `internal/config`; `internal/daemon` serving `reeve.hello` and an unsigned `describe`; CI matrix on ubuntu, macOS, Windows | `curl` of `hello` returns the principal and capabilities on all three |
 | M1 | `probe`, signing, TTL loop, static fleet; `reeve probe`, `reeve list`; GoReleaser config | AC1 |
 | M2 | exec runner, policy engine (four gates, plan binding), bearer pairing (`pending`, `revoke`), TLS auto, Tailscale resolver on Linux | AC2, AC5, AC10 |
 | M3 | MCP face on the daemon (`Stateless: true`), `reeve mcp serve` proxy, one-line registration, `approval_required` + `approve` | AC11, first five-minute demo |
 | M4 | transfer: manifest, CAS chunks, bundle, tar+zstd, pull URLs, fetch | AC7, AC8, AC9 |
-| M5 | Codex adapter from recorded fixtures; Claude adapter with the bridge | AC3, AC4 |
-| M6 | `--where` sugar, leases, Windows parity pass, threat model document, signed releases | AC12 to AC14 |
+| M5 | Codex adapter from recorded fixtures; Claude adapter with the bridge; profiles (Codex `--config`, Claude environment), keychain, `agent_configure` with verify and rollback | AC3, AC4, AC16, AC17 |
+| M6 | `--where` sugar, leases, doctor, setup recipes, login job, Windows parity pass, threat model document, signed releases | AC12 to AC15, AC18 |
 
 Tests precede features where it is cheap (wire, filter, policy, manifest, path safety); adapters are built against recorded fixtures first and live processes second.
 
@@ -235,6 +247,7 @@ Tests precede features where it is cheap (wire, filter, policy, manifest, path s
 - Integration with `httptest`: daemon plus `rpcclient` end to end with a fake runner; SSE resume with `Last-Event-ID`; approval timeout; idempotency conflict; trimmed cards by principal.
 - Adapter fixtures: recorded `codex app-server` and `claude -p` sessions replayed; approval round trips against a fake bridge. Live runs only in the macOS leg, behind a secret.
 - Platform tests run only on the matching leg (presence, process groups, job objects).
+- Profile compiler golden files per vendor and validated version; keychain round trip per OS leg; `agent_configure` rollback on a failing verify; a terminal `job_events` call carries the job.
 
 ## 11. Open decisions
 
@@ -242,3 +255,5 @@ Tests precede features where it is cheap (wire, filter, policy, manifest, path s
 - Where OTel spans go when export is added, and in what form the threat model is published.
 - Keychain or DPAPI for `node.key` instead of a 0600 file; the file is the M0 behavior.
 - Whether the proxy should seed its fleet view from a local daemon when one runs on the same machine, or always discover on its own.
+- Whether `codex app-server` accepts per-thread configuration overrides; the fallback is starting it with `--config` arguments.
+- A `waitSec` on `delegate` for clients that would rather block than poll.

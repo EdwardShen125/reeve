@@ -24,6 +24,8 @@ Goals:
 - Works with any orchestrator that speaks MCP; cross-vendor delegation (Claude to Codex, Codex to Claude).
 - Works on any IP network that reaches the machine. Where the network carries identity, use it; where it does not, pair callers.
 - Activation: an agent completes its first remote exec within five minutes of install, on any supported network.
+- Model and endpoint changes on a machine, made from the orchestrator, verified by a live call, without editing the vendor's configuration files.
+- Enough setup help that nobody visits a target to install or log into an agent: doctor findings with exact fixes, approved installs, device-code login routed back.
 
 Non-goals:
 
@@ -32,6 +34,10 @@ Non-goals:
 - A new public wire protocol. MCP is the public interface; A2A task semantics for delegation; ACP's permission shape for approvals. The `reeve.*` RPC underneath is internal.
 - A transport, an identity provider, or a network. The user's network is the transport. Tailscale is one network among several, not the network.
 - Multi-target fan-out and streaming stdin. One job targets one machine; a pipeline across machines is the orchestrator's job.
+- Editing vendor configuration files. Model and endpoint changes are runtime overrides applied when the agent starts (FR10).
+- Model or cost routing. Which model is cheap enough for a task is the orchestrator's or a gateway's call; reeve answers which machine, which agent, which profile, allowed or not.
+- Silent agent upgrades. An upgrade changes behavior under a running job; it goes through an approval.
+- Holding vendor login tokens. OAuth logins stay with the vendor's own flow on the device; provider API keys the owner hands to reeve are a different thing and live in the target's keychain (FR10).
 
 ## 3. Core idea: knowledge lives where it executes
 
@@ -54,6 +60,7 @@ The orchestrator routes on facts only. Once work is delegated, the remote agent 
 - **Job**: one exec or delegate run; has an id, an event stream, artifacts, a terminal state.
 - **Approval**: a paused job waiting for a human decision; bound to the exact plan that was shown.
 - **Principal**: the caller's identity. Either the network supplies it, or reeve issued it at pairing.
+- **Profile**: a named set of runtime overrides (model, endpoint, environment) that the daemon applies when it starts an agent. Stored by reeve, applied at spawn, never written into the vendor's files.
 
 ## 5. Scenarios
 
@@ -65,6 +72,8 @@ The orchestrator routes on facts only. Once work is delegated, the remote agent 
 | S4 | A human is heavily using the target; the job is refused or throttled | A/B |
 | S5 | Pick the target by agent quota or load (which Codex subscription is idle) | placement |
 | S6 | Two machines on a plain LAN, no overlay: pair once, then S1 | A |
+| S7 | Codex is missing or logged out on the Windows box; the orchestrator installs it or starts its login with approval, without anyone visiting the machine | setup |
+| S8 | Switch the Windows box's Codex to the company gateway profile from the Mac; a verify call confirms, the card updates, a failure rolls back | profile |
 
 ## 6. Requirements
 
@@ -93,7 +102,7 @@ Priorities: P0 for the first runnable slice, P1 for the differentiating slice, P
 
 - Starts the named agent on the target in headless mode: Codex via its app server over stdio; Claude via the `-p --output-format stream-json` CLI with `--permission-prompt-tool` routed to a reeve bridge, or ACP. The agent uses its own login, settings, MCP servers and rules files.
 - Normalizes the agent's events: tool calls, file edits, approval requests, results. Resumes by session id.
-- Returns artifacts, a diff, and usage (tokens, cost, context size).
+- Returns three kinds of result by three channels: the summary on the job (state, diffstat, usage, the agent's final message, `sessionId` for follow-ups, `baseCommit` and `headCommit`); the process as events; bytes as artifacts with size and sha256, pulled and verified. The diff is against the WIP commit the orchestrator sent, untracked files included; the daemon commits the agent's changes on top so the branch is pushable from the target.
 
 ### FR5 Policy and approval (P0 base, P1 routing)
 
@@ -119,8 +128,8 @@ Rules:
 
 ### FR7 Surfaces (P0 CLI, P1 MCP, P2 A2A)
 
-- CLI: `probe`, `list`, `exec`, `run`, `cp`, `jobs`, `pending`, `revoke`.
-- MCP face, the public interface: `describe`, `place`, `exec`, `delegate`, `job_events`, `approve`, `push`, `pull`, `fetch`, each with a declared JSON Schema and annotations; artifacts are exposed as MCP resources so a client without a local disk can read them. The `reeve.*` RPC underneath is internal (PROTOCOL.md section 1).
+- CLI: `probe`, `list`, `exec`, `run`, `cp`, `jobs`, `pending`, `revoke`; `doctor`, `setup`; `agent status | use | login`; `secret set` (reads stdin; the only path for secret values).
+- MCP face, the public interface: `describe`, `place`, `exec`, `delegate`, `job_events`, `approve`, `push`, `pull`, `fetch`, `doctor`, `setup`, `profile_set`, `agent_configure`, each with a declared JSON Schema and annotations; artifacts are exposed as MCP resources so a client without a local disk can read them. The `reeve.*` RPC underneath is internal (PROTOCOL.md section 1).
 - Mode B wire is A2A-compatible: delegate maps to a task; approval and clarification map to `input-required` and `auth-required`; outputs map to artifacts.
 
 ### FR8 Transfer (P1)
@@ -141,6 +150,21 @@ Three paths, chosen by payload:
 - tar preserves modes; on Windows targets the executable bit is ignored and paths map under `%USERPROFILE%\reeve\inbox\<job>`.
 - Policy fields: `transfer.maxBytes`, `transfer.denyGlobs`, `transfer.secretScan` (default on), `transfer.writableRoots` (staging only by default).
 
+### FR9 Setup, doctor and login (P1 doctor and registration, P2 remote)
+
+- `doctor` reads cards and reports findings with the exact fix: an agent missing, `auth: expired`, a profile whose endpoint fails, a network without TLS.
+- `setup` on the orchestrator registers reeve into the Claude Code and Codex it finds, through their own CLIs. `setup --print` prints the commands to install reeve itself on another machine; there is no remote bootstrap before a daemon exists.
+- `setup <target> --agent <name>` builds a plan of the vendor's official installer commands, verbatim, approval always required, run through the exec gates; the daemon re-probes and the card shows the result. Reeve hosts no binaries.
+- `agent login <target> <agent>` runs the vendor's login as a detached job and routes the URL and code back as events; the human completes it from any device. The token lands in the vendor's own storage; reeve never reads it.
+
+### FR10 Profiles: model and endpoint from the orchestrator (P2)
+
+- A profile is a named set of runtime overrides kept by reeve on the target and applied at spawn: Codex `--config` arguments and `--profile`, Claude Code environment variables. The vendor's configuration files are never written.
+- Three scopes: one job (`delegate({profile})`), one machine's default (`agent use`, a policy mutation with approval and audit), fleet (the orchestrator loops).
+- Profiles name secrets, never contain them. Values live in the target's OS keychain through `reeve secret set`; never in cards, events, logs or tool arguments.
+- A default switch is verified by one minimal model call; failure rolls back and reports the vendor's error text.
+- `delegate.default` picks the agent when none is named; placement falls back to another profile when an agent's auth is expired.
+
 ### Non-functional
 
 - One binary; macOS, Linux, Windows; zero cloud dependency; traffic stays on the user's network.
@@ -155,7 +179,7 @@ Four surfaces:
 | Who | Form | Does |
 |---|---|---|
 | Orchestrator | MCP tools | calls with intent, receives structured results and events |
-| Device owner (once per machine) | CLI: `probe`, `policy edit`, `serve`, `pending` | make the card, set policy, run the daemon, approve first-time callers |
+| Device owner (once per machine) | CLI: `probe`, `policy edit`, `serve`, `pending`, `doctor`, `setup`, `agent use` | make the card, set policy, run the daemon, approve first-time callers, keep agents installed, logged in and on the right profile |
 | Approver (maybe on a phone) | the orchestrator's native permission prompt, or a network-only page | allow or deny |
 | Scripts and humans | CLI: `exec`, `run`, `jobs` | use it without an agent |
 
@@ -261,6 +285,8 @@ Wire compatibility (summary; [PROTOCOL.md](PROTOCOL.md) is normative for the wir
 - Transfer interrupted: chunk list resumes; the manifest hash is verified before the job starts.
 - Headless prompt hang: adapters run with a hard wall-clock ceiling in addition to their own permission handling.
 - Card exposure: fields are trimmed by principal before serving.
+- Profile verify fails after a switch: rolled back to the previous profile; the vendor's error text is on the job and the card keeps the old profile.
+- Finalizing fails after the agent finished: the job is `failed`, but the agent's message, usage and the artifacts already written stay on the job.
 
 ## 11. Acceptance criteria
 
@@ -278,6 +304,10 @@ Wire compatibility (summary; [PROTOCOL.md](PROTOCOL.md) is normative for the wir
 - AC12: an approval decision naming an option that was not offered is rejected with `approval_outcome_invalid`, and the job does not proceed.
 - AC13: a client with no local disk reads a job artifact through MCP `resources/read`: inline up to 1 MiB, a signed chunk link beyond.
 - AC14: the `--where` string never appears on the wire; a captured `place` request carries a structured filter.
+- AC15: `doctor` on a machine without Codex names the exact install command; `setup` with approval installs it, re-probes, and the card shows `agent.codex` `ok`.
+- AC16: `agent_configure` to a gateway profile with a wrong `base_url` fails the verify call, rolls back, and leaves the card on the previous profile; with a correct one the card shows the new profile and `delegate` uses it.
+- AC17: a secret set with `reeve secret set` appears in no card, event, log line, audit row or tool argument, and is present in the spawned agent's environment.
+- AC18: a client that only calls `job_events` receives, at the terminal state, the job with `usage`, `artifacts` and `result`.
 
 ## 12. Landscape and reuse
 
@@ -299,6 +329,7 @@ Reuse: ahpd as the mode B host skeleton; OpenClaw's four gates as the approval d
 
 - Vendor absorption. Codex Remote SSH plus handoff and Microsoft AHP behind GitHub Copilot are the vendor-locked versions of human-to-remote. If either opens an agent-to-device surface, the middle layer shrinks to the card and cross-vendor routing. Those two are the bet.
 - Adapter churn. `codex mcp-server` existed and was removed within months; app server protocols change. Adapters are isolated behind one interface for this reason.
+- Config surface churn. Override flags and environment names change weekly (Codex `--config` and `--profile`, Claude Code `ANTHROPIC_*`); profiles are opaque per-vendor maps pinned by fixtures per validated version, and every switch is verified by a live call with rollback.
 - Weaker identity without an overlay. On a plain LAN, traffic is sniffable and there is no peer identity; reeve must refuse plaintext unless the owner marks the network trusted, and pairing credentials must be device-bound and revocable.
 - Security incident. A remote-exec daemon is a botnet primitive. Default deny, manifest-first transfer, a published threat model.
 - Approval routing depends on each agent's ability to pause. The Codex app server supports approvals natively; headless `claude -p` hangs without skip-permissions, so the Claude adapter must sit at the SDK or ACP level.
@@ -322,3 +353,4 @@ Reuse: ahpd as the mode B host skeleton; OpenClaw's four gates as the approval d
 - Injection into a live interactive session on the target.
 - Quota-aware placement beyond "logged in or not".
 - Whether the card format is worth proposing upstream (OASF, A2A) once it has survived three machines.
+- Fleet-wide fan-out of `agent_configure`; Codex app-server per-thread configuration overrides (fallback: start it with `--config`); a blocking `waitSec` on `delegate`.
