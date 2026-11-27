@@ -7,6 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"net"
+	"time"
 
 	"github.com/Microsoft/go-winio"
 	"golang.org/x/sys/windows"
@@ -39,18 +40,32 @@ func dialContext(ctx context.Context, _ string) (net.Conn, error) {
 }
 
 // listen creates the first instance of the pipe with an ACL for the current
-// user, SYSTEM and Administrators only. A pipe that already exists is a
-// running daemon: the first-instance flag makes that an access-denied error.
+// user, SYSTEM and Administrators only. A name that is taken is either a
+// running daemon or an instance a just-closed listener left behind (the
+// accept loop pre-creates the next instance, and Close does not always win
+// that race): the two are told apart by dialing. Somebody answers: a daemon,
+// ErrRunning. Nobody does: wait briefly and try again.
 func listen(string) (net.Listener, error) {
+	p := path("")
 	sddl := fmt.Sprintf("D:P(A;;GA;;;SY)(A;;GA;;;BA)(A;;GA;;;%s)", userSID())
-	ln, err := winio.ListenPipe(path(""), &winio.PipeConfig{SecurityDescriptor: sddl})
-	if err != nil {
-		if errors.Is(err, windows.ERROR_ACCESS_DENIED) || errors.Is(err, windows.ERROR_ALREADY_EXISTS) {
-			return nil, fmt.Errorf("%w: %s", ErrRunning, path(""))
+	for range 20 {
+		ln, err := winio.ListenPipe(p, &winio.PipeConfig{SecurityDescriptor: sddl})
+		if err == nil {
+			return ln, nil
 		}
-		return nil, fmt.Errorf("control: listen pipe: %w", err)
+		if !errors.Is(err, windows.ERROR_ACCESS_DENIED) && !errors.Is(err, windows.ERROR_ALREADY_EXISTS) {
+			return nil, fmt.Errorf("control: listen pipe: %w", err)
+		}
+		dctx, cancel := context.WithTimeout(context.Background(), 250*time.Millisecond)
+		c, derr := winio.DialPipeContext(dctx, p)
+		cancel()
+		if derr == nil {
+			_ = c.Close()
+			return nil, fmt.Errorf("%w: %s", ErrRunning, p)
+		}
+		time.Sleep(100 * time.Millisecond)
 	}
-	return ln, nil
+	return nil, fmt.Errorf("%w: %s (the name stays taken but nothing answers)", ErrRunning, p)
 }
 
 // Owner reports whether the peer at the other end is this process's user.
