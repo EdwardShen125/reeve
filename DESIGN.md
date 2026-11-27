@@ -110,26 +110,26 @@ Priorities: P0 for the first runnable slice, P1 for the differentiating slice, P
 - A headless approval request pauses the job and routes to the human behind the orchestrator as a structured request with a subject and a list of options (ACP's `allow_once | allow_always | reject_once | reject_always`); the decision names one of the offered options, anything else is not an approval. A blanket skip-permissions flag is never the fallback.
 - An approval binds to the execution plan; approved parameters cannot change. Four gates: pairing, command surface, node policy, exec approval.
 - Human presence policy: refuse or throttle (CPU ceiling, no GPU or display contention).
-- Audit log: principal, onBehalfOf (who the orchestrator acts for), time, device, task, outcome.
+- Audit log: principal, onBehalfOf (who the orchestrator acts for), time, device, task, outcome, as a hash-chained JSONL (`hash = sha256(JCS(row with prev))`); `reeve audit verify` fails on any edit, removal or reorder.
 
 ### FR6 Identity and pairing (P0)
 
 The principal is resolved in this order; the first that answers wins:
 
 1. **Network identity.** Tailscale: the daemon resolves the peer address with `tailscale whois` (or trusts Serve's identity headers). User-supplied mTLS: the client certificate.
-2. **Reeve pairing.** No network identity: the first connection from an unknown caller becomes a pending request. The owner approves it on the device (`reeve pending`) at command-surface granularity. Reeve issues a per-caller credential: an ed25519 keypair, device-bound, revocable. Nothing is copied by hand beyond the one-line registration the daemon prints.
+2. **Reeve pairing.** No network identity: the caller introduces itself with a signed `pair.request` carrying its own keys and becomes a pending request; the owner approves it on the device (`reeve pending`) at command-surface granularity; the token is returned sealed to the caller's encryption key. Reeve issues no keys. Every later request is a bearer token plus an RFC 9421 signature, so a stolen token is useless without the node key. Nothing is copied by hand (PROTOCOL.md section 8.8).
 
 Rules:
 
-- No shared long-lived secret in a config file. A leaked credential is revoked per caller.
+- No shared long-lived secret in a config file. Tokens live in the OS keychain; a leaked credential is revoked per caller.
 - Plaintext HTTP only when the overlay encrypts or the owner has marked the network trusted; otherwise refused.
-- The identity decides which cards, commands and nodes a caller may use. Cards are trimmed per caller.
+- The identity decides which cards, commands and nodes a caller may use. Cards follow the principal: trimmed without a pairing or a recognized network identity, full when paired, with `profile` and `endpoint` only for the owner. The owner principals are the local control socket, `owner.nodes`, `owner.logins`, and the login the daemon resolves for itself where the network carries identity.
 - The daemon prints, at first start, the one registration line for the orchestrator. Registration goes through the local `reeve mcp` proxy (`claude mcp add reeve -- reeve mcp serve`): an MCP stdio server on one side, a reeve client on the other, which holds pairing credentials, computes manifests and moves bytes. A direct remote-HTTP MCP connection to a daemon works for everything except local push and pull. Onboarding is one printed command.
 
 ### FR7 Surfaces (P0 CLI, P1 MCP, P2 A2A)
 
-- CLI: `probe`, `list`, `exec`, `run`, `cp`, `jobs`, `pending`, `revoke`; `doctor`, `setup`; `agent status | use | login`; `secret set` (reads stdin; the only path for secret values).
-- MCP face, the public interface: `describe`, `place`, `exec`, `delegate`, `job_events`, `approve`, `push`, `pull`, `fetch`, `doctor`, `setup`, `profile_set`, `agent_configure`, each with a declared JSON Schema and annotations; artifacts are exposed as MCP resources so a client without a local disk can read them. The `reeve.*` RPC underneath is internal (PROTOCOL.md section 1).
+- CLI: `probe`, `list`, `exec`, `run`, `cp`, `jobs`, `pending`, `revoke`; `doctor`, `setup`; `agent status | use | login`; `secret set` (reads stdin; the only path for secret values); `upgrade [--rollback]`; `audit verify`.
+- MCP face, the public interface: `describe`, `place`, `exec`, `delegate`, `job_events`, `approve`, `push`, `pull`, `fetch`, `doctor`, `setup`, `profile_set`, `agent_configure`, `upgrade`, each with a declared JSON Schema and annotations; artifacts are exposed as MCP resources so a client without a local disk can read them. The `reeve.*` RPC underneath is internal (PROTOCOL.md section 1).
 - Mode B wire is A2A-compatible: delegate maps to a task; approval and clarification map to `input-required` and `auth-required`; outputs map to artifacts.
 
 ### FR8 Transfer (P1)
@@ -164,6 +164,12 @@ Three paths, chosen by payload:
 - Profiles name secrets, never contain them. Values live in the target's OS keychain through `reeve secret set`; never in cards, events, logs or tool arguments.
 - A default switch is verified by one minimal model call; failure rolls back and reports the vendor's error text.
 - `delegate.default` picks the agent when none is named; placement falls back to another profile when an agent's auth is expired.
+
+### FR11 Self-update (P2)
+
+- `reeve upgrade [--target] [--version]` resolves a release, shows a plan (version, asset, sha256, manifest signature) and, with approval always required, verifies, keeps `reeve.prev`, swaps, restarts and confirms with `hello`. Failure leaves the previous binary running; `--rollback` swaps back.
+- The release manifest is signed with a key pinned in the binary; assets are hash-verified; HTTPS only. An orchestrator loops over targets to upgrade the fleet without visiting a machine.
+- Reeve installs itself under its data root, `~/reeve/bin/reeve`, user-writable, so neither install nor update needs an administrator.
 
 ### Non-functional
 
@@ -212,7 +218,7 @@ Design rules:
 2. Approvals render in the host agent's own permission UI. Reeve returns a structured `approval_required`; it never draws its own prompt inside the orchestrator.
 3. Long jobs return early with a job id; progress arrives as notifications; `job_events` with `waitMs` blocks.
 4. Clarifications take the same route as approvals.
-5. Cards are trimmed per caller: an identity outside the owner's sees `busy` or `unavailable`, not toolchain details.
+5. Cards follow the principal: no pairing and no recognized network identity sees `busy` or `unavailable`, not toolchain details; a paired caller sees the full card; profiles and endpoints only for the owner.
 6. Pairing: the owner approves a new caller once, at command-surface granularity. No response within N minutes means deny.
 7. Onboarding is one printed command. `reeve serve` prints the registration line for the orchestrator; nothing else is typed by hand.
 8. P2: inject into a live interactive session on the target when a human is sitting there, so they answer in place.
@@ -287,6 +293,8 @@ Wire compatibility (summary; [PROTOCOL.md](PROTOCOL.md) is normative for the wir
 - Card exposure: fields are trimmed by principal before serving.
 - Profile verify fails after a switch: rolled back to the previous profile; the vendor's error text is on the job and the card keeps the old profile.
 - Finalizing fails after the agent finished: the job is `failed`, but the agent's message, usage and the artifacts already written stay on the job.
+- Upgrade fails: the previous binary keeps running, the job is `upgrade_failed` with the verification error, the audit names the version.
+- Audit verification: `reeve audit verify` reports the first line whose hash does not chain.
 
 ## 11. Acceptance criteria
 
@@ -308,6 +316,10 @@ Wire compatibility (summary; [PROTOCOL.md](PROTOCOL.md) is normative for the wir
 - AC16: `agent_configure` to a gateway profile with a wrong `base_url` fails the verify call, rolls back, and leaves the card on the previous profile; with a correct one the card shows the new profile and `delegate` uses it.
 - AC17: a secret set with `reeve secret set` appears in no card, event, log line, audit row or tool argument, and is present in the spawned agent's environment.
 - AC18: a client that only calls `job_events` receives, at the terminal state, the job with `usage`, `artifacts` and `result`.
+- AC19: editing one line of the audit log makes `reeve audit verify` fail and name the line.
+- AC20: two nodes upgrade from the orchestrator with one approval each; a manifest with a bad signature is refused on both and both keep running; `--rollback` restores the previous version.
+- AC21: a caller without network identity pairs by signed request, receives a sealed token, and is refused with `principal_unknown` when it replays a nonce or presents the token without its key.
+- AC22: between two machines that match a filter, `place` picks the lower-load one and says so in the reason.
 
 ## 12. Landscape and reuse
 
@@ -330,6 +342,7 @@ Reuse: ahpd as the mode B host skeleton; OpenClaw's four gates as the approval d
 - Vendor absorption. Codex Remote SSH plus handoff and Microsoft AHP behind GitHub Copilot are the vendor-locked versions of human-to-remote. If either opens an agent-to-device surface, the middle layer shrinks to the card and cross-vendor routing. Those two are the bet.
 - Adapter churn. `codex mcp-server` existed and was removed within months; app server protocols change. Adapters are isolated behind one interface for this reason.
 - Config surface churn. Override flags and environment names change weekly (Codex `--config` and `--profile`, Claude Code `ANTHROPIC_*`); profiles are opaque per-vendor maps pinned by fixtures per validated version, and every switch is verified by a live call with rollback.
+- Update channel. A self-updating remote-exec daemon is a supply-chain crown jewel: release manifests signed with a key pinned in the binary, assets hash-verified, rollback kept, approval always.
 - Weaker identity without an overlay. On a plain LAN, traffic is sniffable and there is no peer identity; reeve must refuse plaintext unless the owner marks the network trusted, and pairing credentials must be device-bound and revocable.
 - Security incident. A remote-exec daemon is a botnet primitive. Default deny, manifest-first transfer, a published threat model.
 - Approval routing depends on each agent's ability to pause. The Codex app server supports approvals natively; headless `claude -p` hangs without skip-permissions, so the Claude adapter must sit at the SDK or ACP level.
@@ -354,3 +367,4 @@ Reuse: ahpd as the mode B host skeleton; OpenClaw's four gates as the approval d
 - Quota-aware placement beyond "logged in or not".
 - Whether the card format is worth proposing upstream (OASF, A2A) once it has survived three machines.
 - Fleet-wide fan-out of `agent_configure`; Codex app-server per-thread configuration overrides (fallback: start it with `--config`); a blocking `waitSec` on `delegate`.
+- Anchoring the audit head off the machine; a notify channel for approvals (iMessage, Telegram) as a P2 plugin.

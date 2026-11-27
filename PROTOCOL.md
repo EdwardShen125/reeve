@@ -20,7 +20,7 @@ Revision 2 changes: the public interface is the MCP face and nothing else (secti
 | Surface | Used by | Status |
 |---|---|---|
 | MCP face through the local `reeve mcp` proxy | orchestrators on a machine with a local disk | **public, normative** (section 12) |
-| MCP face, direct HTTP to a daemon | orchestrators without local files (web, phone) | **public, normative**, subset: no local `push` / `pull`; artifacts via `resources/read` (section 8.4) |
+| MCP face, direct HTTP to a daemon | orchestrators without local files (web, phone) | **public, normative**, subset: no local `push` / `pull`; artifacts via `resources/read` (section 8.4). Requires network identity: an MCP client cannot sign requests and a paired principal must (section 3) |
 | `reeve.*` RPC on `/v1/rpc` | proxy to daemon; daemon to daemon | **internal**. May change in any minor revision. Third parties build on the MCP face |
 | Chunk endpoints `/v1/transfer/...` | proxy; signed download URLs | internal, frozen while `push` / `pull` keep their behavior |
 | A2A face | A2A clients | deferred (section 13) |
@@ -57,7 +57,8 @@ Revision 2 changes: the public interface is the MCP face and nothing else (secti
 ## 3. Transport and security
 
 - HTTP/1.1 or HTTP/2. TLS when the network does not already encrypt. Plaintext is refused at startup unless the overlay encrypts or the owner marked the network trusted (DESIGN FR6).
-- **Principal.** Resolved in order: network identity (Tailscale `tailscale whois` on the peer address; user mTLS client certificate), then a reeve pairing credential. The credential is `Authorization: Bearer <secret>`; it is device-bound and revocable. If the bearer is a JWT, the server validates `iss` against its configured issuers, requires `aud` to contain the node id or `reeve`, and takes `sub` as the principal; the RFC 8693 `act` claim, when present, is the `onBehalfOf` subject. A connection with no principal is `principal_unknown`. Resolution never falls through to allow.
+- **Principal.** Resolved in order: network identity (Tailscale `tailscale whois` on the peer address; user mTLS client certificate), then a reeve pairing (section 8.8). A paired principal presents `Authorization: Bearer *** *and* an RFC 9421 HTTP Message Signature over `@method`, `@target-uri`, `Content-Digest` (RFC 9530) and `Reeve-Protocol-Version`, with `keyid` equal to its node id, `created`, `expires` and a fresh `nonce`. The token authenticates the pairing and the signature proves the node key, so a stolen token alone is useless; under network identity the signature is optional. If the bearer is a JWT, the server validates `iss` against its configured issuers, requires `aud` to contain the node id or `reeve`, and takes `sub` as the principal; the RFC 8693 `act` claim, when present, is the `onBehalfOf` subject. A connection with no principal is `principal_unknown`, with `data.pending:true` when a pairing request is pending. Resolution never falls through to allow.
+- **Request signing.** RFC 9421, `alg="ed25519"`. Covered components: `@method`, `@target-uri`, `content-digest`, `reeve-protocol-version`, plus the `created`, `expires` and `nonce` parameters. The server rejects a reused nonce, a `created` or `expires` more than 5 minutes from its clock, and a `Content-Digest` that does not match the body. Chunk endpoints are signed the same way; signed download URLs (section 8.3) carry their own HMAC. An MCP client cannot sign, so on a network without identity it goes through the local proxy, which signs.
 - **`onBehalfOf`.** `_meta.onBehalfOf = {"subject": "user:alice", "kind": "human" | "agent", "name": "Alice"}` names who the orchestrator acts for. The audit row records principal and `onBehalfOf`; an approval decision records the deciding principal the same way. Policy MAY require `onBehalfOf` for `delegate`.
 - Every request carries `traceparent` (W3C Trace Context). The daemon stamps the trace id on every event and audit row. Span names are the method names; attributes are `reeve.node.id`, `reeve.job.id`, `reeve.target`, `reeve.event.kind`, `reeve.decision`. OpenTelemetry GenAI semantic conventions do not cover device execution yet; these stay `reeve.*` until a convention exists.
 - `Reeve-Protocol-Version: 1` on every request. A server MUST reject an unsupported major version with reason `unsupported_version`. Minor revisions only add optional fields; clients MUST ignore unknown fields and servers MUST accept them. `hello` returns the server's `capabilities` list (`mcp.tasks`, `mcp.mrtr`, `transfer.chunks`, `resources.artifacts`, `a2a.face`); a client MUST tolerate their absence. A method or field is marked deprecated in this document for one minor revision before removal in the next major; clients MUST treat `-32601` on an optional method as "unsupported", not as an error to surface.
@@ -69,6 +70,9 @@ Revision 2 changes: the public interface is the MCP face and nothing else (secti
 POST /v1/rpc
 Reeve-Protocol-Version: 1
 Authorization: Bearer <pairing secret>        (absent when the network supplies identity)
+Signature-Input: sig1=("@method" "@target-uri" "content-digest" "reeve-protocol-version");created=1764141600;expires=1764161600;nonce="9f2c";keyid="ed19:0b77…";alg="ed25519"
+Signature: sig1=:base64:
+Content-Digest: sha-512=:base64:
 Idempotency-Key: 7f3c...                       (mutating methods only)
 traceparent: 00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01
 Content-Type: application/json
@@ -111,6 +115,8 @@ Content-Type: application/json
 | -32008 | `transfer_failed` | chunk or manifest verification failed |
 | -32009 | `presence_busy` | a human is using the target and policy says refuse |
 | -32010 | `approval_outcome_invalid` | an option id that was not offered, or an unknown outcome |
+| -32011 | `upgrade_failed` | the release manifest or asset failed verification, or the swap failed; the previous binary keeps running |
+| -32602 | `profile_unknown`, `worktree_gone` | a profile that does not exist on the target; a follow-up on a job whose worktree has been cleaned up (sync again) |
 
 ## 5. Objects
 
@@ -171,7 +177,7 @@ Non-integer numbers appear only in a card's `load` and a job's `usage`; they are
 - Agent entries (`agent.*` capabilities and their `agents[]` projection) carry `profile` (the active reeve profile, `null` for the vendor's own default), `model` (the model the profile declares) and `endpoint` (the host of a custom base URL, `null` for the vendor's). They describe what the daemon applies at spawn, not what the vendor's files say; the vendor's files are never edited (section 8.6).
 - `presence.state` in `active | idle | locked | unknown`. `link.kind` in `lan | direct | relayed | unknown`.
 - A card older than `expiresAt` is served with `stale:true`; placement treats `auth`, `presence` and `link` on a stale card as unknown and says so in `reason`.
-- A trimmed card (`trimmed:true`, no signature) is a projection for a principal outside the owner's: `name`, `os`, `presence.state` collapsed to `busy | unavailable`, nothing else. Serving an unsigned projection is not standard practice; it rests on transport trust. Signed per-principal projections are an open question (section 18). A trimmed card never carries `profile`, `model` or `endpoint`: an endpoint host can be an internal address.
+- A trimmed card (`trimmed:true`, no signature) is the projection for a principal with neither a pairing nor a recognized network identity: `name`, `os`, `presence.state` collapsed to `busy | unavailable`, nothing else. A paired principal or a recognized network identity gets the full signed card; `profile`, `model` and `endpoint` are present only for an owner principal (section 8.8). Serving an unsigned projection is not standard practice; it rests on transport trust. Signed per-principal projections are an open question (section 18). A trimmed card never carries `profile`, `model` or `endpoint`: an endpoint host can be an internal address.
 
 ### Filter
 
@@ -281,10 +287,10 @@ Internal: proxy to daemon, daemon to daemon. Orchestrators never see this table;
 | `reeve.hello` | `protocolVersion`, `clientInfo` | `serverInfo`, `principal`, `capabilities` |
 | `reeve.describe` | `target?`, `includeStale?` | Card |
 | `reeve.fleet` | `filter?`, `depth?` | Card[] (depth 1 max) |
-| `reeve.place` | `filter`, `limit?` | `{targets:[{card, reason}], lease?}` |
+| `reeve.place` | `filter`, `limit?` | `{targets:[{card, reason}]}` |
 | `reeve.exec.prepare` | `target, cmd, cwd, env?, timeoutSec?, stdin?, egress?` | Plan |
 | `reeve.exec.run` | `planId` | Job |
-| `reeve.delegate` | `target, agent, task, repo?, sync?, sessionId?, timeoutSec?` | Job |
+| `reeve.delegate` | `target, task, agent?, profile?, repo?, sync?, sessionId?, timeoutSec?` | Job; `agent` defaults to `policy.delegate.default` |
 | `reeve.jobs.get` | `jobId` | Job |
 | `reeve.jobs.list` | `state?`, `limit?` | Job summary[] |
 | `reeve.jobs.cancel` | `jobId` | Job |
@@ -296,8 +302,12 @@ Internal: proxy to daemon, daemon to daemon. Orchestrators never see this table;
 | `reeve.transfer.finalize` | `txId, manifestHash` | `{staged, files, bytes}` |
 | `reeve.transfer.pull` | `target, jobId, glob` | `{artifacts:[{name, size, sha256, uri, url, expiresAt}]}` |
 | `reeve.transfer.fetch` | `target, url, dest, sha256` | Job |
-| `reeve.pending.list / approve / deny` | `requestId, surface?` | Pairing request |
-| `reeve.revoke` | `principal` | `void` |
+| `reeve.pair.request` | `nodeId, signingKey, encryptionKey, surfaces[], clientInfo` | `-32001` with `pairingId`; signed (section 8.8) |
+| `reeve.pair.poll` | `pairingId` | `{token (sealed), surfaces}` once approved; `-32001` with `pending` or `denied` |
+| `reeve.pending.list / approve / deny` | `pairingId, surfaces?, owner?` | Pairing record |
+| `reeve.revoke` | `nodeId` | `void` |
+| `reeve.upgrade.prepare` | `target, version?` | Plan with version, asset URL, sha256 and manifest signature; `approvalKinds:["upgrade"]` |
+| `reeve.upgrade.run` | `planId` | Job; `completed` once the new binary answers `hello` |
 | `reeve.lease.acquire / release` | `resource, ttl` | lease |
 | `reeve.doctor` | `target?` | `{findings:[{subject, state, fix?}]}` |
 | `reeve.setup.prepare` | `target, agent` | Plan whose commands are the vendor's official installers verbatim, `approvalKinds:["install"]` |
@@ -418,6 +428,25 @@ policy:
 - `agent.login({target, agent})` runs the vendor's login as a detached job. `codex login --device-auth` prints a URL and a code; they travel as `auth.required` events so the human completes the login from any device. Claude Code's login shows a URL and takes a pasted code on stdin; where that is impossible the finding names `claude setup-token` on a machine with a browser and the `CLAUDE_CODE_OAUTH_TOKEN` placement, with its known costs. The token lands in the vendor's own storage on the target; reeve never reads it.
 - On the orchestrator machine, `reeve setup` registers reeve into the Claude Code and Codex it finds through their own CLIs (`claude mcp add`, `codex mcp add`), never by editing their files.
 
+### 8.8 Pairing
+
+Every machine owns an ed25519 signing key (`node.key`; `nodeId = ed19:<first 8 bytes of the public key>`) and an X25519 encryption key. Reeve issues no keys; it records which nodes it trusts.
+
+1. **Request.** The caller sends `reeve.pair.request{nodeId, signingKey, encryptionKey, surfaces, clientInfo}` signed with its signing key (`keyid = nodeId`). The server verifies the signature against `signingKey` in the signed body and that `nodeId` is derived from it. An unknown node is recorded as pending: `{pairingId, nodeId, surfaces, firstSeen}`; the reply is `-32001` with `data:{pending:true, pairingId}`. Any other call from an unknown node is `-32001` with no pending record. Pending requests expire after 1 hour (policy).
+2. **Approval.** The owner approves on the device, over the control socket: `reeve pending approve <pairingId> --surface exec,delegate,transfer [--owner]`. Surfaces are command-surface granularity: what the node may call. `--owner` adds the node to `owner.nodes`.
+3. **Delivery.** The caller polls `reeve.pair.poll{pairingId}`, signed. Once approved the server returns `{token, surfaces}` sealed to `encryptionKey`: ephemeral X25519 ECDH, HKDF-SHA256, AES-256-GCM; standard library only. The token never crosses the wire in the clear and is never printed. The caller keeps it in its OS keychain as `reeve.pair.<server nodeId>`; the server keeps `sha256(token)`, the node key, the surfaces and `owner` in its `pairings` store.
+4. **Use.** Every later request carries the bearer token and an RFC 9421 signature (section 3). A denied request stays `-32001` with `denied:true`. `reeve.revoke{nodeId}` deletes the pairing; token and key stop working together.
+
+**Owner.** The owner principals of a node are: the local control socket; the nodes in `owner.nodes`; the logins in `owner.logins`; and, where the network supplies identity, the login the daemon resolves for itself at start (its own `tailscale whois`), which `reeve serve` adds to `owner.logins` on first start. `policy.configure: owner` means only these may change profiles and defaults; `approval` means any principal that passes the surface gate may propose and a human decides.
+
+Cards follow the principal: no pairing and no recognized network identity, a trimmed card; paired or recognized, the full signed card; `profile`, `model` and `endpoint` only for an owner.
+
+On a network that carries identity none of this is needed: the principal is the login or the client certificate, pairing is skipped, and signatures are optional.
+
+### 8.9 Self-update
+
+`upgrade.prepare{target, version?}` resolves the latest or the named release and returns a plan: version, the asset for the target's OS and architecture, its sha256, and the release manifest's signature. The manifest is signed with the project release key pinned in the binary (ed25519, minisign format) and lists every asset's sha256; HTTPS only. `upgrade.run{planId}` downloads, verifies the manifest signature and the asset hash, keeps the running binary as `reeve.prev`, writes the new one beside it, starts the new process, which must answer `hello` with the new version before the job completes. Any failure is `-32011` and the previous binary keeps running. `reeve upgrade --rollback` swaps back. Approval is always required (`approvalKinds:["upgrade"]`); an orchestrator loops over targets to upgrade a fleet. Reeve installs itself under its data root, `~/reeve/bin/reeve`, user-writable, so no administrator is involved either way.
+
 ## 9. Event stream
 
 ```
@@ -456,14 +485,14 @@ Capability ids are compared by exact string. New ids are added freely; an existi
 
 MCP 2026-07-28 Streamable HTTP on the same endpoint: one `POST /v1/rpc` per request, required `Mcp-Method` and `Mcp-Name` headers, `MCP-Protocol-Version` in the header and `_meta`, no session header. The response to a `tools/call` is either one JSON object or an SSE stream carrying request-scoped notifications and then the final response.
 
-Thirteen tools. `target` is a node name or node id. `Job`, `Card`, `Event` and `ApprovalRequest` are the objects of section 5.
+Fourteen tools. `target` is a node name or node id. `Job`, `Card`, `Event` and `ApprovalRequest` are the objects of section 5.
 
 | Tool | Input | Output | Annotations |
 |---|---|---|---|
 | `describe` | `{target?: string, includeStale?: bool}` | `Card` | `readOnlyHint:true`, `destructiveHint:false`, `idempotentHint:true`, `openWorldHint:false` |
 | `place` | `{filter: Filter, limit?: int}` | `{targets:[{card: Card, reason: string}]}` | readOnly, idempotent, openWorld:false |
 | `exec` | `{target: string, cmd: string, cwd?: string, env?: object, timeoutSec?: int, egress?: bool}` | `Job`, or `{status:"approval_required", jobId, request: ApprovalRequest}` | `readOnlyHint:false`, `destructiveHint:true`, `idempotentHint:false`, `openWorldHint:true` |
-| `delegate` | `{target: string, agent: string, task: string, repo?: string, sync?: "wip"\|"head"\|"none", sessionId?: string, timeoutSec?: int}` | `Job`, or `approval_required` as above | `readOnlyHint:false`, `destructiveHint:true`, `idempotentHint:false`, `openWorldHint:true` |
+| `delegate` | `{target: string, task: string, agent?: string, profile?: string, repo?: string, sync?: "wip"\|"head"\|"none", sessionId?: string, timeoutSec?: int}` | `Job`, or `approval_required` as above | `readOnlyHint:false`, `destructiveHint:true`, `idempotentHint:false`, `openWorldHint:true` |
 | `job_events` | `{jobId: string, cursor?: string, limit?: int, waitMs?: int}` | `{events: Event[], nextCursor: string, state: string, job?: Job}`; `job` is present once the state is terminal | readOnly, openWorld:false |
 | `approve` | `{jobId: string, requestId: string, outcome: {outcome:"selected", optionId:string} \| {outcome:"cancelled"}}` | `Job` | `readOnlyHint:false`, `destructiveHint:false`, `idempotentHint:false`, `openWorldHint:false` |
 | `push` (proxy only) | `{target: string, src: string, ignore?: string[], txId?: string, confirmHash?: string}` | step 1: `{txId, manifest summary, needsConfirm}`; step 2 (with `txId` and `confirmHash`): `{txId, staged, files, bytes}` | `destructiveHint:true`, `openWorldHint:false` |
@@ -473,6 +502,7 @@ Thirteen tools. `target` is a node name or node id. `Job`, `Card`, `Event` and `
 | `setup` | `{target: string, agent: string}` | `approval_required` with the install plan, then `Job`; the daemon re-probes at the end | `destructiveHint:true`, `idempotentHint:false`, `openWorldHint:true`; approval always |
 | `profile_set` | `{target: string, name: string, spec: object}` | `Card` | `destructiveHint:true`, `openWorldHint:false`; policy mutation |
 | `agent_configure` | `{target: string, profile: string, verify?: bool}` | `Job` | `destructiveHint:true`, `idempotentHint:true`, `openWorldHint:true`; policy mutation |
+| `upgrade` | `{target: string, version?: string}` | `approval_required` with the release plan, then `Job` | `destructiveHint:true`, `idempotentHint:false`, `openWorldHint:true`; approval always |
 
 Input schemas are JSON Schema 2020-12 objects with `additionalProperties:false`; the canonical files land in `schema/` with the first implementation and this table is normative for names until then. A paused job returned as `approval_required` carries the full ACP-shaped request so the orchestrator can render it in its own permission UI; the decision goes back through `approve` with the same `requestId`.
 
@@ -484,7 +514,7 @@ Input schemas are JSON Schema 2020-12 objects with `additionalProperties:false`;
 | `notifications/progress` | best-effort hint on the request stream; never the source of truth |
 | `subscriptions/listen` | P2: fleet change notifications |
 
-Registration goes through the local proxy: `claude mcp add reeve -- reeve mcp serve` and `codex mcp add reeve -- reeve mcp serve`. The proxy is an MCP stdio server on one side and a reeve client on the other; it holds the pairing credentials, computes manifests, moves bytes and presents the fleet as one MCP server. Whether Claude Code and Codex implement MRTR and the tasks extension is unverified at the time of writing; the `approval_required` plus `approve` path is the one the demo relies on.
+Registration goes through the local proxy: `claude mcp add reeve -- reeve mcp serve` and `codex mcp add reeve -- reeve mcp serve`. The proxy is an MCP stdio server on one side and a reeve client on the other; it holds the pairing credentials, computes manifests, moves bytes and presents the fleet as one MCP server. Whether Claude Code and Codex implement MRTR and the tasks extension is unverified at the time of writing; the `approval_required` plus `approve` path is the one the demo relies on. A paired principal must sign every request (section 3) and MCP clients cannot, so on a network without identity the proxy is the only supported MCP path.
 
 ## 13. A2A face and card externalization (deferred)
 
@@ -520,6 +550,8 @@ All three map to `approval.requested{kind: command | file-write | egress, option
 | SSE heartbeat | 15 s | no |
 | approval window | 10 min | yes |
 | profile verify call | one model request, 60 s cap | no |
+| signature nonce and clock window | 5 min | no |
+| pending pairing expiry | 1 h | yes |
 | artifact and worktree retention | 7 days | yes |
 | single event | 64 KiB | no |
 | stdout tail kept inline | 1 MiB | yes |
@@ -550,6 +582,10 @@ A server MUST:
 - treat `profile.set`, `agent.configure` and `setup` as policy mutations: approval per `policy.configure`, an audit row, never without a principal;
 - never write the vendor's configuration files, and never let a secret value reach a card, an event, a log line, an audit row or idempotency storage;
 - roll a profile back when its verify call fails and keep the previous profile on the card;
+- verify an RFC 9421 signature with a fresh nonce and a matching `Content-Digest` on every request from a paired principal, and treat a reused nonce as `principal_unknown`;
+- deliver a pairing token only sealed to the requesting node's encryption key, never in the clear and never in a log;
+- write audit rows as a hash chain, `hash = sha256(JCS(row with prev))` with `prev` the previous row's hash, and make `reeve audit verify` fail on any edited, removed or reordered row;
+- verify the release manifest signature and the asset sha256 before swapping a binary, keep `reeve.prev`, and keep the previous binary running on any failure;
 - ignore event kinds it does not know;
 - refuse plaintext on a network not marked trusted and not encrypted by an overlay.
 
@@ -559,6 +595,7 @@ A client MUST:
 - ignore unknown fields and unknown event kinds;
 - verify signatures by re-parsing and canonicalizing, never by hashing received bytes;
 - send secret values only through `reeve secret set`, never as tool arguments;
+- sign with RFC 9421, with a fresh nonce per request, whenever paired;
 - treat `stale` card fields as unknown;
 - never send a path containing `~`;
 - never present a blanket skip-permissions as a substitute for routing an approval.
@@ -600,7 +637,6 @@ resources/read {"uri":"reeve://job/j-8f2/artifact/model.bin"}
 
 ## 18. Open questions
 
-- Request signing (RFC 9421) versus bearer secrets on trusted LANs where there is no TLS. Bearer is enough behind an overlay; signing adds replay protection on a plaintext LAN at the cost of a client library.
 - Whether Claude Code and Codex implement MRTR and the tasks extension today; the fallback is the demo path until measured.
 - Signed per-principal card projections instead of unsigned trimmed cards.
 - The card extension URI and domain, and whether to propose the card as an A2A or OASF extension after three machines run it.
@@ -609,3 +645,5 @@ resources/read {"uri":"reeve://job/j-8f2/artifact/model.bin"}
 - Whether `codex app-server` accepts per-thread configuration overrides; the fallback is starting it with `--config` arguments.
 - Keychain backends without cgo (macOS `security`, Windows DPAPI, Linux Secret Service over D-Bus) and the 0600 file fallback.
 - A `waitSec` on `delegate` for clients that would rather block than poll.
+- Anchoring the audit head somewhere other than the file (another node, a printed daily head), so truncation of the tail is detectable.
+- Swapping a running binary on Windows (rename to `reeve.prev`, write beside, restart) versus a helper process.

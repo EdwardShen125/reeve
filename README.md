@@ -12,7 +12,7 @@ Vendors solved *human to remote agent*: Codex Remote SSH, Claude's remote contro
 
 ## What it looks like
 
-Claude Code on a Mac, a Windows box with .NET 9 and Codex on it, on the same network. The shape the tools take, not a transcript of a build that exists yet:
+Claude Code on a Mac, a Windows box with .NET 9 and Codex on it, on the same network. The shape the tools take, not a transcript of a build that exists yet. `exec` assumes the tree is already on the target; when it is not, `push` it or use `delegate` with `sync`:
 
 ```
 you:            run dotnet test on the Windows box
@@ -50,7 +50,7 @@ Setup, once: `reeve probe` then `reeve serve` on each machine (it prints one reg
 
 ## Tools
 
-The public interface is MCP. Thirteen tools, each with a declared schema and annotations:
+The public interface is MCP. Fourteen tools, each with a declared schema and annotations:
 
 | Tool | Does |
 |---|---|
@@ -67,6 +67,7 @@ The public interface is MCP. Thirteen tools, each with a declared schema and ann
 | `setup` | install a vendor's agent on a target with approval; re-probes |
 | `profile_set` | define or update a profile on a target |
 | `agent_configure` | switch a target's agent to a profile, verified |
+| `upgrade` | upgrade reeve on a target to a signed release; rollback on failure |
 
 Artifacts are also MCP resources, so a client with no local disk can read them. Underneath, reeve is JSON-RPC 2.0 over HTTP with A2A's task vocabulary and ACP's permission shape; that layer is internal and may change.
 
@@ -78,11 +79,14 @@ A remote-exec daemon is a botnet primitive, so the defaults are the product:
 - **Four gates in order.** Pairing (is this principal known), command surface (what may it call), node policy (allowlists over repos, commands, directories, durations, egress), exec approval (does this plan need a human).
 - **Approvals bind to a plan.** What gets approved is a hash of the exact plan; the stored plan is what runs; a decision must name an option the request offered. There is no skip-permissions fallback.
 - **Manifest-first transfer.** Files, bytes and secret-pattern hits (`.env`, `id_*`, `.npmrc` excluded by default) are shown before anything moves.
-- **Cards are trimmed per caller.** A principal outside the owner's sees busy or unavailable, not toolchains.
+- **Cards follow the caller.** No pairing and no recognized network identity sees busy or unavailable, not toolchains; a paired caller sees the full signed card; profiles and endpoints only for the owner.
 - **No cloud relay; no vendor login tokens.** Delegated work runs under the target machine's own agent login. Provider API keys you hand to reeve live in the target's OS keychain and never appear in cards, events, logs or tool arguments.
 - **Vendor files stay untouched.** Model and endpoint changes are runtime overrides applied when the agent starts, verified by a live call, rolled back on failure.
+- **Paired callers sign every request.** RFC 9421 message signatures with a fresh nonce; a stolen token is useless without the node's key. On a network that carries identity, pairing is skipped.
+- **The audit log is hash-chained.** `reeve audit verify` fails on any edited, removed or reordered row.
+- **Updates are signed.** Release manifests carry a key pinned in the binary; assets are hash-verified; the previous binary is kept for rollback.
 
-A written threat model lands before the first binary.
+A written threat model lands before the first release anyone else runs.
 
 ## Why not X
 
@@ -107,8 +111,8 @@ What users may rely on, in every version:
 - Results come back whole: the summary on the job, the process as events, bytes as checksummed artifacts.
 - Reeve never edits a vendor's configuration files; a model or endpoint switch is a verified runtime override.
 - Delegated work runs under the target machine's own agent identity. Reeve never holds vendor login tokens; provider API keys you give it live in the target's keychain.
-- Any IP network that reaches the machine works. Identity comes from the network when it has one, otherwise from a one-time pairing. No cloud relay either way.
-- The public interface is MCP: thirteen tools with declared schemas and annotations, artifacts as resources. The `reeve.*` RPC underneath is internal and may change between minor revisions.
+- Any IP network that reaches the machine works. Identity comes from the network when it has one, otherwise from a one-time pairing whose token is delivered sealed to the caller's key. No cloud relay either way.
+- The public interface is MCP: fourteen tools with declared schemas and annotations, artifacts as resources. The `reeve.*` RPC underneath is internal and may change between minor revisions.
 
 ## Roadmap
 
@@ -122,6 +126,8 @@ The first deliverable is a demo: an agent running a job on another machine withi
 - [ ] doctor / setup: findings with exact fixes, approved installs, login assistance
 - [ ] Placement by structured constraints
 - [ ] Profiles: switch model or endpoint from the orchestrator, verified with rollback
+- [ ] Pairing handshake: signed requests (RFC 9421), sealed token delivery, owner binding
+- [ ] Fleet self-update: signed releases, verified swap, rollback
 - [ ] Transfer: git bundle, chunked tar, fetch hints
 - [ ] Windows parity
 - [ ] A2A-compatible task wire
