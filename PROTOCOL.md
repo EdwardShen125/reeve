@@ -4,7 +4,7 @@ Status: normative for the wire. [DESIGN.md](DESIGN.md) owns the requirements; th
 
 Protocol version: `1`, revision 2.
 
-Revision 2 changes: the public interface is the MCP face and nothing else (section 1); filters are structured objects and the DSL is CLI sugar (section 5); approval requests and outcomes follow the ACP option shape (section 5); cards carry a namespaced `capabilities[]` (section 5); event kinds are namespaced (section 5); `_meta.onBehalfOf` records who the orchestrator acts for (section 3); artifacts are readable without a local proxy (section 8.4); `deadline` became `timeoutSec`; `~` is banned from the wire.
+Revision 2 changes: the public interface is the MCP face and nothing else (section 1); filters are structured objects and the DSL is CLI sugar (section 5); approval requests and outcomes follow the ACP option shape (section 5); cards carry a namespaced `capabilities[]` (section 5); event kinds are namespaced (section 5); `_meta.onBehalfOf` records who the orchestrator acts for (section 3); artifacts are readable without a local proxy (section 8.4); `deadline` became `timeoutSec`; `~` is banned from the wire; the canonicalization rules behind every hash are written out (section 5).
 
 ## 0. Principles
 
@@ -84,7 +84,7 @@ Content-Type: application/json
 ```
 
 - `_meta.timeoutSec` is a duration from the server's receipt of the request. The server enforces the tighter of this and the policy ceiling. Wall-clock deadlines are not used: clocks drift between machines.
-- `Idempotency-Key` is REQUIRED on `exec.run`, `delegate`, `approvals.decide` and `transfer.finalize`. Same key and same canonical body returns the original result; same key and a different body is `-32602` with reason `idempotency_conflict`. Keys are kept 24 hours.
+- `Idempotency-Key` is REQUIRED on `exec.run`, `delegate`, `approvals.decide` and `transfer.finalize`. Same key and same canonical body (`JCS(params)`, section 5) returns the original result; same key and a different body is `-32602` with reason `idempotency_conflict`. Keys are kept 24 hours.
 - Batch requests are not supported.
 - **Paths on the wire.** No `~`. Absolute paths (`/home/alice/src`, `C:\Users\alice\src`) or `home://src/api`, which the daemon resolves against the owner's home and checks against the policy's allowed roots.
 
@@ -114,6 +114,31 @@ Content-Type: application/json
 
 ## 5. Objects
 
+### Canonical form and hashes
+
+Every hash in this protocol is `sha256` over the RFC 8785 (JCS) serialization of a parsed JSON value, written `JCS(value)`, and is carried as `sha256:<lowercase hex>`. JCS exists because one JSON value has many byte-level encodings: key order, whitespace, `1.0` versus `1`, `\u0041` versus `A`. A hash over any encoding but one differs between the signer and a verifier on another machine.
+
+Rules the implementation inherits from RFC 8785:
+
+- Object members are sorted by the UTF-16 code units of the key strings, not by locale and not by UTF-8 bytes.
+- Numbers use the shortest representation that round-trips through an IEEE 754 double: `1.0` becomes `1`, `-0` becomes `0`, `1e21` becomes `1e+21`. Integers above 2^53 are not representable; hashed objects MUST NOT carry them.
+- Strings are UTF-8 with only `"`, `\` and the control characters below 0x20 escaped.
+- No whitespace; arrays keep their order; the input has no duplicate keys (a request body with duplicate keys is `-32602`).
+- Parsing for hashing keeps numbers as written (`json.Number` in Go, never a float detour): a float changes large integers and the hash with them.
+
+An implementation MUST NOT substitute a language's default serializer for JCS: Go's `encoding/json` sorts map keys by UTF-8 bytes and escapes `<`, `>`, `&`; other stacks differ in other ways. Transmission may use any valid JSON encoding; verification re-parses and canonicalizes, so the two never need to agree byte for byte. An implementation MUST pass the test vectors in Appendix B of RFC 8785.
+
+Recipes:
+
+| Hash of | over | used for |
+|---|---|---|
+| a card | `JCS(card without sig)` | `sig`, verified by any principal |
+| a plan | `JCS(plan without planId and hash)` | approval binding; `run` recomputes and compares |
+| a manifest | `JCS(manifest without manifestHash)` | `manifestHash`: transfer confirmation and `finalize` |
+| a request body | `JCS(params)` | idempotency keys (section 4), scoped to the method and the principal |
+
+Non-integer numbers appear only in a card's `load` and a job's `usage`; they are there to be signed, never compared for equality.
+
 ### Card
 
 ```json
@@ -141,7 +166,7 @@ Content-Type: application/json
  "sig":{"alg":"Ed25519","keyId":"ed19:9c1a7f04","value":"base64"}}
 ```
 
-- `sig` = Ed25519 over `sha256(JCS(card without sig))`, where JCS is RFC 8785. `nodeId` is the first 8 bytes of the public key, hex, prefixed `ed19:`. The signing key is the node identity.
+- `sig` = Ed25519 over the digest of `JCS(card without sig)` (recipe above). `nodeId` is the first 8 bytes of the public key, hex, prefixed `ed19:`. The signing key is the node identity.
 - `capabilities[]` is the general fact list: `id` is namespaced, `status` in `ok | degraded | unavailable | denied`, optional `version`, `auth` (for `agent.*`) in `ok | expired | unknown`, and free `detail`. Third parties add their own ids. `toolchains` and `agents` are projections of `capabilities[]` for the common coding case and MUST be consistent with it; consumers SHOULD read `capabilities[]`.
 - `presence.state` in `active | idle | locked | unknown`. `link.kind` in `lan | direct | relayed | unknown`.
 - A card older than `expiresAt` is served with `stale:true`; placement treats `auth`, `presence` and `link` on a stale card as unknown and says so in `reason`.
@@ -172,7 +197,7 @@ Content-Type: application/json
  "transfers":[{"manifestHash":"sha256:…","direction":"push"}]}
 ```
 
-- `hash` = `sha256(JCS(plan without planId and hash))`. The server stores the plan under `planId`; `run` recomputes and compares.
+- `hash` = `sha256(JCS(plan without planId and hash))` (recipe above). The server stores the plan under `planId`; `run` recomputes and compares.
 - For `op:"delegate"` the `exec` object is replaced by `delegate:{agent, task, repo, sync, sessionId}`.
 
 ### Job (A2A Task)
@@ -459,6 +484,7 @@ A server MUST:
 - include `reason` in every error and `rule` in every policy denial;
 - serve trimmed cards to principals outside the owner's;
 - keep `toolchains` and `agents` consistent with `capabilities[]`;
+- canonicalize with RFC 8785 before every hash and signature, parse numbers without a float detour, and pass the RFC 8785 test vectors;
 - verify every chunk and the whole manifest before `finalize` reports success;
 - honor `Last-Event-ID` on `/v1/events`;
 - record `principal` and `onBehalfOf` on the job and on every audit row;
@@ -469,6 +495,7 @@ A client MUST:
 
 - send `Reeve-Protocol-Version`, `traceparent`, and `Idempotency-Key` on mutating methods;
 - ignore unknown fields and unknown event kinds;
+- verify signatures by re-parsing and canonicalizing, never by hashing received bytes;
 - treat `stale` card fields as unknown;
 - never send a path containing `~`;
 - never present a blanket skip-permissions as a substitute for routing an approval.
