@@ -67,7 +67,10 @@ func newServeCmd() *cobra.Command {
 			if err != nil {
 				return err
 			}
-			probeNow := prober(cfg, key)
+			// The agents this node can hand a task to; hello offers delegate
+			// only with one registered.
+			reg := agentRegistry()
+			probeNow := prober(cfg, key, reg)
 			c, err := probeNow(cmd.Context())
 			if err != nil {
 				return err
@@ -97,7 +100,7 @@ func newServeCmd() *cobra.Command {
 			}
 			defer func() { _ = aud.Close() }()
 			s := daemon.New(daemon.Options{
-				Config: cfg, Key: key, Card: c, Probe: probeNow, Fleet: peers,
+				Config: cfg, Key: key, Card: c, Probe: probeNow, Fleet: peers, Agents: reg,
 				Version: version, Methods: methods, Capabilities: capabilities, Log: log,
 				Home: root, Jobs: store, Policy: policy.New(policyRules(cfg.Policy)), Audit: aud,
 				Resolver: resolver,
