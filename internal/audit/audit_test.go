@@ -399,3 +399,29 @@ func broken(t *testing.T, home string) *Broken {
 	}
 	return br
 }
+
+// Close is final: a row appended after it is refused, and the day's file
+// is not opened again behind the caller's back.
+func TestWriterAppendAfterCloseIsRefused(t *testing.T) {
+	home := t.TempDir()
+	w, err := Open(home, "ed19:9c1a7f04", nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := w.Append(Row{Kind: "policy_mutation", Op: "secret.set"}); err != nil {
+		t.Fatal(err)
+	}
+	if err := w.Close(); err != nil {
+		t.Fatal(err)
+	}
+	if err := w.Close(); err != nil {
+		t.Fatalf("a second close: %v", err)
+	}
+	if _, err := w.Append(Row{Kind: "policy_mutation", Op: "secret.set"}); !errors.Is(err, ErrClosed) {
+		t.Fatalf("append after close: %v", err)
+	}
+	entries, err := os.ReadDir(Dir(home))
+	if err != nil || len(entries) != 1 {
+		t.Fatalf("audit dir after close: %v %v", err, entries)
+	}
+}

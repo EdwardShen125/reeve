@@ -76,7 +76,15 @@ type Writer struct {
 	day    string
 	seq    uint64
 	prev   string
+	closed bool
 }
+
+// ErrClosed is what Append answers once Close was called: a closed writer
+// must not open the day's file again behind the caller's back (a job
+// goroutine outliving the daemon's shutdown would otherwise keep a handle
+// on the audit file, which on Windows keeps the data root from being
+// removed).
+var ErrClosed = errors.New("audit: writer is closed")
 
 // Open prepares the audit directory and resumes the chain. The chain on
 // disk is verified whole first: a break anywhere refuses the open with the
@@ -115,6 +123,9 @@ func Dir(home string) string { return filepath.Join(home, "audit") }
 func (w *Writer) Append(r Row) (Row, error) {
 	w.mu.Lock()
 	defer w.mu.Unlock()
+	if w.closed {
+		return Row{}, ErrClosed
+	}
 	now := w.now().UTC()
 	day := now.Format("2006-01-02")
 	if w.file == nil || day != w.day {
@@ -156,6 +167,7 @@ func (w *Writer) Append(r Row) (Row, error) {
 func (w *Writer) Close() error {
 	w.mu.Lock()
 	defer w.mu.Unlock()
+	w.closed = true
 	if w.file == nil {
 		return nil
 	}

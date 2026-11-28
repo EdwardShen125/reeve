@@ -1,7 +1,9 @@
 package audit
 
 import (
+	"errors"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 )
@@ -46,7 +48,9 @@ func TestConcurrentAppendsKeepTheChainIntact(t *testing.T) {
 }
 
 // Close shares the open file with Append: a close from another goroutine
-// while rows land is not a race, and every row that returned is on disk.
+// while rows land is not a race, every row that returned is on disk, and a
+// row that did not return was refused as ErrClosed, never lost silently
+// (and the file is not opened again after the close).
 func TestConcurrentCloseWhileAppendingIsSafe(t *testing.T) {
 	home := t.TempDir()
 	w, err := Open(home, "ed19:9c1a7f04", nil)
@@ -55,15 +59,19 @@ func TestConcurrentCloseWhileAppendingIsSafe(t *testing.T) {
 	}
 	var appended sync.WaitGroup
 	var closed sync.WaitGroup
+	var landed atomic.Int64
 	for range 2 {
 		appended.Add(1)
 		go func() {
 			defer appended.Done()
 			for range 50 {
 				if _, err := w.Append(Row{Kind: "decision", Outcome: "allowed", Principal: "local"}); err != nil {
-					t.Error(err)
+					if !errors.Is(err, ErrClosed) {
+						t.Error(err)
+					}
 					return
 				}
+				landed.Add(1)
 			}
 		}()
 	}
@@ -84,7 +92,10 @@ func TestConcurrentCloseWhileAppendingIsSafe(t *testing.T) {
 	if err != nil {
 		t.Fatalf("chain broken after a concurrent close: %v", err)
 	}
-	if res.Rows != 100 {
-		t.Fatalf("rows %d, want 100", res.Rows)
+	if landed.Load() == 0 {
+		t.Fatal("every append was refused: the close came before any row")
+	}
+	if int64(res.Rows) != landed.Load() {
+		t.Fatalf("rows %d, want the %d that returned", res.Rows, landed.Load())
 	}
 }
