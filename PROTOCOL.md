@@ -214,7 +214,7 @@ Non-integer numbers appear only in a card's `load` and a job's `usage`; they are
 ```
 
 - `hash` = `sha256(JCS(plan without planId and hash))` (recipe above). The server stores the plan under `planId`; `run` recomputes and compares.
-- For `op:"delegate"` the `exec` object is replaced by `delegate:{agent, task, repo, sync, sessionId}`.
+- For `op:"delegate"` the `exec` object is replaced by `delegate:{agent, task, repo, sync, sessionId}`; a repository that travels as a bundle (8.3) is not a `repo` on the target but the push's manifest in `transfers`.
 
 ### Job (A2A Task)
 
@@ -299,7 +299,7 @@ Internal: proxy to daemon, daemon to daemon. Orchestrators never see this table;
 | `reeve.place` | `filter`, `limit?` | `{targets:[{card, reason}]}` |
 | `reeve.exec.prepare` | `target, cmd, cwd, env?, timeoutSec?, stdin?, egress?` | Plan; a `target` that is another node is `-32003 target_unavailable` |
 | `reeve.exec.run` | `planId` | Job |
-| `reeve.delegate` | `target, task, agent?, profile?, repo?, sync?, sessionId?, timeoutSec?` | Job; `agent` defaults to `policy.delegate.default` |
+| `reeve.delegate` | `target, task, agent?, profile?, repo?, sync?, sessionId?, timeoutSec?, bundleTx?, baseCommit?` | Job; `agent` defaults to `policy.delegate.default`; `bundleTx` and `baseCommit` are the proxy's, with `sync` wip or head (8.3) |
 | `reeve.jobs.get` | `jobId` | Job |
 | `reeve.jobs.list` | `state?`, `limit?` | Job[] (a summary projection arrives with delegate) |
 | `reeve.jobs.cancel` | `jobId` | Job |
@@ -374,7 +374,8 @@ Without approval needs, `exec` is `prepare` + `run` in one call. No decision wit
 ```
 delegate{target, agent, task, repo:"home://src/api", sync:"wip"}
   -> Job{state:"working", phase:"syncing"}
-     phase syncing: bundle HEAD + WIP commit -> transfer to a worktree (8.3)
+     phase syncing: the pushed bundle is cloned into a worktree (8.3),
+                    or a repository on the target gets a detached worktree
      phase running:  adapter starts the agent; events flow (section 9)
      phase finalizing: diff + artifacts + usage; state completed | failed
 ```
@@ -382,6 +383,8 @@ delegate{target, agent, task, repo:"home://src/api", sync:"wip"}
 Approval routing inside the MCP face has two shapes (section 12): MRTR when the client declares it, otherwise an `approval_required` tool result plus `approve`. Both carry the ACP-shaped request.
 
 `reeve.delegate` creates the job with no approval up front: the policy reads the plan (the `delegate` surface for a paired principal, `policy.delegate.allow` for the agent, `repos.allow` for a repository; no repository is a scratch worktree under the data root, which needs no rule). The agent must be installed on the target and logged in: one that is not installed is `invalid_params agent`, and one that needs a login ends the job `failed` with reason `auth_required`, the vendor's login command in a `log.line`. `reeve.hello` offers `reeve.delegate` only when the target has an agent to hand a task to.
+
+`sync` is `wip` (HEAD and the uncommitted work), `head` (HEAD only) or `none`. With `wip` or `head` the repository travels as a bundle the proxy pushes before the call and names in it (8.3), so `repos.allow` is not asked: the agent works in a worktree under the target's data root, and a paired principal may use only its own pushes. With `none` the repository is read on the target, under `repos.allow`.
 
 A permission request from the agent pauses the job in `auth-required` (section 6) with the request on the job; the agent resumes once it is answered, and a `cancelled` outcome ends the job `canceled`. The adapter's events are the job's: `agent.message`, `tool.call`, `tool.result`, `file.edit` and `log.line`, each text cut at 64 KiB. A Codex permission request carries no option ids of its own, so the options offered are the vendor's decisions (`accept`, `acceptForSession`, `decline`, `cancel`) with the ACP kinds, and the chosen id is returned as the decision.
 
@@ -412,7 +415,7 @@ Pull: `transfer.pull{target, jobId, glob}` (or `paths` under `cwd`) answers the 
 from the node key (HKDF); a chunk signs `{tx}|{n}|{exp}`, the whole pull as `bundle.tar` signs `{tx}|bundle.tar|{exp}`. Valid 10 minutes;
 a bad signature is 403 `url_signature`, an old one 403 `url_expired`. The proxy downloads and verifies against `sha256` before writing locally. `fetch` asks the target to download itself: `transfer.fetch{url, dest, sha256}` is a job (Op `transfer.fetch`) through the gates as an exec plan is, the `transfer` surface, the dest under the policy's roots, and egress since a fetch is egress by definition (`policy.egress` deny is `policy_denied` with the rule `egress`, ask pauses the job `auth-required` with an `egress` approval whose subject is the whole plan: the url, the dest, the sha256). The bytes stream into `dest.part-{jobId}` beside dest, capped at `transfer.maxFileBytes` and `durations.maxSec`; only a 200 whose bytes hash to the plan's sha256 is renamed onto dest. A job ends `failed` with `fetch_http`, `fetch_hash`, `fetch_too_large`, `dest_exists` (a fetch never overwrites), `dest_write` or `timeout`, `rejected` when the human refused, `canceled` by `jobs.cancel`; nothing of a failed fetch is left behind.
 
-A git repository travels as a bundle: HEAD plus the dirty tree as a WIP commit on the originating side, materialized as a worktree under `home://reeve/worktrees/<repo>-<jobId>/` on the target.
+A git repository travels as a bundle. The proxy builds it on the originating side: `HEAD` and the branch it names (a clone of a bundle without a `HEAD` entry would guess its branch from its own `init.defaultBranch`), plus for `sync: wip` the dirty tree as a WIP commit (`reeve: WIP`) made through a temporary shared clone and a temporary index, so the user's index, HEAD and refs are never touched, and ignored files are not sent, as a commit would not send them. The bundle is one file, pushed like any directory, and then named in `reeve.delegate`: `sync`, `bundleTx` (the push's transfer id on the target) and `baseCommit` (the WIP commit for wip, the repository's HEAD for head); `repo` is kept only to name the worktree. The target refuses, with no job: a `sync` that is not none, wip or head; wip or head without `bundleTx` or `baseCommit` (40 or 64 lowercase hex); a push that is not landed, is not a push, carries other than one file, or belongs to another principal (`policy_denied`); a `bundleTx` or `baseCommit` with `sync: none`. The plan has no `repo` and carries the push's manifest hash in `transfers`, so an approval binds the exact bundle. In the syncing phase the bundle is verified (`git bundle verify`), cloned into `worktrees/<name>-<jobId>/` under the data root and put at `baseCommit` (checked out for wip; for head the bundle's HEAD must be it); otherwise the job fails with reason `worktree` and nothing stays behind. A bundle over `transfer.confirmBytes` is refused up front as `policy_denied transfer.confirm_bytes` and the push is discarded: delegate does not confirm, and a bundle confirmed by hand with the push tool cannot be attached to a delegate yet, so a repository that size needs a higher limit on the target.
 
 ### 8.4 Artifacts without a local proxy
 
@@ -531,7 +534,7 @@ Fourteen tools are specified. Eight are shipped, with exactly the annotations be
 | `describe` | `{target?: string, includeStale?: bool}` | `Card` | `readOnlyHint:true`, `destructiveHint:false`, `idempotentHint:true`, `openWorldHint:false` |
 | `place` | `{filter: Filter, limit?: int}` | `{targets:[{card: Card, reason: string}]}` | readOnly, idempotent, openWorld:false |
 | `exec` | `{target: string, cmd: string, cwd?: string, env?: object, timeoutSec?: int, egress?: bool}` | `Job`, or `{status:"approval_required", jobId, request: ApprovalRequest}` | `readOnlyHint:false`, `destructiveHint:true`, `idempotentHint:false`, `openWorldHint:true` |
-| `delegate` | `{target: string, task: string, agent?: string, profile?: string, repo?: string, sync?: "wip"\|"head"\|"none", sessionId?: string, timeoutSec?: int}` | `Job`, or `approval_required` as above | `readOnlyHint:false`, `destructiveHint:true`, `idempotentHint:false`, `openWorldHint:true` |
+| `delegate` | `{target: string, task: string, agent?: string, profile?: string, repo?: string, sync?: "wip"\|"head"\|"none", sessionId?: string, timeoutSec?: int}` | `Job`, or `approval_required` as above; `sync` `wip`/`head` pushes the repository as a bundle first (8.3) | `readOnlyHint:false`, `destructiveHint:true`, `idempotentHint:false`, `openWorldHint:true` |
 | `job_events` | `{jobId: string, cursor?: string, limit?: int, waitMs?: int}` | `{events: Event[], nextCursor: string, state: string, job?: Job}`; `job` is present once the state is terminal | readOnly, openWorld:false |
 | `approve` | `{jobId: string, requestId: string, outcome: {outcome:"selected", optionId:string} \| {outcome:"cancelled"}}` | `Job` | `readOnlyHint:false`, `destructiveHint:false`, `idempotentHint:false`, `openWorldHint:false` |
 | `push` (proxy only) | `{target: string, src: string, ignore?: string[], txId?: string, confirmHash?: string}` | step 1: `{txId, needsConfirm:true, manifestHash, root, files, totalBytes, excluded}` and nothing sent; step 2 (with `txId` and `confirmHash`): `{txId, needsConfirm:false, staged, files, bytes, ...}`; a `txId` alone resumes (the summary again while the target still confirms, else the missing chunks and the landing). `src` is an absolute directory; a symlink inside it is `invalid_params` with the reason `symlink` | `destructiveHint:true`, `openWorldHint:false` |
