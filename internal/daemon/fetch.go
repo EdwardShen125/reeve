@@ -423,13 +423,14 @@ func fetchDetail(x *wire.TransferPlan) string {
 
 // fetchOutcome is how a download ended: the job's terminal state and
 // reason, the terminal phase payload, and the artifact once it landed.
-// part is the partial file's path while it exists, so a failure removes
-// exactly what was created.
+// drop, while the partial file exists, removes exactly what was created.
 type fetchOutcome struct {
 	state, reason string
 	phase         fetchPhase
 	artifacts     []wire.Artifact
-	part          string
+	// drop removes the partial file, closing it first: a file still open
+	// cannot be removed on Windows, and a failed fetch leaves nothing.
+	drop func()
 }
 
 // download is the fetch itself: the bytes stream into a partial file
@@ -451,13 +452,17 @@ func (s *Server) download(ctx context.Context, x *wire.TransferPlan, real, jobID
 		return out.fail(wire.JobFailed, reasonDestWrite, err)
 	}
 	part := real + ".part-" + jobID
-	out.part = part
 	// #nosec G302,G304,G703 -- a downloaded file is the user's own, as readable as any file they download; dest went through the gates and the resolver.
 	f, err := os.OpenFile(part, os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0o644)
 	if err != nil {
 		return out.fail(wire.JobFailed, reasonDestWrite, err)
 	}
 	defer func() { _ = f.Close() }()
+	out.drop = func() {
+		_ = f.Close()
+		// #nosec G703 -- the partial this function created, beside a dest that went through the policy's root rule and destTarget's resolution.
+		_ = os.Remove(part)
+	}
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, x.URL, nil)
 	if err != nil {
 		return out.fail(wire.JobFailed, reasonFetchHTTP, err)
@@ -504,6 +509,8 @@ func (s *Server) download(ctx context.Context, x *wire.TransferPlan, real, jobID
 	if err := os.Rename(part, real); err != nil {
 		return out.fail(wire.JobFailed, reasonDestWrite, err)
 	}
+	// The partial is the file now: nothing is left to drop.
+	out.drop = nil
 	out.state, out.artifacts = wire.JobCompleted, []wire.Artifact{{Name: x.Dest, Size: n, SHA256: got}}
 	return out
 }
@@ -523,8 +530,8 @@ func fetchTransportEnd(ctx context.Context, err error) (string, string) {
 // fail ends the download with a state and reason, removes the partial
 // file, and notes what went wrong in the phase payload.
 func (o fetchOutcome) fail(state, reason string, err error) fetchOutcome {
-	if o.part != "" {
-		_ = os.Remove(o.part)
+	if o.drop != nil {
+		o.drop()
 	}
 	if err != nil {
 		o.phase.Detail = err.Error()

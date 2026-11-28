@@ -106,7 +106,7 @@ func TestPushThroughTheFace(t *testing.T) {
 	if res.IsError {
 		t.Fatalf("push: %+v", obj)
 	}
-	if string(obj["txId"]) != `"t-1"` || string(obj["needsConfirm"]) != "true" || string(obj["manifestHash"]) != `"sha256:aa"` || string(obj["root"]) != `"`+src+`"` || string(obj["totalBytes"]) != "10" {
+	if string(obj["txId"]) != `"t-1"` || string(obj["needsConfirm"]) != "true" || string(obj["manifestHash"]) != `"sha256:aa"` || asPath(t, obj["root"]) != src || string(obj["totalBytes"]) != "10" {
 		t.Fatalf("step one %v", obj)
 	}
 	if _, landed := obj["staged"]; landed {
@@ -361,4 +361,15 @@ func TestFetchOnAnotherNodeRunsThere(t *testing.T) {
 	if !errors.As(err, &we) || we.Code != wire.CodeTargetUnavailable || we.Data.Reason != "daemon_unreachable" || !strings.Contains(err.Error(), "none.sock") {
 		t.Fatalf("an unreachable remote: %v", err)
 	}
+}
+
+// asPath is a JSON string that names a path: compared after decoding,
+// since a separator is escaped on the wire.
+func asPath(t *testing.T, raw json.RawMessage) string {
+	t.Helper()
+	var s string
+	if err := json.Unmarshal(raw, &s); err != nil {
+		t.Fatalf("a path %s: %v", raw, err)
+	}
+	return filepath.Clean(s)
 }
