@@ -20,6 +20,7 @@ import (
 	"sync/atomic"
 	"time"
 
+	"github.com/EdwardShen125/reeve/internal/agents"
 	"github.com/EdwardShen125/reeve/internal/audit"
 	"github.com/EdwardShen125/reeve/internal/card"
 	"github.com/EdwardShen125/reeve/internal/config"
@@ -76,6 +77,9 @@ type Options struct {
 	Policy *policy.Engine
 	// Runner runs an exec plan; exec.Run when nil.
 	Runner Runner
+	// Agents holds the adapters reeve.delegate may hand a task to; nil
+	// means no agent is installed on this node.
+	Agents *agents.Registry
 	// Audit receives policy decisions and approval outcomes; nil means
 	// no audit rows, which a daemon with Jobs should never do.
 	Audit *audit.Writer
@@ -137,6 +141,11 @@ func New(opt Options) *Server {
 		// "pairing" is advertised as a capability with them.
 		opt.Methods = withMethods(opt.Methods, execMethods...)
 		opt.Methods = withMethods(opt.Methods, pairMethods...)
+		// Delegate is answered by an agent; with none registered there is
+		// nothing to hand a task to, and hello does not offer it.
+		if opt.Agents != nil && len(opt.Agents.Names()) > 0 {
+			opt.Methods = withMethods(opt.Methods, "reeve.delegate")
+		}
 	}
 	// The face is always mounted, so it is always advertised; an existing
 	// capability id is kept as it is.

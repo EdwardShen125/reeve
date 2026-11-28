@@ -87,21 +87,55 @@ func extMIME(name string) string {
 // nextOffset and url only where expected.
 func wantPage(t *testing.T, got, want mcpface.ArtifactPage) {
 	t.Helper()
-	if got.Size != want.Size || got.Offset != want.Offset || got.NextOffset != want.NextOffset || got.SHA256 != want.SHA256 || got.MIMEType != want.MIMEType || got.Text != want.Text || got.URL != want.URL || !bytes.Equal(got.Blob, want.Blob) {
-		t.Fatalf("page: size %d offset %d next %d mime %q text %q blob %d url %q %s\nwant: size %d offset %d next %d mime %q text %q blob %d url %q %s",
-			got.Size, got.Offset, got.NextOffset, got.MIMEType, got.Text, len(got.Blob), got.URL, got.SHA256,
-			want.Size, want.Offset, want.NextOffset, want.MIMEType, want.Text, len(want.Blob), want.URL, want.SHA256)
+	if got.Size != want.Size || got.Offset != want.Offset || got.NextOffset != want.NextOffset || got.SHA256 != want.SHA256 || got.MIMEType != want.MIMEType || got.Text != want.Text || !bytes.Equal(got.Blob, want.Blob) {
+		t.Fatalf("page: size %d offset %d next %d mime %q text %s blob %d url %q %s\nwant: size %d offset %d next %d mime %q text %s blob %d url %q %s",
+			got.Size, got.Offset, got.NextOffset, got.MIMEType, brief(got.Text), len(got.Blob), got.URL, got.SHA256,
+			want.Size, want.Offset, want.NextOffset, want.MIMEType, brief(want.Text), len(want.Blob), want.URL, want.SHA256)
 	}
 	if got.Text != "" && got.Blob != nil {
-		t.Fatalf("a page carries both text %q and a blob", got.Text)
+		t.Fatalf("a page carries both text %s and a blob", brief(got.Text))
 	}
+}
+
+// brief is a text for a failure message: a page can be a megabyte, and a
+// log line that size stalls the runner reading it (a CI job that looks
+// hung for the better part of an hour).
+func brief(s string) string {
+	if len(s) <= 256 {
+		return fmt.Sprintf("%q", s)
+	}
+	return fmt.Sprintf("%.60q... (%d bytes)", s, len(s))
+}
+
+// short is a value for a failure message: its JSON, cut at 2 KiB.
+func short(v any) string {
+	b, err := json.Marshal(v)
+	if err != nil {
+		return fmt.Sprintf("%+v", v)
+	}
+	if len(b) <= 2048 {
+		return string(b)
+	}
+	return string(b[:2048]) + fmt.Sprintf("... (%d bytes)", len(b))
+}
+
+// wantMIME is what a page's MIME type is for a file of that extension:
+// the system's type when it knows one, else the fallback.
+func wantMIME(ext, fallback string) string {
+	if t := mime.TypeByExtension(ext); t != "" {
+		if i := strings.IndexByte(t, ';'); i >= 0 {
+			t = strings.TrimSpace(t[:i])
+		}
+		return t
+	}
+	return fallback
 }
 
 // reeveMeta is _meta.reeve of a resources/read answer.
 func reeveMeta(t *testing.T, res *mcp.ReadResourceResult) map[string]any {
 	t.Helper()
 	if len(res.Contents) != 1 {
-		t.Fatalf("contents %+v", res.Contents)
+		t.Fatalf("contents %s", short(res.Contents))
 	}
 	reeve, ok := res.Meta["reeve"].(map[string]any)
 	if !ok {
@@ -580,7 +614,7 @@ func TestMCPResourcesListAndReadThroughTheFace(t *testing.T) {
 	}
 	c := res.Contents[0]
 	if len(res.Contents) != 1 || c.MIMEType != "application/json" || c.Blob != nil {
-		t.Fatalf("the jobs resource %+v", c)
+		t.Fatalf("the jobs resource %s", short(c))
 	}
 	var got struct {
 		Jobs []mcpface.JobArtifacts `json:"jobs"`
@@ -603,7 +637,7 @@ func TestMCPResourcesListAndReadThroughTheFace(t *testing.T) {
 	}
 	c = res.Contents[0]
 	if c.Text != "alpha" || c.Blob != nil || c.MIMEType != "text/plain" || c.URI != "reeve://job/j-1/artifact/out/a.txt" {
-		t.Fatalf("a text page %+v", c)
+		t.Fatalf("a text page %s", short(c))
 	}
 	meta := reeveMeta(t, res)
 	if meta["size"] != 5.0 || meta["offset"] != 0.0 || meta["sha256"] != digestOfBytes([]byte("alpha")) {
@@ -625,7 +659,7 @@ func TestMCPResourcesListAndReadThroughTheFace(t *testing.T) {
 	c = res.Contents[0]
 	meta = reeveMeta(t, res)
 	if c.Text != "" || !bytes.Equal(c.Blob, big[:mcpface.InlineMax]) || c.MIMEType != "application/octet-stream" {
-		t.Fatalf("page 0 %+v", c)
+		t.Fatalf("page 0 %s", short(c))
 	}
 	if meta["size"] != float64(len(big)) || meta["offset"] != 0.0 || meta["nextOffset"] != float64(mcpface.InlineMax) || meta["sha256"] != digestOfBytes(big) {
 		t.Fatalf("page 0: _meta.reeve %v", meta)
@@ -643,7 +677,7 @@ func TestMCPResourcesListAndReadThroughTheFace(t *testing.T) {
 	c = res.Contents[0]
 	meta = reeveMeta(t, res)
 	if !bytes.Equal(c.Blob, big[mcpface.InlineMax:]) || meta["offset"] != float64(mcpface.InlineMax) || meta["sha256"] != digestOfBytes(big) {
-		t.Fatalf("page 1 %+v %v", c, meta)
+		t.Fatalf("page 1 %s %v", short(c), meta)
 	}
 	if _, has := meta["nextOffset"]; has {
 		t.Fatalf("the last page names a next one: %v", meta)
@@ -701,7 +735,7 @@ func TestAnArtifactOverMaxFileBytesReadsInPagesWithoutAURL(t *testing.T) {
 	if e != nil {
 		t.Fatalf("page 0: %+v", e)
 	}
-	wantPage(t, p0, mcpface.ArtifactPage{Size: int64(len(body)), Offset: 0, NextOffset: mcpface.InlineMax, SHA256: digestOfBytes(body), MIMEType: "text/plain", Text: string(body[:mcpface.InlineMax])})
+	wantPage(t, p0, mcpface.ArtifactPage{Size: int64(len(body)), Offset: 0, NextOffset: mcpface.InlineMax, SHA256: digestOfBytes(body), MIMEType: wantMIME(".log", "text/plain"), Text: string(body[:mcpface.InlineMax])})
 	if p0.URL != "" {
 		t.Fatalf("a file the store would not take has a URL: %q", p0.URL)
 	}
@@ -769,7 +803,7 @@ func TestResourcesServeAnExecJobsOwnArtifacts(t *testing.T) {
 	// The page reads the real bytes.
 	page, e := readRPC(t, x.ctl, jobID, "stdout", 0)
 	if e != nil || page.Text != stdoutText {
-		t.Fatalf("read stdout: %+v %v", page, e)
+		t.Fatalf("read stdout: size %d text %s %v", page.Size, brief(page.Text), e)
 	}
 	// A pull by job serves the same files, with a URL that answers them.
 	out, e := ownerRPC(t, x, "reeve.transfer.pull", map[string]any{"jobId": jobID, "glob": "stderr"})

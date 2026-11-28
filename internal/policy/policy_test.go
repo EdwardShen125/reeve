@@ -290,6 +290,11 @@ func TestDelegateNeedsAnAllowedAgentAndRepo(t *testing.T) {
 	if d.NeedsApproval {
 		t.Fatalf("delegate asks up front; approvals come from the agent's requests: %+v", d)
 	}
+	// No repository is a scratch worktree under the daemon's own data
+	// root: nothing of the user's to guard, so no repos.allow rule is
+	// needed; the agent still must be allowed.
+	mustAllow(t, e.Evaluate(owner, wire.Plan{Op: "delegate", Delegate: &wire.DelegatePlan{Agent: "codex"}}))
+	mustDeny(t, e.Evaluate(owner, wire.Plan{Op: "delegate", Delegate: &wire.DelegatePlan{Agent: "claude"}}), "delegate.allow")
 }
 
 // Gate 3, environment: a key that redirects execution needs a human even

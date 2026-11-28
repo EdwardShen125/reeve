@@ -64,6 +64,7 @@ var (
 	_ mcpface.Backend          = mcpBackend{}
 	_ mcpface.TransferBackend  = mcpBackend{}
 	_ mcpface.ResourcesBackend = mcpBackend{}
+	_ mcpface.DelegateBackend  = mcpBackend{}
 )
 
 // call runs one of the daemon's own job methods for the principal, exactly
@@ -134,6 +135,19 @@ func (b mcpBackend) Exec(ctx context.Context, p wire.Principal, r mcpface.ExecRe
 		return mcpface.ExecResult{Job: &job}, nil
 	}
 	return mcpface.ExecResult{Job: &job, Approval: req}, nil
+}
+
+// Delegate is the delegate tool's half (PROTOCOL section 8.2):
+// reeve.delegate for the principal, through the RPC dispatcher's own path
+// (the delegate surface included), answering the job as it is when the
+// call returns: working, in its syncing phase, unless the target refused.
+func (b mcpBackend) Delegate(ctx context.Context, p wire.Principal, r mcpface.DelegateRequest) (wire.Job, error) {
+	res, werr := b.call(ctx, p, "reeve.delegate", r)
+	if werr != nil {
+		return wire.Job{}, werr
+	}
+	job, _ := res.(wire.Job)
+	return job, nil
 }
 
 // Fetch is the fetch tool (PROTOCOL section 12): reeve.transfer.fetch for

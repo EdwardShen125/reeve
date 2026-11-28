@@ -343,8 +343,13 @@ func TestMCPDescribeWellKnownAndHello(t *testing.T) {
 	if e := wantToolError(t, res, text); e.Code != wire.CodeTargetUnavailable {
 		t.Fatalf("unknown target: %+v", e)
 	}
-	if _, err := cs.CallTool(context.Background(), &mcp.CallToolParams{Name: "delegate", Arguments: map[string]any{}}); err == nil {
-		t.Fatal("delegate is not shipped in M3 and was accepted")
+	// The delegate tool is listed over the daemon's backend (M5); an
+	// empty task is invalid_params, refused before anything starts.
+	// (the SDK's schema validation refuses the empty arguments, as it
+	// does for exec, before the daemon is asked).
+	res, _, text = callTool(t, cs, mcpface.ToolDelegate, map[string]any{})
+	if res == nil || !res.IsError || !strings.Contains(text, "validating") {
+		t.Fatalf("delegate with no task: %+v %q", res, text)
 	}
 }
 

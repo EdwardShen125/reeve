@@ -283,7 +283,10 @@ func (e *Engine) delegate(x *wire.DelegatePlan) Decision {
 	if !slices.Contains(e.r.DelegateAllow, x.Agent) {
 		return deny("delegate.allow", "agent %q is not in policy.delegate.allow", x.Agent)
 	}
-	if !underAnyRoot(x.Repo, e.r.Repos) {
+	// A repository must be an allowed root; no repository is a scratch
+	// worktree under the daemon's own data root, which guards nothing of
+	// the user's.
+	if x.Repo != "" && !underAnyRoot(x.Repo, e.r.Repos) {
 		return deny("repos.allow", "%s is not an allowed root (policy.repos.allow)", x.Repo)
 	}
 	// No approval up front: the target agent's own permission requests come

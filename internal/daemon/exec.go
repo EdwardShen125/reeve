@@ -128,11 +128,14 @@ func ownersOnly(method string) bool {
 }
 
 // surfaceForMethod is the surface a method needs from a paired principal:
-// exec for exec.*, none for the rest (jobs.* are readable by every paired
-// principal).
+// exec for exec.*, delegate for reeve.delegate, none for the rest (jobs.*
+// are readable by every paired principal).
 func surfaceForMethod(method string) string {
-	if strings.HasPrefix(method, "reeve.exec.") {
+	switch {
+	case strings.HasPrefix(method, "reeve.exec."):
 		return policy.SurfaceExec
+	case method == "reeve.delegate":
+		return policy.SurfaceDelegate
 	}
 	return ""
 }
@@ -175,6 +178,12 @@ func (s *Server) handleJobMethod(ctx context.Context, req *wire.Request, princip
 			return nil, e
 		}
 		return s.execRun(ctx, principal, p.PlanID)
+	case "reeve.delegate":
+		var p delegateParams
+		if e := wire.DecodeParams(req, &p); e != nil {
+			return nil, e
+		}
+		return s.delegate(ctx, principal, p)
 	case "reeve.jobs.get":
 		var p struct {
 			JobID string `json:"jobId"`
@@ -1038,7 +1047,7 @@ func (s *Server) auditApproval(j wire.Job, req wire.ApprovalRequest, outcome str
 	if s.opt.Audit == nil {
 		return
 	}
-	if _, err := s.opt.Audit.Append(audit.Row{Kind: "approval", Op: "exec", JobID: j.JobID, Principal: j.Principal, OnBehalfOf: j.OnBehalfOf, Target: j.Target, Rule: req.Kind, Outcome: outcome, Detail: req.Title}); err != nil {
+	if _, err := s.opt.Audit.Append(audit.Row{Kind: "approval", Op: j.Op, JobID: j.JobID, Principal: j.Principal, OnBehalfOf: j.OnBehalfOf, Target: j.Target, Rule: req.Kind, Outcome: outcome, Detail: req.Title}); err != nil {
 		s.opt.Log.Error("audit", "err", err)
 	}
 }
