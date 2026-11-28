@@ -555,6 +555,10 @@ func (s *Server) finishUpgrade(j wire.Job, principal wire.Principal, plan wire.P
 	} else {
 		pp.DurationMs = &ms
 	}
+	// The audit row goes on disk before the job says it ended: a job in a
+	// terminal state is a decision that was made, and its row must already
+	// be there for whoever reads the one to read the other.
+	s.auditUpgrade(j, principal, plan, outcomeOf(state), reason+": "+text)
 	if _, err := s.opt.Jobs.AppendEvent(j.JobID, wire.EvJobPhase, pp); err != nil {
 		s.opt.Log.Error("job", "id", j.JobID, "err", err)
 	}
@@ -567,7 +571,6 @@ func (s *Server) finishUpgrade(j wire.Job, principal wire.Principal, plan wire.P
 			stored.Result.FinalMessage = text
 		}
 	})
-	s.auditUpgrade(j, principal, plan, outcomeOf(state), reason+": "+text)
 }
 
 // outcomeOf is the audit outcome for a job's terminal state.
