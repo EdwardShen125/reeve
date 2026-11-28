@@ -27,7 +27,10 @@ jobs:
       - name: test
         shell: bash
         run: |
-          if [[ "$RUNNER_OS" == "Windows" ]]; then go test ./...; else go test -race ./...; fi
+          # Every output line is cut at 8 KiB: a failure message that
+          # prints a megabyte page stalled a runner for the better part
+          # of an hour, looking like a hang. pipefail keeps go test's exit.
+          if [[ "$RUNNER_OS" == "Windows" ]]; then go test ./...; else go test -race ./... 2>&1 | cut -c1-8192; fi
       - name: build
         run: go build -o reeve-bin ./cmd/reeve
       - name: hello over the control endpoint, exec through the gates (M2.1 + M2.4 done-when)
