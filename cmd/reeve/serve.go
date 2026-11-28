@@ -74,6 +74,12 @@ func newServeCmd() *cobra.Command {
 			if err != nil {
 				return err
 			}
+			// The profiles set over RPC (8.6); a corrupt overlay is a
+			// startup error naming the file.
+			profilesStore, err := daemon.OpenProfiles(root)
+			if err != nil {
+				return err
+			}
 			// The agents this node can hand a task to; hello offers delegate
 			// only with one registered.
 			reg := agentRegistry()
@@ -110,7 +116,7 @@ func newServeCmd() *cobra.Command {
 				Config: cfg, Key: key, Card: c, Probe: probeNow, Fleet: peers, Agents: reg,
 				Version: version, Methods: methods, Capabilities: capabilities, Log: log,
 				Home: root, Jobs: store, Policy: policy.New(policyRules(cfg.Policy)), Audit: aud,
-				Secrets:  secretsStore,
+				Secrets: secretsStore, Profiles: profilesStore,
 				Resolver: resolver,
 			})
 			// The control endpoint is the owner's path (DESIGN FR6): the CLI

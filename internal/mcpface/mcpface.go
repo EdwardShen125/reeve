@@ -26,8 +26,9 @@ const Name = "reeve"
 const Capability = "mcp.face"
 
 // The tools shipped so far, in the order of the PROTOCOL section 12 table.
-// The rest of the table (delegate, doctor, setup, profile_set,
-// agent_configure, upgrade) arrives with M5 and M6.
+// delegate (M5), profile_set and agent_configure (M6) are not in this
+// list: each is listed only over a Backend with its half (delegate_tool.go,
+// profile.go, configure.go). doctor, setup and upgrade remain.
 const (
 	ToolDescribe  = "describe"
 	ToolPlace     = "place"
@@ -131,7 +132,9 @@ func WithPrincipal(ctx context.Context, p wire.Principal, resolved bool) context
 // transfer tools (M4) go to the backend's transfer half when it has one;
 // a face without it lists them and refuses them by name. The delegate
 // tool (M5) goes to the backend's delegate half when it has one; a face
-// without it does not list the tool.
+// without it does not list the tool. So go profile_set and
+// agent_configure (M6) to the profile and configure halves, each on its
+// own: a daemon that advertises one RPC and not the other lists one tool.
 func New(backend Backend, version string) *mcp.Server {
 	s := mcp.NewServer(&mcp.Implementation{Name: Name, Version: version}, nil)
 	f := &face{backend: backend}
@@ -146,8 +149,22 @@ func New(backend Backend, version string) *mcp.Server {
 	if _, ok := backend.(DelegateBackend); ok {
 		mcp.AddTool(s, delegateTool, f.delegate)
 	}
+	if _, ok := backend.(ProfileSetBackend); ok {
+		mcp.AddTool(s, profileSetTool, f.profileSet)
+	}
+	if _, ok := backend.(ConfigureBackend); ok {
+		mcp.AddTool(s, agentConfigureTool, f.agentConfigure)
+	}
 	f.addResources(s)
 	return s
+}
+
+// OptionalToolNames are the profile tools listed only over a Backend with
+// their half, by the RPC the daemon behind the backend advertises: the
+// proxy lists a tool when its daemon's hello offers the RPC.
+var OptionalToolNames = map[string]string{
+	ToolProfileSet:     "reeve.profile.set",
+	ToolAgentConfigure: "reeve.agent.configure",
 }
 
 func boolPtr(b bool) *bool { return &b }

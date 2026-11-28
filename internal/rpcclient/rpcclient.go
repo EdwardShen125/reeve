@@ -236,6 +236,86 @@ func (c *Client) Get(ctx context.Context, path string, out any) error {
 	return nil
 }
 
+// ProfileEntry is one profile of reeve.profile.list (PROTOCOL section
+// 8.6): its name, whether reeve.yaml (file) or reeve.profile.set (set)
+// last defined it, whether it is the node's default, and its sections
+// as the daemon keeps them. A section names secrets (env_key, a *_FROM
+// key of env); it never carries a value, so the entry is safe to print.
+type ProfileEntry struct {
+	Name    string          `json:"name"`
+	Origin  string          `json:"origin"`
+	Default bool            `json:"default"`
+	Codex   *ProfileSection `json:"codex,omitempty"`
+	Claude  *ProfileSection `json:"claude,omitempty"`
+}
+
+// ProfileSection is one agent's overrides: the model, and for Codex the
+// provider (a custom endpoint and the name of the secret holding its
+// credential) and the extra --config pairs; for Claude Code the
+// environment (ANTHROPIC_MODEL, ANTHROPIC_BASE_URL, a *_FROM name).
+type ProfileSection struct {
+	Model    string            `json:"model,omitempty"`
+	Provider *ProfileProvider  `json:"provider,omitempty"`
+	Env      map[string]string `json:"env,omitempty"`
+	Extra    map[string]string `json:"extra,omitempty"`
+}
+
+// ProfileProvider is a Codex profile's model provider.
+type ProfileProvider struct {
+	ID      string `json:"id"`
+	BaseURL string `json:"base_url,omitempty"`
+	EnvKey  string `json:"env_key,omitempty"`
+	WireAPI string `json:"wire_api,omitempty"`
+}
+
+// ProfileList is reeve.profile.list for the node target names (a node
+// name or node id; empty is the daemon's own node). The profiles come
+// back as the daemon lists them; an error answer is its *wire.Error.
+func (c *Client) ProfileList(ctx context.Context, target string) ([]ProfileEntry, error) {
+	var r struct {
+		Profiles []ProfileEntry `json:"profiles"`
+	}
+	if err := c.Call(ctx, "reeve.profile.list", struct {
+		Target string `json:"target,omitempty"`
+	}{target}, &r); err != nil {
+		return nil, err
+	}
+	return r.Profiles, nil
+}
+
+// ProfileSet is reeve.profile.set: the profile name upserted from spec (a
+// JSON object with the sections, codex and/or claude) on the node target
+// names; the answer is the node's card as it is afterwards. The caller
+// makes sure spec carries no secret value: it is sent as it is.
+func (c *Client) ProfileSet(ctx context.Context, target, name string, spec json.RawMessage) (*wire.Card, error) {
+	var card wire.Card
+	if err := c.Call(ctx, "reeve.profile.set", struct {
+		Target string          `json:"target,omitempty"`
+		Name   string          `json:"name"`
+		Spec   json.RawMessage `json:"spec"`
+	}{target, name, spec}, &card); err != nil {
+		return nil, err
+	}
+	return &card, nil
+}
+
+// AgentConfigure is reeve.agent.configure: the node's default profile
+// switched to profile, with one minimal model call under it first when
+// verify is set (the protocol's default; a false is sent as a false).
+// The answer is the Job as run returned it; its end state is read with
+// reeve.jobs.events.
+func (c *Client) AgentConfigure(ctx context.Context, target, profile string, verify bool) (*wire.Job, error) {
+	var job wire.Job
+	if err := c.Call(ctx, "reeve.agent.configure", struct {
+		Target  string `json:"target,omitempty"`
+		Profile string `json:"profile"`
+		Verify  bool   `json:"verify"`
+	}{target, profile, verify}, &job); err != nil {
+		return nil, err
+	}
+	return &job, nil
+}
+
 // MaxAnswer is the most one answer may be. It is above wire.MaxBody, which
 // bounds what a caller may send the daemon: a page of an artifact is 1 MiB
 // and base64 on the wire (PROTOCOL 8.4), and an answer past 4 MiB is not a
