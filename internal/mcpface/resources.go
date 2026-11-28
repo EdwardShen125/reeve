@@ -58,7 +58,8 @@ type JobArtifacts struct {
 }
 
 // ArtifactPage is one page of an artifact: Text when its bytes are text,
-// Blob otherwise, never both and never more than InlineMax of either.
+// Blob otherwise, never both and never more than InlineMax of either. An
+// empty artifact's page carries neither.
 type ArtifactPage struct {
 	Size       int64  `json:"size"`
 	Offset     int64  `json:"offset"`

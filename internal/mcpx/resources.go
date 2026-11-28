@@ -1,0 +1,81 @@
+package mcpx
+
+import (
+	"context"
+
+	"github.com/EdwardShen125/reeve/internal/mcpface"
+	"github.com/EdwardShen125/reeve/internal/wire"
+)
+
+var _ mcpface.ResourcesBackend = (*Backend)(nil)
+
+// Artifacts is reeve.resources.list (PROTOCOL section 8.4): the caller's
+// jobs when jobID is empty, asked of the local daemon without the
+// parameter; a named job's, asked of the daemon that runs it, as
+// job_events is. The principal is not sent: over the control endpoint the
+// daemon resolves the proxy as the owner, as for every other method. No
+// jobs is an empty list.
+func (b *Backend) Artifacts(ctx context.Context, _ wire.Principal, jobID string) ([]mcpface.JobArtifacts, error) {
+	var r struct {
+		Jobs []mcpface.JobArtifacts `json:"jobs"`
+	}
+	if err := b.callOn(ctx, b.clientFor(jobID), "reeve.resources.list", struct {
+		JobID string `json:"jobId,omitempty"`
+	}{jobID}, &r); err != nil {
+		return nil, err
+	}
+	if r.Jobs == nil {
+		return []mcpface.JobArtifacts{}, nil
+	}
+	return r.Jobs, nil
+}
+
+// ArtifactPage is reeve.resources.read: one page of a job's artifact, from
+// the daemon that runs the job, starting at offset. The proxy's clients
+// are Claude Code and Codex over stdio: they cannot fetch the daemon's
+// signed url themselves (the proxy owns the connection, often a unix
+// socket or a Windows pipe), so every read is answered inline, the url is
+// dropped, and the client pages with _meta.reeve.offset. A daemon page
+// off the contract is an internal_error rather than a half answer.
+func (b *Backend) ArtifactPage(ctx context.Context, _ wire.Principal, jobID, name string, offset int64) (mcpface.ArtifactPage, error) {
+	var page mcpface.ArtifactPage
+	if err := b.callOn(ctx, b.clientFor(jobID), "reeve.resources.read", struct {
+		JobID  string `json:"jobId"`
+		Name   string `json:"name"`
+		Offset int64  `json:"offset"`
+	}{jobID, name, offset}, &page); err != nil {
+		return mcpface.ArtifactPage{}, err
+	}
+	if err := checkPage(jobID, name, offset, &page); err != nil {
+		return mcpface.ArtifactPage{}, err
+	}
+	page.URL = ""
+	return page, nil
+}
+
+// checkPage is whether the daemon's page is one the face can answer as
+// is: text or blob, never both, at most InlineMax of it; the page that
+// was asked for, inside the file; and a next page after this one, or
+// none. An empty artifact's page carries neither. Anything else is the
+// daemon's fault, so an internal_error.
+func checkPage(jobID, name string, offset int64, page *mcpface.ArtifactPage) error {
+	text, size := page.Text != "", len(page.Blob)
+	if text {
+		size = len(page.Text)
+	}
+	switch {
+	case text && len(page.Blob) > 0:
+		return wire.Errf(wire.CodeInternalError, "internal_error", "the daemon's page of %s/%s at %d carries both text and blob", jobID, name, page.Offset)
+	case size == 0 && page.Size > 0:
+		return wire.Errf(wire.CodeInternalError, "internal_error", "the daemon's page of %s/%s at %d carries neither text nor blob for a %d-byte artifact", jobID, name, page.Offset, page.Size)
+	case page.Offset+int64(size) > page.Size:
+		return wire.Errf(wire.CodeInternalError, "internal_error", "the daemon's page of %s/%s ends at %d, past the %d bytes of the artifact", jobID, name, page.Offset+int64(size), page.Size)
+	case int64(size) > mcpface.InlineMax:
+		return wire.Errf(wire.CodeInternalError, "internal_error", "the daemon's page of %s/%s at %d is %d bytes, over the %d a page may carry", jobID, name, page.Offset, size, mcpface.InlineMax)
+	case page.Offset != offset:
+		return wire.Errf(wire.CodeInternalError, "internal_error", "the daemon's page of %s/%s is at %d, not the %d asked for", jobID, name, page.Offset, offset)
+	case page.NextOffset != 0 && page.NextOffset <= page.Offset:
+		return wire.Errf(wire.CodeInternalError, "internal_error", "the daemon's page of %s/%s at %d names the next page at %d", jobID, name, page.Offset, page.NextOffset)
+	}
+	return nil
+}
