@@ -606,9 +606,12 @@ func agentCapability(c wire.Card) *wire.Capability {
 	return nil
 }
 
+// waitFor polls cond until it holds; the bound is generous because the
+// suite runs whole trees under -race beside other packages, and a loaded
+// machine is slow, not wrong: a condition that never holds still fails.
 func waitFor(t *testing.T, what string, cond func() bool) {
 	t.Helper()
-	deadline := time.Now().Add(3 * time.Second)
+	deadline := time.Now().Add(15 * time.Second)
 	for time.Now().Before(deadline) {
 		if cond() {
 			return
