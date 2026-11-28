@@ -12,6 +12,11 @@
 // local control socket: a pairing with one of them is an owner whatever
 // the approval said. policy.pairing.pendingTTL is how long a pairing
 // request waits for the owner before it expires (1h; below 1m is an error).
+//
+// Profiles (PROTOCOL section 8.6): agent_profiles, named runtime overrides
+// per agent, which name secrets (provider.env_key, a claude.env *_FROM key)
+// and never hold a value; policy.delegate.defaultProfile must name one;
+// policy.configure is owner or approval.
 package config
 
 import (
@@ -20,9 +25,12 @@ import (
 	"fmt"
 	"io"
 	"io/fs"
+	"maps"
+	"net/url"
 	"os"
 	"path/filepath"
 	"regexp"
+	"slices"
 	"strconv"
 	"strings"
 	"time"
@@ -30,6 +38,7 @@ import (
 	"go.yaml.in/yaml/v3"
 
 	"github.com/EdwardShen125/reeve/internal/pairing"
+	"github.com/EdwardShen125/reeve/internal/secrets"
 )
 
 // Enums. Values are spelled out in the docs; accept nothing else.
@@ -65,13 +74,13 @@ type Config struct {
 	// loopback only: an untrusted network must not see plaintext, so serve
 	// answers TLS on ":4747" (every interface) unless network.trusted is
 	// true, and refuses it outright with network.tls off.
-	Listen        string                  `yaml:"listen"`
-	Network       Network                 `yaml:"network"`
-	Identity      Identity                `yaml:"identity"`
-	Discovery     Discovery               `yaml:"discovery"`
-	Owner         Owner                   `yaml:"owner"`
-	Policy        Policy                  `yaml:"policy"`
-	AgentProfiles map[string]AgentProfile `yaml:"agent_profiles"`
+	Listen        string             `yaml:"listen"`
+	Network       Network            `yaml:"network"`
+	Identity      Identity           `yaml:"identity"`
+	Discovery     Discovery          `yaml:"discovery"`
+	Owner         Owner              `yaml:"owner"`
+	Policy        Policy             `yaml:"policy"`
+	AgentProfiles map[string]Profile `yaml:"agent_profiles"`
 }
 
 // Node names this machine on cards.
@@ -281,29 +290,36 @@ type Resources struct {
 	GPUs     []string `yaml:"gpus"`
 }
 
-// AgentProfile is a named set of runtime overrides. It names secrets, never values.
-type AgentProfile struct {
+// Profile is one entry of agent_profiles: a named set of runtime overrides
+// for at least one agent (PROTOCOL section 8.6). It names secrets; it never
+// holds a value: provider.env_key and a claude.env *_FROM key carry the
+// name of a secret in the target's store, and a key that looks like it
+// would hold one is refused at load.
+type Profile struct {
 	Codex  *CodexProfile  `yaml:"codex,omitempty"`
 	Claude *ClaudeProfile `yaml:"claude,omitempty"`
 }
 
-// CodexProfile becomes -c key=value arguments.
+// CodexProfile becomes -c key=value arguments: model, the inline
+// model_providers.<id> table, and Extra as any other dotted config path.
 type CodexProfile struct {
-	Model           string            `yaml:"model"`
-	ReasoningEffort string            `yaml:"reasoning_effort"`
-	Provider        *Provider         `yaml:"provider,omitempty"`
-	Config          map[string]string `yaml:"config,omitempty"`
+	Model    string            `yaml:"model"`
+	Provider *Provider         `yaml:"provider,omitempty"`
+	Extra    map[string]string `yaml:"extra,omitempty"`
 }
 
-// Provider is an inline model_providers.<id> table.
+// Provider is an inline model_providers.<id> table. EnvKey is the name of
+// the secret holding the provider's credential, never the credential.
 type Provider struct {
 	ID      string `yaml:"id"`
 	BaseURL string `yaml:"base_url"`
 	EnvKey  string `yaml:"env_key"`
+	// WireAPI is chat or responses; responses when empty.
 	WireAPI string `yaml:"wire_api"`
 }
 
-// ClaudeProfile becomes environment variables.
+// ClaudeProfile becomes environment variables. An Env key that names a
+// secret ends in _FROM and its value is the secret's name.
 type ClaudeProfile struct {
 	Model string            `yaml:"model"`
 	Env   map[string]string `yaml:"env"`
@@ -474,7 +490,146 @@ func (c *Config) Validate() error {
 	if p.Pairing.PendingTTL < MinPendingTTL {
 		return fmt.Errorf("config: policy.pairing.pendingTTL must be at least %s, got %s", time.Duration(MinPendingTTL), time.Duration(p.Pairing.PendingTTL))
 	}
+	if err := c.validateProfiles(); err != nil {
+		return err
+	}
+	if p.Delegate.DefaultProfile != "" {
+		if _, ok := c.AgentProfiles[p.Delegate.DefaultProfile]; !ok {
+			return fmt.Errorf("config: policy.delegate.defaultProfile: agent_profiles has no profile %q", p.Delegate.DefaultProfile)
+		}
+	}
 	return one("policy.configure", p.Configure, ConfigureOwner, ConfigureApproval)
+}
+
+// Profile validation (PROTOCOL section 8.6): a profile names secrets and
+// never holds a value. Every message names the key and a size, never a value,
+// so a value typed under a secret-looking key cannot leak through the error.
+const (
+	// MaxLiteralLen caps a literal in a profile: an env value, an extra
+	// value. A secret is longer than this in practice, and never belongs.
+	MaxLiteralLen = 4 << 10
+
+	wireAPIChat      = "chat"
+	wireAPIResponses = "responses"
+)
+
+var (
+	profileNameRe = regexp.MustCompile(`^[A-Za-z0-9_.-]{1,40}$`)
+	providerIDRe  = regexp.MustCompile(`^[A-Za-z0-9_-]{1,40}$`)
+	configPathRe  = regexp.MustCompile(`^[A-Za-z0-9_.-]{1,128}$`)
+	envNameRe     = regexp.MustCompile(`^[A-Za-z_][A-Za-z0-9_]*$`)
+	// secretKeyRe matches a key that would hold a secret: token, secret,
+	// password, api_key, apikey, or any *_key.
+	secretKeyRe = regexp.MustCompile(`(?i)(token|secret|password|api_key|apikey|_key$)`)
+)
+
+// validateProfiles checks every profile and fills the provider defaults.
+func (c *Config) validateProfiles() error {
+	for name, p := range c.AgentProfiles {
+		if !profileNameRe.MatchString(name) {
+			return fmt.Errorf("config: agent_profiles.%s: a profile name is 1..40 chars of [A-Za-z0-9_.-]", name)
+		}
+		prefix := "config: agent_profiles." + name
+		if p.Codex == nil && p.Claude == nil {
+			return fmt.Errorf("%s: a profile names codex, claude or both", prefix)
+		}
+		if p.Codex != nil {
+			if err := p.Codex.validate(prefix + ".codex"); err != nil {
+				return err
+			}
+		}
+		if p.Claude != nil {
+			if err := p.Claude.validate(prefix + ".claude"); err != nil {
+				return err
+			}
+		}
+	}
+	return nil
+}
+
+func (c *CodexProfile) validate(field string) error {
+	if p := c.Provider; p != nil {
+		if p.WireAPI == "" {
+			p.WireAPI = wireAPIResponses
+		}
+		switch {
+		case !providerIDRe.MatchString(p.ID):
+			return fmt.Errorf("config: %s.provider.id: %q is not 1..40 chars of [A-Za-z0-9_-]", field, p.ID)
+		case !httpURL(p.BaseURL):
+			return fmt.Errorf("config: %s.provider.base_url: must be an http:// or https:// URL with a host", field)
+		case p.WireAPI != wireAPIChat && p.WireAPI != wireAPIResponses:
+			return fmt.Errorf("config: %s.provider.wire_api: %q is not one of chat, responses", field, p.WireAPI)
+		case p.EnvKey != "" && !secrets.ValidName(p.EnvKey):
+			return fmt.Errorf("config: %s.provider.env_key: must be a secret name (1..120 chars of [A-Za-z0-9_.-]), the name of the secret holding the credential", field)
+		}
+	}
+	for _, k := range slices.Sorted(maps.Keys(c.Extra)) {
+		v := c.Extra[k]
+		switch {
+		case !configPathRe.MatchString(k):
+			return fmt.Errorf("config: %s.extra: %q is not a dotted config path ([A-Za-z0-9_.-])", field, k)
+		case secretKeyRe.MatchString(k):
+			// Codex takes a credential from provider.env_key and nothing
+			// else: a --config pair that looks like one is refused whole.
+			return fmt.Errorf("config: %s.extra.%s names a secret: Codex takes secrets from provider.env_key only", field, k)
+		}
+		// The two switches that would switch Codex's own gates off: the
+		// approval the orchestrator gives is the only approval there is
+		// (THREAT_MODEL, "never a blanket skip-permissions"), and the sandbox
+		// is the vendor's, which the daemon does not replace.
+		if (k == "approval_policy" && v == "never") || (k == "sandbox_mode" && v == "danger-full-access") {
+			return fmt.Errorf("config: %s.extra.%s=%s would switch off Codex's own gate; remove it", field, k, v)
+		}
+		if err := checkLiteral(field+".extra."+k, v); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func (c *ClaudeProfile) validate(field string) error {
+	for _, k := range slices.Sorted(maps.Keys(c.Env)) {
+		v := c.Env[k]
+		if !envNameRe.MatchString(k) {
+			return fmt.Errorf("config: %s.env: %q is not an environment variable name", field, k)
+		}
+		key := field + ".env." + k
+		switch fromRef := strings.HasSuffix(strings.ToUpper(k), "_FROM"); {
+		case secretKeyRe.MatchString(k) && !fromRef:
+			return fmt.Errorf("config: %s names a secret: write it as %s_FROM with the name of a secret (the value is %d bytes)", key, k, len(v))
+		case fromRef:
+			// The reference's value is a name; whatever was typed there is
+			// reported by size only, since it may be the secret itself.
+			if !secrets.ValidName(v) {
+				return fmt.Errorf("config: %s must name a secret (1..120 chars of [A-Za-z0-9_.-]); the value is %d bytes", key, len(v))
+			}
+		default:
+			if err := checkLiteral(key, v); err != nil {
+				return err
+			}
+		}
+	}
+	return nil
+}
+
+// checkLiteral refuses a literal that is too long to be a setting, or that
+// a config file cannot carry on one line. The message gives the size.
+func checkLiteral(field, v string) error {
+	switch {
+	case len(v) > MaxLiteralLen:
+		return fmt.Errorf("config: %s: the value is %d bytes, over the %d-byte limit for a literal (a secret belongs in `reeve secret set`)", field, len(v), MaxLiteralLen)
+	case strings.ContainsRune(v, 0):
+		return fmt.Errorf("config: %s: the value carries a NUL byte", field)
+	case strings.ContainsAny(v, "\r\n"):
+		return fmt.Errorf("config: %s: the value spans lines", field)
+	}
+	return nil
+}
+
+// httpURL reports whether s is an http or https URL with a host.
+func httpURL(s string) bool {
+	u, err := url.Parse(s)
+	return err == nil && (u.Scheme == "http" || u.Scheme == "https") && u.Host != ""
 }
 
 // Pending pairing expiry: the default and the floor (PROTOCOL section 15).

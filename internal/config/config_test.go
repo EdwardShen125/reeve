@@ -1,9 +1,11 @@
 package config
 
 import (
+	"fmt"
 	"os"
 	"path/filepath"
 	"runtime"
+	"strconv"
 	"strings"
 	"testing"
 
@@ -74,7 +76,7 @@ func TestLoadExplicitMissingFileErrors(t *testing.T) {
 }
 
 func TestLoadKeepsDefaultsForUnsetFields(t *testing.T) {
-	path := write(t, "listen: \":5000\"\nnode:\n  name: win11-pro\npolicy:\n  approvalWindowSec: 1200\n  delegate:\n    default: codex\n    defaultProfile: gateway\n  transfer:\n    maxBytes: 2GiB\n    denyGlobs: [\"**/.env*\"]\n")
+	path := write(t, "listen: \":5000\"\nnode:\n  name: win11-pro\nagent_profiles:\n  gateway: { claude: { model: m } }\npolicy:\n  approvalWindowSec: 1200\n  delegate:\n    default: codex\n    defaultProfile: gateway\n  transfer:\n    maxBytes: 2GiB\n    denyGlobs: [\"**/.env*\"]\n")
 	c, err := Load(path)
 	if err != nil {
 		t.Fatal(err)
@@ -249,6 +251,210 @@ func TestSectionSignsAreGoneFromGoComments(t *testing.T) {
 		}
 		if strings.Contains(string(raw), sectionSign) {
 			t.Errorf("%s still spells a section reference with a section sign", f)
+		}
+	}
+}
+
+// The sample of PROTOCOL 8.6 loads as written: a profile names secrets and
+// never holds one, wire_api defaults to responses, configure defaults to
+// approval.
+func TestProfileSampleLoads(t *testing.T) {
+	path := write(t, `agent_profiles:
+  gateway:
+    codex:  { model: gpt-6.1-sol,
+              provider: { id: gw, base_url: https://llm.internal, env_key: LLAM_KEY, wire_api: responses },
+              extra: { model_reasoning_effort: high } }
+    claude: { model: claude-sonnet-5,
+              env: { ANTHROPIC_BASE_URL: https://llm.internal, ANTHROPIC_AUTH_TOKEN_FROM: LLAM_KEY, ANTHROPIC_CUSTOM_HEADERS: "x-tenant: a" } }
+policy:
+  delegate:  { default: codex, defaultProfile: gateway }
+  configure: approval
+`)
+	c, err := Load(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	gw := c.AgentProfiles["gateway"]
+	if gw.Codex == nil || gw.Claude == nil || gw.Codex.Model != "gpt-6.1-sol" || gw.Claude.Model != "claude-sonnet-5" {
+		t.Fatalf("gateway: %+v", gw)
+	}
+	p := gw.Codex.Provider
+	if p == nil || p.ID != "gw" || p.BaseURL != "https://llm.internal" || p.EnvKey != "LLAM_KEY" || p.WireAPI != "responses" {
+		t.Fatalf("provider: %+v", p)
+	}
+	if gw.Codex.Extra["model_reasoning_effort"] != "high" {
+		t.Fatalf("extra: %+v", gw.Codex.Extra)
+	}
+	if gw.Claude.Env["ANTHROPIC_AUTH_TOKEN_FROM"] != "LLAM_KEY" || gw.Claude.Env["ANTHROPIC_BASE_URL"] != "https://llm.internal" {
+		t.Fatalf("claude env: %+v", gw.Claude.Env)
+	}
+	if c.Policy.Delegate.DefaultProfile != "gateway" || c.Policy.Configure != "approval" {
+		t.Fatalf("policy: %+v", c.Policy.Delegate)
+	}
+	// wire_api defaults to responses when left out.
+	path = write(t, "agent_profiles:\n  p: { codex: { provider: { id: a, base_url: http://127.0.0.1:8080 } } }\n")
+	c, err = Load(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := c.AgentProfiles["p"].Codex.Provider.WireAPI; got != "responses" {
+		t.Fatalf("wire_api default: %q", got)
+	}
+	if c.Policy.Configure != "approval" {
+		t.Fatalf("configure default: %q", c.Policy.Configure)
+	}
+	if _, err := Load(write(t, "policy: { configure: owner }\n")); err != nil {
+		t.Fatalf("configure owner: %v", err)
+	}
+	if _, err := Load(write(t, "policy: { configure: everyone }\n")); err == nil || !strings.Contains(err.Error(), "policy.configure") {
+		t.Fatalf("configure everyone: %v", err)
+	}
+}
+
+// A profile name is 1..40 chars of [A-Za-z0-9_.-].
+func TestProfileNameIsValidated(t *testing.T) {
+	for _, bad := range []string{"with space", "a/b", "a:b", strings.Repeat("n", 41), "名"} {
+		if _, err := Load(write(t, "agent_profiles: { \""+bad+"\": { codex: { model: m } } }\n")); err == nil || !strings.Contains(err.Error(), "agent_profiles.") {
+			t.Errorf("profile %q: %v", bad, err)
+		}
+	}
+	if _, err := Load(write(t, "agent_profiles: { a.b-c_d: { codex: { model: m } } }\n")); err != nil {
+		t.Fatalf("dotted profile: %v", err)
+	}
+}
+
+func TestProfileNamesAnAgent(t *testing.T) {
+	if _, err := Load(write(t, "agent_profiles: { empty: {} }\n")); err == nil || !strings.Contains(err.Error(), "agent_profiles.empty") {
+		t.Fatalf("profile with neither agent: %v", err)
+	}
+}
+
+func TestProfileProviderIsValidated(t *testing.T) {
+	base := "agent_profiles:\n  p: { codex: { provider: { %s } } }\n"
+	for _, tc := range []struct{ fields, want string }{
+		{"base_url: https://x, wire_api: chat", "provider.id"},
+		{"id: a.b, base_url: https://x", "provider.id"},
+		{"id: " + strings.Repeat("n", 41) + ", base_url: https://x", "provider.id"},
+		{"id: a", "provider.base_url"},
+		{"id: a, base_url: llm.internal", "provider.base_url"},
+		{"id: a, base_url: ftp://llm.internal", "provider.base_url"},
+		{"id: a, base_url: https://", "provider.base_url"},
+		{"id: a, base_url: https://x, wire_api: bogus", "provider.wire_api"},
+		{"id: a, base_url: https://x, env_key: 'bad name'", "provider.env_key"},
+	} {
+		_, err := Load(write(t, fmt.Sprintf(base, tc.fields)))
+		if err == nil || !strings.Contains(err.Error(), tc.want) {
+			t.Errorf("%s: %v", tc.fields, err)
+		}
+	}
+	// A provider without a model, a chat wire_api, an http base URL on
+	// loopback, and no env_key are all allowed.
+	if _, err := Load(write(t, "agent_profiles: { p: { codex: { provider: { id: gw-2, base_url: http://127.0.0.1:8080, wire_api: chat } } } }\n")); err != nil {
+		t.Fatalf("provider without model: %v", err)
+	}
+}
+
+// A key that names a secret in claude.env must be a _FROM reference to a
+// secret name; the refusal names the key and the size, never the value.
+func TestClaudeEnvSecretsAreReferences(t *testing.T) {
+	const value = "sk-ant-api03-THIS-MUST-NEVER-BE-ECHOED-0123456789"
+	for _, key := range []string{"ANTHROPIC_AUTH_TOKEN", "ANTHROPIC_API_KEY", "ANTHROPIC_APIKEY", "MY_PASSWORD", "CLIENT_SECRET", "anthropic_auth_token", "SOME_key", "OPENAI_API_KEY"} {
+		_, err := Load(write(t, "agent_profiles:\n  p: { claude: { env: { "+key+": "+value+" } } }\n"))
+		if err == nil || !strings.Contains(err.Error(), "claude.env."+key) {
+			t.Errorf("%s with a literal: %v", key, err)
+			continue
+		}
+		if strings.Contains(err.Error(), value) || strings.Contains(err.Error(), "sk-ant") {
+			t.Errorf("%s: the error echoes the value: %v", key, err)
+		}
+	}
+	for _, tc := range []struct{ key, val, want string }{
+		{"ANTHROPIC_AUTH_TOKEN_FROM", "bad name", "claude.env.ANTHROPIC_AUTH_TOKEN_FROM"},
+		{"ANTHROPIC_AUTH_TOKEN_FROM", "", "claude.env.ANTHROPIC_AUTH_TOKEN_FROM"},
+		{"FOO_FROM", "not a secret name", "claude.env.FOO_FROM"},
+		{"ANTHROPIC_BASE_URL", "has\nnewline", "claude.env.ANTHROPIC_BASE_URL"},
+		{"ANTHROPIC_BASE_URL", "nul\x00byte", "claude.env.ANTHROPIC_BASE_URL"},
+		{"ANTHROPIC_CUSTOM_HEADERS", strings.Repeat("h", 4097), "claude.env.ANTHROPIC_CUSTOM_HEADERS"},
+		{"lower-case", "v", "claude.env"},
+	} {
+		_, err := Load(write(t, "agent_profiles:\n  p: { claude: { env: { '"+tc.key+"': "+strconv.Quote(tc.val)+" } } }\n"))
+		if err == nil || !strings.Contains(err.Error(), tc.want) {
+			t.Errorf("%s: %v", tc.key, err)
+		}
+		if tc.val != "" && strings.Contains(err.Error(), strings.Repeat("h", 4097)) {
+			t.Errorf("%s: the error echoes the value", tc.key)
+		}
+	}
+	// Literal keys at the limit, and references under any secret-looking
+	// name, are fine.
+	ok := "agent_profiles:\n  p: { claude: { env: { ANTHROPIC_BASE_URL: https://x, ANTHROPIC_CUSTOM_HEADERS: '" + strings.Repeat("h", 4096) + "', ANTHROPIC_AUTH_TOKEN_FROM: LLAM_KEY, MY_PASSWORD_FROM: pw, X_API_KEY_FROM: k } } }\n"
+	if _, err := Load(write(t, ok)); err != nil {
+		t.Fatalf("a valid claude env: %v", err)
+	}
+}
+
+// codex.extra holds literal --config pairs; a key that names a secret is
+// an error outright, since Codex takes secrets from provider.env_key only.
+func TestCodexExtraRefusesSecrets(t *testing.T) {
+	const value = "sk-live-0123456789-NEVER-ECHO"
+	for _, key := range []string{"env_key", "api_key", "model_providers.gw.api_key", "experimental_bearer_token", "PASSWORD", "client_secret", "openai_apikey"} {
+		_, err := Load(write(t, "agent_profiles:\n  p: { codex: { extra: { "+key+": "+value+" } } }\n"))
+		if err == nil || !strings.Contains(err.Error(), "codex.extra."+key) {
+			t.Errorf("%s: %v", key, err)
+			continue
+		}
+		if strings.Contains(err.Error(), value) || strings.Contains(err.Error(), "sk-live") {
+			t.Errorf("%s: the error echoes the value: %v", key, err)
+		}
+	}
+	for _, tc := range []struct{ key, val, want string }{
+		{"with space", "v", "codex.extra"},
+		{"a/b", "v", "codex.extra"},
+		{"model", "two\nlines", "codex.extra.model"},
+		{"model", strings.Repeat("v", 4097), "codex.extra.model"},
+		{"approval_policy", "never", "codex.extra.approval_policy=never"},
+		{"sandbox_mode", "danger-full-access", "codex.extra.sandbox_mode=danger-full-access"},
+	} {
+		_, err := Load(write(t, "agent_profiles:\n  p: { codex: { extra: { '"+tc.key+"': "+strconv.Quote(tc.val)+" } } }\n"))
+		if err == nil || !strings.Contains(err.Error(), tc.want) {
+			t.Errorf("%s: %v", tc.key, err)
+		}
+	}
+	// The gates' other values are the vendor's to choose.
+	for _, tc := range []struct{ key, val string }{{"approval_policy", "on-request"}, {"sandbox_mode", "workspace-write"}} {
+		if _, err := Load(write(t, "agent_profiles:\n  p: { codex: { extra: { "+tc.key+": "+tc.val+" } } }\n")); err != nil {
+			t.Errorf("%s=%s: %v", tc.key, tc.val, err)
+		}
+	}
+	if _, err := Load(write(t, "agent_profiles:\n  p: { codex: { extra: { model_reasoning_effort: high, model_providers.gw.name: GW } } }\n")); err != nil {
+		t.Fatalf("a valid extra: %v", err)
+	}
+}
+
+// policy.delegate.defaultProfile names a profile the file defines.
+func TestDefaultProfileMustExist(t *testing.T) {
+	if _, err := Load(write(t, "policy: { delegate: { defaultProfile: gateway } }\n")); err == nil || !strings.Contains(err.Error(), "defaultProfile") || !strings.Contains(err.Error(), "gateway") {
+		t.Fatalf("a defaultProfile without the profile: %v", err)
+	}
+	if _, err := Load(write(t, "agent_profiles: { gateway: { codex: { model: m } } }\npolicy: { delegate: { defaultProfile: gateway } }\n")); err != nil {
+		t.Fatalf("a defined defaultProfile: %v", err)
+	}
+	if _, err := Load(write(t, "policy: { delegate: { defaultProfile: \"\" } }\n")); err != nil {
+		t.Fatalf("an empty defaultProfile: %v", err)
+	}
+}
+
+// No profile key carries a value: the decoder refuses an unknown key, so a
+// value typed where a name belongs is an error before validation runs.
+func TestProfileRefusesUnknownKeys(t *testing.T) {
+	for _, body := range []string{
+		"agent_profiles: { p: { codex: { model: m, api_key: sk-1 } } }\n",
+		"agent_profiles: { p: { codex: { config: { model: m } } } }\n",
+		"agent_profiles: { p: { codex: { provider: { id: a, base_url: https://x, token: sk-1 } } } }\n",
+		"agent_profiles: { p: { codex: { model: m, reasoning_effort: high } } }\n",
+	} {
+		if _, err := Load(write(t, body)); err == nil {
+			t.Errorf("accepted %q", body)
 		}
 	}
 }
