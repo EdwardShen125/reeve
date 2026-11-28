@@ -29,11 +29,7 @@ func TestAChildThatExitsZeroBehindAGrandchildIsASuccess(t *testing.T) {
 	if took := time.Since(start); took > 10*time.Second {
 		t.Fatalf("the run took %v", took)
 	}
-	b, err := os.ReadFile(pidfile)
-	if err != nil {
-		t.Fatal("the grandchild never started")
-	}
-	pid, _ := strconv.Atoi(strings.TrimSpace(string(b)))
+	pid := waitForPid(t, pidfile)
 	// Whatever is left of the tree must not outlive the run by much.
 	deadline := time.Now().Add(3 * time.Second)
 	for {
@@ -49,6 +45,22 @@ func TestAChildThatExitsZeroBehindAGrandchildIsASuccess(t *testing.T) {
 	}
 }
 
+// waitForPid polls the helper's pid file until it holds a pid: an absent
+// file, or one a moment from being complete, means not yet.
+func waitForPid(t *testing.T, pidfile string) int {
+	t.Helper()
+	for range 150 {
+		if b, err := os.ReadFile(pidfile); err == nil {
+			if pid, err := strconv.Atoi(strings.TrimSpace(string(b))); err == nil && pid > 0 {
+				return pid
+			}
+		}
+		time.Sleep(20 * time.Millisecond)
+	}
+	t.Fatal("the grandchild never started")
+	return 0
+}
+
 func TestCancelKillsTheWholeTree(t *testing.T) {
 	pidfile := filepath.Join(t.TempDir(), "pid")
 	t.Setenv("REEVE_HELPER_PIDFILE", pidfile)
@@ -58,17 +70,7 @@ func TestCancelKillsTheWholeTree(t *testing.T) {
 		_, err := Run(ctx, plan(helper("tree"), 60), Options{})
 		done <- err
 	}()
-	var pid int
-	for range 100 {
-		if b, err := os.ReadFile(pidfile); err == nil {
-			pid, _ = strconv.Atoi(strings.TrimSpace(string(b)))
-			break
-		}
-		time.Sleep(20 * time.Millisecond)
-	}
-	if pid == 0 {
-		t.Fatal("the grandchild never started")
-	}
+	pid := waitForPid(t, pidfile)
 	cancel()
 	select {
 	case err := <-done:

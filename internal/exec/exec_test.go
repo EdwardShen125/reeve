@@ -23,6 +23,17 @@ func helper(mode string, extra ...string) string {
 }
 
 // TestHelperProcess is the child side. It is not a test of this package.
+// writePidFile publishes the grandchild's pid atomically: a test polling
+// the file must never see it created but still empty (os.WriteFile creates
+// first and writes after, which under load read as an empty pid).
+func writePidFile(path string, pid int) {
+	tmp := path + ".tmp"
+	if err := os.WriteFile(tmp, []byte(strconv.Itoa(pid)), 0o600); err != nil {
+		return
+	}
+	_ = os.Rename(tmp, path)
+}
+
 func TestHelperProcess(t *testing.T) {
 	if os.Getenv("REEVE_HELPER") != "1" {
 		return
@@ -55,7 +66,7 @@ func TestHelperProcess(t *testing.T) {
 		if err := cmd.Start(); err != nil {
 			os.Exit(9)
 		}
-		_ = os.WriteFile(os.Getenv("REEVE_HELPER_PIDFILE"), []byte(strconv.Itoa(cmd.Process.Pid)), 0o600)
+		writePidFile(os.Getenv("REEVE_HELPER_PIDFILE"), cmd.Process.Pid)
 		time.Sleep(30 * time.Second)
 	case "orphan":
 		// A grandchild that inherits the pipes and outlives a child that
@@ -68,7 +79,7 @@ func TestHelperProcess(t *testing.T) {
 		if err := cmd.Start(); err != nil {
 			os.Exit(9)
 		}
-		_ = os.WriteFile(os.Getenv("REEVE_HELPER_PIDFILE"), []byte(strconv.Itoa(cmd.Process.Pid)), 0o600)
+		writePidFile(os.Getenv("REEVE_HELPER_PIDFILE"), cmd.Process.Pid)
 		os.Exit(0)
 	case "flood":
 		// Output without end: only a cancel stops it.
