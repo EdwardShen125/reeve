@@ -53,9 +53,10 @@ means reeve relies on something it does not provide.
 | Read machine facts | `GET /v1/card` returns the trimmed projection: schema, node id, name, os, presence collapsed to `busy` / `unavailable`, no signature, nothing else. It is a separate six-field type, not a zero-valued card, and the daemon test asserts the exact key set | landed |
 | Slow or ambiguous request body | `ReadTimeout` 30 s and `IdleTimeout` 120 s on the HTTP server, a 1 MiB body cap; duplicate keys at any depth, a non-scalar `id` and a number that underflows to zero are rejected before decoding | landed |
 | Reach a plaintext daemon from the network | the listener defaults to `127.0.0.1:4747`; `serve` speaks TLS on any non-loopback address unless `network.trusted: true`, and refuses it with `network.tls: off` | landed (M2.6) |
+| Trust a rogue TLS server | the leaf's key is the node key: a client that knows a server's node id (its credential store after pairing) accepts the server only when the leaf is self-signed, inside its validity, and its key derives that id; there is no CA to distribute or to subvert, and no trust on first use after the first pairing | landed (M2.6) |
 | Learn the fleet | `.well-known/reeve.json` publishes node id, versions and endpoint paths only | landed |
-| Become a principal | pairing is a request the human approves on the device; the token is sealed to the requester's key | designed (M2) |
-| Replay a request | RFC 9421 signature per request over `@method @target-uri content-digest reeve-protocol-version`, nonce cached 5 minutes, clock window | designed (M2) |
+| Become a principal | pairing is a request the owner approves over the control endpoint (`reeve pending approve`, naming the surfaces to grant); the token is sealed to the requester's X25519 key (ephemeral ECDH, HKDF-SHA256, AES-256-GCM) and delivered once to a poll signed by the same node key; the first contact prints the server's node id to compare with `reeve hello` on that machine before approving | landed (M2.5) |
+| Replay a request | RFC 9421 signature per request over `@method @target-uri content-digest reeve-protocol-version`; the key id is bound to the paired node key, every nonce is fresh (in-process cache), the clock window is 5 minutes, the digest is checked against the body; a bearer token without a signature never resolves | landed (M2.5) |
 | Forge a card | cards are signed; a forged card fails verification against the pinned key | landed (signing), M2 (pinned keys from pairing) |
 
 ### B. Hostile paired node or stolen token
@@ -68,7 +69,7 @@ means reeve relies on something it does not provide.
 | Edit the plan after approval | `exec.run` recomputes `sha256(JCS(plan without planId and hash))` over the stored plan and refuses with `-32006`; the approval requirement itself is inside the hash | landed (M2.4) |
 | Outlive a cancel | the child runs in its own process group (unix) or job object with kill-on-close (Windows); a timeout or cancel kills the tree | landed (M2.4; the unix tree kill is tested, the Windows job object runs in CI's exec step on a real Windows runner, its kill path has no Windows test yet) |
 | Relay a card as if verified | a pulled signature is verified against the key pinned by pairing and dropped when no key is pinned | landed (drop), M2 (pinned keys) |
-| Keep access after being removed | `revoke`; tokens are per pairing, not per node | designed (M2) |
+| Keep access after being removed | `reeve.revoke` deletes the pairing: its token and its key stop together from the next request, and the audit chain records the revocation | landed (M2.5) |
 
 ### C. Prompt-injected orchestrator
 
@@ -103,7 +104,7 @@ means reeve relies on something it does not provide.
 |---|---|---|
 | Alter a card | the signature covers the card; a changed card fails verification by anyone holding the pinned key | landed |
 | Poison the fleet cache | entries are keyed by peer address, never by a claimed `nodeId`; a card is cached only if trimmed or verified against a pinned key; a card claiming this node's own id or name is rejected; peer strings lose control characters before any cache, response or terminal | landed |
-| Alter a request or a chunk | RFC 9421 `content-digest` on requests (M2); every chunk carries `size + sha256` and is verified before it is written (M4) | designed |
+| Alter a request or a chunk | RFC 9421 `content-digest` on requests, checked against the body (M2.5); every chunk arrives with its `sha256` and is verified before it is written, and every file is verified again before a transfer is committed or lands (M4.1) | landed |
 | Read traffic | plaintext HTTP only when `network.trusted` is set or the listener is loopback; otherwise TLS 1.2 with a self-signed certificate (`tls: auto`) whose key is the node key | landed (M2.6) |
 | Impersonate a node | the server certificate must be self-signed and its public key must derive the pinned node id (`identity.VerifyPeer`, the pin from identity/pairings.json or `--pinned-node`); a leaf for another node id is refused naming both, no CA and no trust-on-first-use after the first pairing; the first contact checks only the self-signature and prints the node id to compare with `reeve hello` on that machine | landed (M2.6) |
 | Pretend to be a Tailscale login | the login comes from tailscaled's LocalAPI over its unix socket, never from the request; unreachable or malformed is not resolved and falls through to pairing; a login that is not in `owner.logins` (or the daemon's own) has only `network.identity.surfaces`, nothing by default | landed (M2.6, fake LocalAPI; not a real tailscaled) |

@@ -4,7 +4,7 @@
 
 Reeve is the device layer for AI agents on machines you own, on any network that already reaches them: a LAN, WireGuard, Tailscale, ZeroTier, Nebula, a VPC subnet. It tells an orchestrating agent what each machine can do and is allowed to do, then runs work there: as a plain command, or as a goal handed to the agent already installed on that machine.
 
-> **Status: M1 landed, M2 underway (control endpoint, audit chain, policy gates, exec landed), pre-release.** `go build ./cmd/reeve` gives a binary whose `serve` answers `reeve.hello`, `reeve.describe` and `reeve.fleet` over a control endpoint only the local user can reach (`hello` and `list` use it) and, as trimmed cards, over the network listener, with this machine's Ed25519-signed card, re-probes it on the TTL cadence, merges a static peer list (depth 1) and feeds `reeve list`, on macOS, Linux and Windows (CI matrix). It also runs exec plans through the four policy gates, with approvals that bind to the plan hash and a hash-chained audit log (`reeve exec`, `reeve audit verify`). Delegate, transfer and pairing are still design; [THREAT_MODEL.md](THREAT_MODEL.md) says what is protected today and what is only specified. [DESIGN.md](DESIGN.md) is the source of truth, [PROTOCOL.md](PROTOCOL.md) specifies the bytes and [ARCHITECTURE.md](ARCHITECTURE.md) the build. The roadmap is at the bottom.
+> **Status: M2.1 to M2.6 and M3.1 to M3.3 landed (control endpoint, audit chain, policy gates, exec, pairing, TLS auto, Tailscale resolver on Linux, the MCP face with five tools, `reeve mcp serve`, `reeve setup`), pre-release.** `go build ./cmd/reeve` gives a binary whose `serve` answers `reeve.hello`, `reeve.describe` and `reeve.fleet` over a control endpoint only the local user can reach (`hello` and `list` use it) and, as trimmed cards, over the network listener, with this machine's Ed25519-signed card, re-probes it on the TTL cadence, merges a static peer list (depth 1) and feeds `reeve list`, on macOS, Linux and Windows (CI matrix). It runs exec plans through the four policy gates, with approvals that bind to the plan hash and a hash-chained audit log (`reeve exec`, `reeve audit verify`). Two machines pair in three commands (`reeve pair request`, `reeve pending approve`, `reeve pair poll`): the owner approves on the target, the token arrives sealed to the caller's X25519 key, and every later request carries it under an RFC 9421 signature, so a stolen token alone is useless. A listener that is not loopback speaks TLS with a certificate whose key is the node key. `reeve mcp serve` is the MCP face on stdio with the tools `describe`, `place`, `exec`, `job_events` and `approve`, `reeve setup` registers it with Claude Code and Codex through their own CLIs, and the proxy reaches a paired node with the credential it holds for it. Delegate is still design; transfer is documented with its own slice; [THREAT_MODEL.md](THREAT_MODEL.md) says what is protected today and what is only specified. [DESIGN.md](DESIGN.md) is the source of truth, [PROTOCOL.md](PROTOCOL.md) specifies the bytes and [ARCHITECTURE.md](ARCHITECTURE.md) the build. The roadmap is at the bottom.
 
 ## Build
 
@@ -48,7 +48,71 @@ you:            y
                 -> diff +37/-12, TestResults.trx, 41k tokens, 6m12s
 ```
 
-Setup, once: `reeve probe` then `reeve serve` on each machine (it prints one registration line; it listens on loopback until `network.trusted: true` in `~/reeve/config/reeve.yaml` widens it to your network, TLS follows in M2), and `claude mcp add reeve -- reeve mcp serve` or `codex mcp add reeve -- reeve mcp serve` in the orchestrator. Nothing else is typed by hand.
+Setup, once: `reeve serve` on each machine (loopback speaks plaintext; a non-loopback `--listen` speaks TLS with the node's own certificate unless `network.trusted: true` in `~/reeve/config/reeve.yaml` names an overlay that already encrypts), `reeve pair request` from the orchestrator and `reeve pending approve` on the target, then `reeve setup` in the orchestrator: it runs `claude mcp add` and `codex mcp add` through the vendors' own CLIs, naming this binary and the data root, and never edits their files. The exact commands are in the quickstart below.
+
+## Two machines in ten commands
+
+A target at `192.168.1.20` that will run the work, and the machine where Claude Code or Codex runs. Every flag below is in the binary at `HEAD`; `--home` names the data root (`$REEVE_HOME`, else `~/reeve`).
+
+On the target:
+
+```sh
+reeve serve --home ~/reeve --listen 192.168.1.20:4747   # not loopback, so TLS: the certificate's key is the node key (network.tls: auto)
+reeve hello --home ~/reeve                               # over the control socket: this node's id (ed19:…) and owner: true
+```
+
+On the caller:
+
+```sh
+reeve serve --home ~/reeve &                             # the proxy and the one-shot verbs reach this daemon over its control socket
+reeve pair request --to https://192.168.1.20:4747 --surface exec,transfer --home ~/reeve
+```
+
+`pair request` prints the pairing id, the node id the target presented over its self-signed certificate (compare it with `reeve hello` on that machine before approving), the exact approve command, and then waits. On the target:
+
+```sh
+reeve pending list --home ~/reeve                        # id, node id, pending, the name the caller gave, the surfaces it asked for
+reeve pending approve p-1a2b3c4d5e6 --surface exec,transfer --home ~/reeve   # the owner decides the surfaces; --owner makes the node an owner
+reeve pairings --home ~/reeve                            # the approved node, its surfaces, paired and last seen
+```
+
+The waiting `pair request` now prints `paired with <name> (<nodeId>)  surfaces: exec, transfer` and `credential stored in ~/reeve/identity/pairings.json`: the token arrived sealed to the caller's X25519 key, never in the clear. Back on the caller:
+
+```sh
+reeve hello https://192.168.1.20:4747 --home ~/reeve      # pinned to the paired node id through the stored credential; the paired view
+reeve setup --home ~/reeve                                # claude mcp add / codex mcp add, through the vendors' own CLIs
+reeve exec --home ~/reeve --cwd home://src -- 'go version'   # the local path through the gates, as a check
+```
+
+Start Claude Code or Codex in a project on the caller: it launches `reeve mcp serve --home ~/reeve`, and the agent sees five tools: `describe`, `place`, `exec`, `job_events`, `approve`. A call whose `target` names another node goes there with the credential the caller holds for it (bearer plus a signature under the caller's node key, the server pinned to its node id) once the caller's daemon lists that node in its fleet: put it in `discovery.static` in the caller's `reeve.yaml`, which pulls cards over plain `http://` today, so a TLS-only listener is not listed yet and such a target answers `target_unavailable` until that lands. An approval on another node is the owner's surface there: it works when that node paired the caller with `--owner`, and the refusal says so.
+
+## Verbs
+
+Every verb takes `--home` (the data root; `$REEVE_HOME`, else `~/reeve`); the table lists the other flags.
+
+| Verb | Does |
+|---|---|
+| `serve [--listen IP:4747] [--log-level debug\|info\|warn\|error]` | the daemon: the control socket for the owner, the network listener (plaintext on loopback or a trusted network, TLS elsewhere), one start-up line naming the transport, the address, the node id and the certificate fingerprint |
+| `probe` | this machine's signed card, as JSON, then exit |
+| `hello [target] [--pinned-node ed19:…]` | `reeve.hello`; by default this machine's daemon over the control socket; an `https://` target is pinned to a node id, or met for the first time over a self-signed leaf (and with a stored credential, called again as the paired principal) |
+| `list [target]` | the fleet a daemon sees: itself and its peers |
+| `exec [--cwd DIR] [--env KEY=VALUE]... [--timeout-sec N] [--egress] -- <command>` | run a command on this machine through the gates; asks at the terminal (or from `reeve approvals` + `reeve approve`); exits with the job's code |
+| `jobs [state]` | jobs on record, newest first |
+| `job <jobId> [--events]` | a job record, and with `--events` its events, one JSON line each |
+| `approvals` | approval requests waiting for a human |
+| `approve <jobId> <requestId> [--option ID\|cancel]` | answer one with an option it offered, or cancel |
+| `audit verify` | check the hash chain; name the first line that does not hold |
+| `policy explain --cmd "…" [--cwd DIR] [--timeout-sec N] [--egress]` or `--delegate AGENT [--repo REPO]` | what the policy would do with a command or a delegate plan, before anything runs |
+| `pair request --to URL --surface exec[,delegate\|transfer] [--name NAME] [--no-wait] [--pinned-node ed19:…]` | ask a target to pair with this machine; prints the id and the approve command, then waits and stores the credential (`--no-wait` returns at once) |
+| `pair poll --to URL --pairing ID [--pinned-node ed19:…]` | collect the token of a request made earlier, or hear that it is still pending or denied |
+| `pending list` | pairing requests waiting for a decision or for their pickup |
+| `pending approve <pairingId> --surface exec[,…] [--owner]` | approve with the surfaces to grant |
+| `pending deny <pairingId>` | deny; the caller's poll hears `denied` |
+| `pairings` | the nodes paired with this machine |
+| `revoke <nodeId>` | drop a pairing; its token and key stop working together |
+| `mcp serve` | the MCP face on stdin and stdout, as Claude Code and Codex launch it |
+| `setup [--dry-run] [--scope user\|project]` | register reeve into the Claude Code and Codex it finds, through `claude mcp add` and `codex mcp add` (`--scope` is Claude Code's; Codex has one scope) |
+| `version` | the version |
 
 ## How it works
 
@@ -64,7 +128,7 @@ Setup, once: `reeve probe` then `reeve serve` on each machine (it prints one reg
 
 ## Tools
 
-The public interface is MCP. Fourteen tools, each with a declared schema and annotations:
+The public interface is MCP. Fourteen tools, each with a declared schema and annotations; five are shipped today (`describe`, `place`, `exec`, `job_events`, `approve`), the others follow with their milestones:
 
 | Tool | Does |
 |---|---|
@@ -140,18 +204,16 @@ The first deliverable is a demo: an agent running a job on another machine withi
 - [x] M2.2: audit hash chain (`audit/YYYY-MM-DD.jsonl`) and `reeve audit verify` that names the first broken line
 - [x] M2.3: the four gates in `internal/policy` (default deny; every denial names its rule) and `reeve policy explain`
 - [x] M2.4: exec plans (hash-bound, approval-bound) run without a shell as a killable tree; jobs, events and approvals in bbolt; `reeve exec / jobs / job / approvals / approve`
-- [ ] M2.5: pairing and network identity (RFC 9421 request signing, per-principal surface grants)
-- [ ] MCP face with tool schemas and annotations; one-line registration into Claude Code and Codex
-- [ ] delegate mode: Codex (app server over stdio) and Claude (CLI `stream-json` with an approval bridge, or ACP) adapters
-- [ ] Approval routing into the orchestrator's native permission prompt
-- [ ] doctor / setup: findings with exact fixes, approved installs, login assistance
-- [ ] Placement by structured constraints
-- [ ] Profiles: switch model or endpoint from the orchestrator, verified with rollback
-- [ ] Pairing handshake: signed requests (RFC 9421), sealed token delivery, owner binding
-- [ ] Fleet self-update: signed releases, verified swap, rollback
-- [ ] Transfer: git bundle, chunked tar, fetch hints
-- [ ] Windows parity
-- [ ] A2A-compatible task wire
+- [x] M2.5a: pairing primitives: sealed tokens, RFC 9421 signatures, the pairings store
+- [x] M2.5b: pairing end to end: `pair.request`, `pending approve`, sealed `poll`, a bearer that must be signed
+- [x] M2.6: TLS auto with a certificate that is the node key; Tailscale resolver on Linux (darwin and Windows stay off until their LocalAPI endpoint is verified)
+- [x] M3.1: the MCP face on `POST /v1/rpc`: `describe`, `place`, `exec`, `job_events`, `approve` (placement by structured constraints is `place`)
+- [x] M3.2: the stdio proxy and `reeve setup`, so an agent reaches the daemon through its own MCP client
+- [x] M3.3: the proxy reaches a paired node
+- [x] Approval routing into the orchestrator's own prompt through `approval_required` + `approve` (M3.1); the MRTR path stays open
+- [ ] M4 (next): transfer: git bundle, chunked tar, fetch hints
+- [ ] M5 (next): delegate mode: Codex (app server over stdio) and Claude (CLI `stream-json` with an approval bridge, or ACP) adapters, approval routing for those adapters, profiles (switch model or endpoint from the orchestrator, verified with rollback), the OS keychain for pairing tokens
+- [ ] M6 (next): doctor and the `setup` tool on a target (findings with exact fixes, approved installs, login assistance), fleet self-update (signed releases, verified swap, rollback), Windows parity, A2A-compatible task wire
 
 ## License
 
