@@ -323,8 +323,11 @@ func TestUnresolvedCallerIsPrincipalUnknownOnEveryTool(t *testing.T) {
 		ToolApprove:   {"jobId": "j", "requestId": "q", "outcome": map[string]any{"outcome": "cancelled"}},
 		ToolDescribe:  {},
 		ToolExec:      {"target": "", "cmd": "x"},
+		ToolFetch:     {"target": "", "url": "https://example.com/x", "dest": "home://x", "sha256": "sha256:ee"},
 		ToolJobEvents: {"jobId": "j"},
 		ToolPlace:     {"filter": wire.Filter{All: []wire.Condition{}}},
+		ToolPull:      {"target": "", "jobId": "j", "glob": "**/*", "dest": "home://x"},
+		ToolPush:      {"target": "", "src": "/tmp/x"},
 	}
 	for _, name := range SortedToolNames {
 		res, obj, text := call(t, cs, context.Background(), name, args[name])

@@ -30,6 +30,11 @@ func integerProperty(description string) map[string]any {
 	return map[string]any{"type": "integer", "description": description}
 }
 
+// arrayProperty is a list of items of one primitive type.
+func arrayProperty(description, items string) map[string]any {
+	return map[string]any{"type": "array", "items": map[string]any{"type": items}, "description": description}
+}
+
 // filterSchema is the PROTOCOL section 5 Filter: allOf over all, anyOf over
 // any, each condition a card path compared with one of the operators. The
 // condition's value is any JSON, so it is left unconstrained.

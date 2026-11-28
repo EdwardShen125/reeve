@@ -25,15 +25,18 @@ const Name = "reeve"
 // Capability is the hello.capabilities entry for this face.
 const Capability = "mcp.face"
 
-// The tools M3 ships, in the order of the PROTOCOL section 12 table. The
-// rest of the table (delegate, push, pull, fetch, doctor, setup, profile_set,
-// agent_configure, upgrade) arrives with M4, M5 and M6.
+// The tools shipped so far, in the order of the PROTOCOL section 12 table.
+// The rest of the table (delegate, doctor, setup, profile_set,
+// agent_configure, upgrade) arrives with M5 and M6.
 const (
 	ToolDescribe  = "describe"
 	ToolPlace     = "place"
 	ToolExec      = "exec"
 	ToolJobEvents = "job_events"
 	ToolApprove   = "approve"
+	ToolPush      = "push"
+	ToolPull      = "pull"
+	ToolFetch     = "fetch"
 )
 
 // StatusApprovalRequired is the status of an exec whose job paused for a
@@ -41,10 +44,10 @@ const (
 const StatusApprovalRequired = "approval_required"
 
 // ToolNames lists the tools in table order.
-var ToolNames = []string{ToolDescribe, ToolPlace, ToolExec, ToolJobEvents, ToolApprove}
+var ToolNames = []string{ToolDescribe, ToolPlace, ToolExec, ToolJobEvents, ToolApprove, ToolPush, ToolPull, ToolFetch}
 
 // SortedToolNames is ToolNames by name: the order tools/list answers in.
-var SortedToolNames = []string{ToolApprove, ToolDescribe, ToolExec, ToolJobEvents, ToolPlace}
+var SortedToolNames = []string{ToolApprove, ToolDescribe, ToolExec, ToolFetch, ToolJobEvents, ToolPlace, ToolPull, ToolPush}
 
 // Placement is one place answer: the card and why it was picked.
 type Placement struct {
@@ -122,9 +125,11 @@ func WithPrincipal(ctx context.Context, p wire.Principal, resolved bool) context
 	return context.WithValue(ctx, principalKey{}, principalValue{p: p, resolved: resolved})
 }
 
-// New builds the one server: implementation reeve at version, and the tools
-// of PROTOCOL section 12 that M3 ships, each with the table's annotations
-// and an input schema with additionalProperties:false.
+// New builds the one server: implementation reeve at version, and the
+// tools of PROTOCOL section 12 that have shipped, each with the table's
+// annotations and an input schema with additionalProperties:false. The
+// transfer tools (M4) go to the backend's transfer half when it has one;
+// a face without it lists them and refuses them by name.
 func New(backend Backend, version string) *mcp.Server {
 	s := mcp.NewServer(&mcp.Implementation{Name: Name, Version: version}, nil)
 	f := &face{backend: backend}
@@ -133,6 +138,9 @@ func New(backend Backend, version string) *mcp.Server {
 	mcp.AddTool(s, execTool, f.exec)
 	mcp.AddTool(s, jobEventsTool, f.jobEvents)
 	mcp.AddTool(s, approveTool, f.approve)
+	mcp.AddTool(s, pushTool, f.push)
+	mcp.AddTool(s, pullTool, f.pull)
+	mcp.AddTool(s, fetchTool, f.fetch)
 	return s
 }
 
