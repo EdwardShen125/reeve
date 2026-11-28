@@ -145,6 +145,14 @@ func (s *Server) delegate(ctx context.Context, principal wire.Principal, p deleg
 	if agent == "" {
 		agent = s.opt.Config.Policy.Delegate.Default
 	}
+	// The profile: the one the call names, else the configured default when
+	// it is on this node and covers the agent (as the default agent is
+	// picked when the call names none). The plan records the name; what it
+	// compiles to stays in the daemon (PROTOCOL section 8.6).
+	profile := p.Profile
+	if profile == "" {
+		profile = s.defaultProfile(agent)
+	}
 	// The sync: none, or a bundle the caller pushed to this daemon. The
 	// plan records what was asked; the policy reads it as asked. A bundled
 	// repository is not on this node: the agent works in a worktree under
@@ -158,7 +166,7 @@ func (s *Server) delegate(ctx context.Context, principal wire.Principal, p deleg
 	jobID := newID("j")
 	plan := wire.Plan{
 		PlanID: newID("p"), Op: wire.OpDelegate, Target: name, TimeoutSec: p.TimeoutSec,
-		Delegate: &wire.DelegatePlan{Agent: agent, Task: task, Repo: p.Repo, Sync: p.Sync, SessionID: p.SessionID, Profile: p.Profile},
+		Delegate: &wire.DelegatePlan{Agent: agent, Task: task, Repo: p.Repo, Sync: p.Sync, SessionID: p.SessionID, Profile: profile},
 	}
 	if bundle != nil {
 		plan.Delegate.Repo = ""
@@ -173,8 +181,12 @@ func (s *Server) delegate(ctx context.Context, principal wire.Principal, p deleg
 	if werr != nil {
 		return wire.Job{}, werr
 	}
-	if p.Profile != "" {
-		return wire.Job{}, profileUnknown(p.Profile)
+	// The profile is compiled here, before the job exists: one that is not
+	// on this target, or names a secret this target does not hold, refuses
+	// the call and no job is stored. The job's goroutine gets the result.
+	compiled, werr := s.delegateProfile(profile, agent)
+	if werr != nil {
+		return wire.Job{}, werr
 	}
 	if err := s.opt.Jobs.PutPlan(jobs.StoredPlan{Plan: plan, Principal: principal}); err != nil {
 		return wire.Job{}, s.internal(err)
@@ -205,7 +217,7 @@ func (s *Server) delegate(ctx context.Context, principal wire.Principal, p deleg
 	if adapter == nil {
 		go s.delegateAuthRequired(jctx, rr, j, agent, st)
 	} else {
-		go s.runDelegate(jctx, rr, j, plan, principal, adapter, ceiling, bundle)
+		go s.runDelegate(jctx, rr, j, plan, principal, adapter, ceiling, bundle, compiled)
 	}
 	j, _, _ = s.opt.Jobs.Job(jobID)
 	return j, nil
@@ -220,11 +232,51 @@ func invalidParam(param, format string, args ...any) *wire.Error {
 }
 
 // profileUnknown is profile_unknown, the one -32602 with a reason of its
-// own (PROTOCOL section 4).
+// own (PROTOCOL section 4): a profile that does not exist on the target.
 func profileUnknown(profile string) *wire.Error {
-	e := wire.Errf(wire.CodeInvalidParams, "profile_unknown", "profile %q is not compiled on this target; profiles arrive with a later milestone", profile)
+	e := wire.Errf(wire.CodeInvalidParams, "profile_unknown", "profile %q is not defined on this target", profile)
 	e.Data.Detail = "profile"
 	return e
+}
+
+// defaultProfile is policy.delegate.defaultProfile when it names a profile
+// on this node that covers the agent; "" otherwise, and the agent runs
+// with the vendor's own defaults. It is read as the default agent is: the
+// call that names none gets it.
+func (s *Server) defaultProfile(agent string) string {
+	name := s.opt.Config.Policy.Delegate.DefaultProfile
+	if name == "" {
+		return ""
+	}
+	p, ok := s.opt.Config.AgentProfiles[name]
+	if !ok || !profileCovers(p, agent) {
+		return ""
+	}
+	return name
+}
+
+// delegateProfile compiles the profile the plan names for its agent before
+// the job exists: a name the config does not hold is profile_unknown, and
+// one that does not compile here is invalid_params naming the profile and
+// the secret it lacks (by name). No profile compiles to nothing. The
+// result goes to the job's goroutine and to the adapter's Session, nowhere
+// else: it holds secret values.
+func (s *Server) delegateProfile(name, agent string) (compiledProfile, *wire.Error) {
+	if name == "" {
+		return compiledProfile{}, nil
+	}
+	p, ok := s.opt.Config.AgentProfiles[name]
+	if !ok {
+		return compiledProfile{}, profileUnknown(name)
+	}
+	args, env, err := compileProfile(name, p, agent, s.opt.Secrets)
+	if err != nil {
+		if err.Code == wire.CodeInternalError {
+			s.opt.Log.Error("delegate profile", "profile", name, "err", err.Message)
+		}
+		return compiledProfile{}, err
+	}
+	return compiledProfile{args: args, env: env}, nil
 }
 
 // delegateAuditDetail is what a delegate decision's audit row says: the
@@ -468,7 +520,10 @@ func (s *Server) delegateAuthRequired(_ context.Context, rr *run, j wire.Job, ag
 // the terminal record. It is under the runs registry, so jobs.cancel
 // cancels ctx and approvals.decide wakes the sink. bundle is the bundled
 // sync (nil when the repository is on this node, or there is none).
-func (s *Server) runDelegate(ctx context.Context, rr *run, j wire.Job, plan wire.Plan, principal wire.Principal, adapter agents.Adapter, ceiling time.Duration, bundle *bundleSync) {
+// compiled is the plan's profile as the RPC compiled it (nothing for no
+// profile): the adapter's Session gets its Args and Env, and nothing else
+// ever sees them.
+func (s *Server) runDelegate(ctx context.Context, rr *run, j wire.Job, plan wire.Plan, principal wire.Principal, adapter agents.Adapter, ceiling time.Duration, bundle *bundleSync, compiled compiledProfile) {
 	defer close(rr.done)
 	defer s.runs.remove(j.JobID)
 	defer rr.cancel()
@@ -501,6 +556,7 @@ func (s *Server) runDelegate(ctx context.Context, rr *run, j wire.Job, plan wire
 	sink := &delegateSink{s: s, jobID: j.JobID, planID: plan.PlanID, rr: rr}
 	run, err := adapter.Start(runCtx, agents.Session{
 		Worktree: wt, Task: d.Task, Resume: d.SessionID, Profile: d.Profile,
+		Args: compiled.args, Env: compiled.env,
 		Timeout: ceiling, OnBehalfOf: principal.OnBehalfOf,
 	}, sink)
 	if err != nil {

@@ -1,6 +1,7 @@
 package daemon
 
 import (
+	"bytes"
 	"context"
 	"crypto/rand"
 	"crypto/sha256"
@@ -8,11 +9,14 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"log/slog"
+	"maps"
 	"net/http"
 	"os"
 	osexec "os/exec"
 	"path/filepath"
 	"runtime"
+	"slices"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -26,6 +30,7 @@ import (
 	"github.com/EdwardShen125/reeve/internal/jobs"
 	"github.com/EdwardShen125/reeve/internal/mcpface"
 	"github.com/EdwardShen125/reeve/internal/policy"
+	"github.com/EdwardShen125/reeve/internal/secrets"
 	"github.com/EdwardShen125/reeve/internal/transfer"
 	"github.com/EdwardShen125/reeve/internal/wire"
 )
@@ -1416,5 +1421,332 @@ func TestDelegateBundleWorktreeName(t *testing.T) {
 	}
 	if b, err := os.ReadFile(filepath.Join(ts.home, "artifacts", j.JobID, changesPatch)); err != nil || !strings.Contains(string(b), "hello.txt") {
 		t.Fatalf("patch %q %v", b, err)
+	}
+}
+
+// memSecrets is a secrets.Store in memory: the values a target holds.
+type memSecrets map[string]string
+
+func (m memSecrets) Get(name string) (string, error) {
+	v, ok := m[name]
+	if !ok {
+		return "", secrets.ErrNoSuchSecret
+	}
+	return v, nil
+}
+
+func (m memSecrets) Set(name, value string) error { m[name] = value; return nil }
+
+func (m memSecrets) Delete(name string) error { delete(m, name); return nil }
+
+func (m memSecrets) Names() ([]string, error) { return slices.Sorted(maps.Keys(m)), nil }
+
+// secretSentinel is the value of LLAM_KEY in the profile tests: nothing a
+// job stores, emits or logs may carry it.
+const secretSentinel = "sk-sentinel-123"
+
+// profileRules allows the two vendors a profile covers.
+func profileRules() policy.Rules {
+	r := delegateRules()
+	r.DelegateAllow = []string{"codex", "claude"}
+	return r
+}
+
+// gatewayProfile is the profile of PROTOCOL section 8.6, for both vendors.
+func gatewayProfile() config.Profile {
+	return config.Profile{
+		Codex: &config.CodexProfile{
+			Model:    "gpt-6.1-sol",
+			Provider: &config.Provider{ID: "gw", BaseURL: "https://llm.internal", EnvKey: "LLAM_KEY", WireAPI: "responses"},
+			Extra:    map[string]string{"model_reasoning_effort": "high", "model_reasoning_summary": "detailed", "model_verbosity": "medium"},
+		},
+		Claude: &config.ClaudeProfile{
+			Model: "claude-sonnet-5",
+			Env:   map[string]string{"ANTHROPIC_BASE_URL": "https://llm.internal", "ANTHROPIC_CUSTOM_HEADERS": "X-Tenant: reeve", "ANTHROPIC_AUTH_TOKEN_FROM": "LLAM_KEY"},
+		},
+	}
+}
+
+// withSecrets gives a delegate server its secret store and a daemon log
+// the test can read back.
+func withSecrets(ts execSrv, m memSecrets) *bytes.Buffer {
+	var buf bytes.Buffer
+	l := slog.New(slog.NewTextHandler(&buf, nil))
+	ts.s.opt.Log, ts.s.log = l, l
+	ts.s.opt.Secrets = m
+	return &buf
+}
+
+// envKeys names a session's environment variables, never their values.
+func envKeys(m map[string]string) []string { return slices.Sorted(maps.Keys(m)) }
+
+// assertNoSecretValue fails when the sentinel appears anywhere the job left
+// a trace: its events, the job, the stored plan, the audit file, the daemon's
+// log. Failure messages never print what they found.
+func assertNoSecretValue(t *testing.T, ts execSrv, j wire.Job, log *bytes.Buffer) {
+	t.Helper()
+	var traces []string
+	for _, e := range events(t, ts, j.JobID) {
+		b, err := json.Marshal(e)
+		if err != nil {
+			t.Fatal(err)
+		}
+		traces = append(traces, string(b))
+	}
+	if b, err := json.Marshal(j); err != nil {
+		t.Fatal(err)
+	} else {
+		traces = append(traces, string(b))
+	}
+	if sp, ok, _ := ts.s.opt.Jobs.Plan(j.PlanID); ok {
+		if b, err := json.Marshal(sp); err != nil {
+			t.Fatal(err)
+		} else {
+			traces = append(traces, string(b))
+		}
+	}
+	traces = append(traces, auditFiles(t, ts.home)...)
+	if log != nil {
+		traces = append(traces, log.String())
+	}
+	for i, tr := range traces {
+		if strings.Contains(tr, secretSentinel) {
+			t.Fatalf("the secret value is in trace %d (%d bytes)", i, len(tr))
+		}
+	}
+}
+
+// auditFiles is the audit chain as written, every file's text.
+func auditFiles(t *testing.T, home string) []string {
+	t.Helper()
+	names, err := filepath.Glob(filepath.Join(home, "audit", "*.jsonl"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	var out []string
+	for _, n := range names {
+		b, err := os.ReadFile(n)
+		if err != nil {
+			t.Fatal(err)
+		}
+		out = append(out, string(b))
+	}
+	return out
+}
+
+// A named profile is compiled for the agent before the job exists and
+// reaches the session: Codex as -c pairs (the model, the provider as an
+// inline model_providers table naming the secret, the extras in key order) with the
+// env_key's value in the environment only; the plan carries the name; no
+// event, log line, audit row, stored plan or daemon log carries the value.
+func TestDelegateCodexProfileReachesTheSession(t *testing.T) {
+	fa := &fakeAdapter{name: "codex", status: agents.Status{Installed: true, Auth: agents.AuthReady}}
+	ts := newDelegateServer(t, identity.Chain{}, profileRules(), fa, func(c *config.Config) {
+		c.AgentProfiles = map[string]config.Profile{"gateway": gatewayProfile()}
+	})
+	log := withSecrets(ts, memSecrets{"LLAM_KEY": secretSentinel})
+	j := waitTerminal(t, ts, delegateRPC(t, ts.ctl, map[string]any{"task": "x", "agent": "codex", "profile": "gateway"}).JobID)
+	if j.State != wire.JobCompleted {
+		t.Fatalf("%s %+v", j.State, j.Result)
+	}
+	s := fa.last()
+	want := []string{
+		"-c", "model=gpt-6.1-sol",
+		"-c", "model_provider=gw",
+		"-c", "model_providers.gw.name=gw",
+		"-c", "model_providers.gw.base_url=https://llm.internal",
+		"-c", "model_providers.gw.wire_api=responses",
+		"-c", "model_providers.gw.env_key=LLAM_KEY",
+		"-c", "model_reasoning_effort=high",
+		"-c", "model_reasoning_summary=detailed",
+		"-c", "model_verbosity=medium",
+	}
+	if strings.Join(s.Args, " ") != strings.Join(want, " ") {
+		t.Fatalf("args %q", s.Args)
+	}
+	if s.Profile != "gateway" || s.Task != "x" {
+		t.Fatalf("session profile %q task %q", s.Profile, s.Task)
+	}
+	if keys := envKeys(s.Env); strings.Join(keys, ",") != "LLAM_KEY" || s.Env["LLAM_KEY"] != secretSentinel {
+		t.Fatalf("env keys %v", keys)
+	}
+	// The stored plan carries the name, and nothing carries the value.
+	sp, ok, err := ts.s.opt.Jobs.Plan(j.PlanID)
+	if err != nil || !ok || sp.Plan.Delegate == nil || sp.Plan.Delegate.Profile != "gateway" {
+		t.Fatalf("stored plan %+v (%v %v)", sp.Plan.Delegate, ok, err)
+	}
+	assertNoSecretValue(t, ts, j, log)
+}
+
+// The claude section is environment only: the model, every literal as
+// written and every NAME_FROM resolved from the store into NAME; no args;
+// the value is in the session's environment and nowhere else.
+func TestDelegateClaudeProfileIsEnvironmentOnly(t *testing.T) {
+	fa := &fakeAdapter{name: "claude", status: agents.Status{Installed: true, Auth: agents.AuthReady}}
+	ts := newDelegateServer(t, identity.Chain{}, profileRules(), fa, func(c *config.Config) {
+		c.AgentProfiles = map[string]config.Profile{"gateway": gatewayProfile()}
+	})
+	log := withSecrets(ts, memSecrets{"LLAM_KEY": secretSentinel})
+	j := waitTerminal(t, ts, delegateRPC(t, ts.ctl, map[string]any{"task": "x", "agent": "claude", "profile": "gateway"}).JobID)
+	if j.State != wire.JobCompleted {
+		t.Fatalf("%s %+v", j.State, j.Result)
+	}
+	s := fa.last()
+	if len(s.Args) != 0 {
+		t.Fatalf("args %q", s.Args)
+	}
+	want := map[string]string{
+		"ANTHROPIC_MODEL": "claude-sonnet-5", "ANTHROPIC_BASE_URL": "https://llm.internal",
+		"ANTHROPIC_CUSTOM_HEADERS": "X-Tenant: reeve", "ANTHROPIC_AUTH_TOKEN": secretSentinel,
+	}
+	if !maps.Equal(s.Env, want) {
+		t.Fatalf("env keys %v", envKeys(s.Env))
+	}
+	if s.Profile != "gateway" {
+		t.Fatalf("session profile %q", s.Profile)
+	}
+	if sp, ok, _ := ts.s.opt.Jobs.Plan(j.PlanID); !ok || sp.Plan.Delegate.Profile != "gateway" {
+		t.Fatalf("stored plan %+v", sp.Plan.Delegate)
+	}
+	assertNoSecretValue(t, ts, j, log)
+}
+
+// Every profile refusal before a job exists: a name the config does not
+// hold is profile_unknown; a profile without the agent's section, or one
+// naming a secret this target does not hold, is invalid_params naming the
+// secret and never a value (a daemon with no secret store holds none). The
+// refusal comes after the policy decision, as the agent's does, and stores
+// no job.
+func TestDelegateProfileRefusalsStoreNoJob(t *testing.T) {
+	fa := &fakeAdapter{name: "codex", status: agents.Status{Installed: true, Auth: agents.AuthReady}}
+	other := gatewayProfile()
+	other.Codex = &config.CodexProfile{Model: "m", Provider: &config.Provider{ID: "gw", BaseURL: "https://other.internal", EnvKey: "OTHER_KEY", WireAPI: "chat"}}
+	other.Claude = &config.ClaudeProfile{Env: map[string]string{"ANTHROPIC_API_KEY_FROM": "OTHER_KEY"}}
+	ts := newDelegateServer(t, identity.Chain{}, profileRules(), fa, func(c *config.Config) {
+		c.AgentProfiles = map[string]config.Profile{
+			"gateway":     gatewayProfile(),
+			"claude-only": {Claude: gatewayProfile().Claude},
+			"other":       other,
+		}
+	})
+	ts.s.opt.Agents.Register(&fakeAdapter{name: "claude", status: agents.Status{Installed: true, Auth: agents.AuthReady}})
+	// The target holds one secret; the profiles below need another.
+	log := withSecrets(ts, memSecrets{"LLAM_KEY": secretSentinel})
+	cases := []struct {
+		name, reason, has string
+		params            map[string]any
+	}{
+		{name: "unknown profile", reason: "profile_unknown", has: `profile "nope" is not defined on this target`, params: map[string]any{"task": "x", "agent": "codex", "profile": "nope"}},
+		{name: "no section for the agent", reason: "invalid_params", has: "profile claude-only has no codex section", params: map[string]any{"task": "x", "agent": "codex", "profile": "claude-only"}},
+		{name: "env_key not set", reason: "invalid_params", has: "profile other needs secret OTHER_KEY, which is not set on this target", params: map[string]any{"task": "x", "agent": "codex", "profile": "other"}},
+		{name: "_FROM not set", reason: "invalid_params", has: "profile other needs secret OTHER_KEY, which is not set on this target", params: map[string]any{"task": "x", "agent": "claude", "profile": "other"}},
+	}
+	for _, c := range cases {
+		e := delegateFail(t, ts.ctl, c.params)
+		if e == nil {
+			t.Fatalf("%s: answered a job", c.name)
+		}
+		if e.Code != wire.CodeInvalidParams || e.Data.Reason != c.reason || e.Data.Detail != "profile" || !strings.Contains(e.Message, c.has) || strings.Contains(e.Message, secretSentinel) {
+			t.Fatalf("%s: %+v", c.name, e)
+		}
+	}
+	// No secret store at all: the profile that needs one is refused the
+	// same way, by name.
+	ts.s.opt.Secrets = nil
+	e := delegateFail(t, ts.ctl, map[string]any{"task": "x", "agent": "codex", "profile": "gateway"})
+	if e == nil || e.Code != wire.CodeInvalidParams || e.Data.Reason != "invalid_params" || e.Data.Detail != "profile" || !strings.Contains(e.Message, "profile gateway needs secret LLAM_KEY") {
+		t.Fatalf("no store: %+v", e)
+	}
+	if js, _ := ts.s.opt.Jobs.Jobs(""); len(js) != 0 {
+		t.Fatalf("jobs %v", js)
+	}
+	if fa.started() != 0 {
+		t.Fatal("an agent started for a refused job")
+	}
+	// Each refusal followed an allowed policy decision, as the agent's
+	// does; nothing carries the value the target holds.
+	allowed := 0
+	for _, row := range auditRows(t, ts.home) {
+		if row.Kind == "decision" && row.Op == wire.OpDelegate && row.Outcome == "allowed" {
+			allowed++
+		}
+	}
+	if allowed != len(cases)+1 {
+		t.Fatalf("%d allowed decisions for %d refusals", allowed, len(cases)+1)
+	}
+	for _, tr := range append(auditFiles(t, ts.home), log.String()) {
+		if strings.Contains(tr, secretSentinel) {
+			t.Fatal("the secret value reached the audit chain or the log")
+		}
+	}
+}
+
+// policy.delegate.defaultProfile applies to a call that names no profile
+// when the default is on this node and covers the agent (as the default
+// agent applies to a call that names none), and the plan records it. A
+// profile the call names wins. The default does not apply when it does not
+// cover the agent or is not on this node, and one naming a secret this
+// target lacks refuses the call before a job exists.
+func TestDelegateDefaultProfileAppliesWhenItCoversTheAgent(t *testing.T) {
+	fa := &fakeAdapter{name: "codex", status: agents.Status{Installed: true, Auth: agents.AuthReady}}
+	fc := &fakeAdapter{name: "claude", status: agents.Status{Installed: true, Auth: agents.AuthReady}}
+	ts := newDelegateServer(t, identity.Chain{}, profileRules(), fa, func(c *config.Config) {
+		c.AgentProfiles = map[string]config.Profile{"gateway": gatewayProfile(), "claude-only": {Claude: gatewayProfile().Claude}}
+		c.Policy.Delegate.DefaultProfile = "gateway"
+	})
+	ts.s.opt.Agents.Register(fc)
+	log := withSecrets(ts, memSecrets{"LLAM_KEY": secretSentinel})
+	planProfile := func(j wire.Job) string {
+		t.Helper()
+		sp, ok, err := ts.s.opt.Jobs.Plan(j.PlanID)
+		if err != nil || !ok || sp.Plan.Delegate == nil {
+			t.Fatalf("stored plan (%v %v)", ok, err)
+		}
+		return sp.Plan.Delegate.Profile
+	}
+	// No profile named: the default covers codex and applies.
+	j := waitTerminal(t, ts, delegateRPC(t, ts.ctl, map[string]any{"task": "x", "agent": "codex"}).JobID)
+	if s := fa.last(); j.State != wire.JobCompleted || s.Profile != "gateway" || !slices.Contains(s.Args, "model_provider=gw") || s.Env["LLAM_KEY"] != secretSentinel {
+		t.Fatalf("codex under the default: %s profile %q args %q env keys %v", j.State, s.Profile, s.Args, envKeys(s.Env))
+	}
+	if planProfile(j) != "gateway" {
+		t.Fatalf("plan profile %q", planProfile(j))
+	}
+	// And claude, which it covers too.
+	j = waitTerminal(t, ts, delegateRPC(t, ts.ctl, map[string]any{"task": "x", "agent": "claude"}).JobID)
+	if s := fc.last(); j.State != wire.JobCompleted || s.Profile != "gateway" || len(s.Args) != 0 || s.Env["ANTHROPIC_MODEL"] != "claude-sonnet-5" || s.Env["ANTHROPIC_AUTH_TOKEN"] != secretSentinel {
+		t.Fatalf("claude under the default: %s profile %q args %q env keys %v", j.State, s.Profile, s.Args, envKeys(s.Env))
+	}
+	assertNoSecretValue(t, ts, j, log)
+	// A profile the call names wins over the default.
+	j = waitTerminal(t, ts, delegateRPC(t, ts.ctl, map[string]any{"task": "x", "agent": "claude", "profile": "claude-only"}).JobID)
+	if s := fc.last(); s.Profile != "claude-only" || s.Env["ANTHROPIC_MODEL"] != "claude-sonnet-5" || len(s.Args) != 0 {
+		t.Fatalf("named profile: %q env keys %v", s.Profile, envKeys(s.Env))
+	}
+	if planProfile(j) != "claude-only" {
+		t.Fatalf("plan profile %q", planProfile(j))
+	}
+	// A default that does not cover the agent does not apply to it.
+	ts.s.opt.Config.Policy.Delegate.DefaultProfile = "claude-only"
+	j = waitTerminal(t, ts, delegateRPC(t, ts.ctl, map[string]any{"task": "x", "agent": "codex"}).JobID)
+	if s := fa.last(); j.State != wire.JobCompleted || s.Profile != "" || len(s.Args) != 0 || len(s.Env) != 0 || planProfile(j) != "" {
+		t.Fatalf("codex under a claude-only default: %s profile %q args %q env keys %v plan %q", j.State, s.Profile, s.Args, envKeys(s.Env), planProfile(j))
+	}
+	// A default that is not on this node does not apply (and is not
+	// profile_unknown: the call named none).
+	ts.s.opt.Config.Policy.Delegate.DefaultProfile = "nope"
+	j = waitTerminal(t, ts, delegateRPC(t, ts.ctl, map[string]any{"task": "x", "agent": "codex"}).JobID)
+	if s := fa.last(); j.State != wire.JobCompleted || s.Profile != "" || planProfile(j) != "" {
+		t.Fatalf("codex under a missing default: %s profile %q", j.State, s.Profile)
+	}
+	// A default naming a secret this target lacks refuses the call.
+	ts.s.opt.Config.Policy.Delegate.DefaultProfile = "gateway"
+	ts.s.opt.Secrets = nil
+	e := delegateFail(t, ts.ctl, map[string]any{"task": "x", "agent": "codex"})
+	if e == nil || e.Code != wire.CodeInvalidParams || e.Data.Reason != "invalid_params" || !strings.Contains(e.Message, "profile gateway needs secret LLAM_KEY") {
+		t.Fatalf("default without its secret: %+v", e)
+	}
+	if fa.started() != 3 || fc.started() != 2 {
+		t.Fatalf("started codex %d claude %d", fa.started(), fc.started())
 	}
 }
