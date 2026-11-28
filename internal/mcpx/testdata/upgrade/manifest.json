@@ -1,0 +1,54 @@
+{
+  "version": "1.2.3",
+  "publishedAt": "2026-11-28T08:00:00Z",
+  "assets": [
+    {
+      "os": "linux",
+      "arch": "amd64",
+      "name": "reeve_1.2.3_linux_amd64.tar.gz",
+      "url": "https://github.com/EdwardShen125/reeve/releases/download/v1.2.3/reeve_1.2.3_linux_amd64.tar.gz",
+      "sha256": "b5dd191f3611238a174a49df5663b527467c5af6e9e1ad4adb89ed91f49dfd62",
+      "size": 15000000
+    },
+    {
+      "os": "linux",
+      "arch": "arm64",
+      "name": "reeve_1.2.3_linux_arm64.tar.gz",
+      "url": "https://github.com/EdwardShen125/reeve/releases/download/v1.2.3/reeve_1.2.3_linux_arm64.tar.gz",
+      "sha256": "f100ce12fa2720d0eb84ee1412f0d4a1ae49666a39e6c334f2baa0b5234a1da7",
+      "size": 15000001
+    },
+    {
+      "os": "darwin",
+      "arch": "amd64",
+      "name": "reeve_1.2.3_darwin_amd64.tar.gz",
+      "url": "https://github.com/EdwardShen125/reeve/releases/download/v1.2.3/reeve_1.2.3_darwin_amd64.tar.gz",
+      "sha256": "8fbe4917f784f1aa6d9082b172b075100c9b1565ad42ce2c1dbf8f0c190ec0ce",
+      "size": 15000002
+    },
+    {
+      "os": "darwin",
+      "arch": "arm64",
+      "name": "reeve_1.2.3_darwin_arm64.tar.gz",
+      "url": "https://github.com/EdwardShen125/reeve/releases/download/v1.2.3/reeve_1.2.3_darwin_arm64.tar.gz",
+      "sha256": "02befc2a973fa3c9002824767a258d2f268c6504e3ea98b45b9278f0a03dd97e",
+      "size": 15000003
+    },
+    {
+      "os": "windows",
+      "arch": "amd64",
+      "name": "reeve_1.2.3_windows_amd64.zip",
+      "url": "https://github.com/EdwardShen125/reeve/releases/download/v1.2.3/reeve_1.2.3_windows_amd64.zip",
+      "sha256": "5f66ad2fa3a3b64760936334dd8795bacdbc7d7c58315bb72392e3686d31d4f6",
+      "size": 15000004
+    },
+    {
+      "os": "windows",
+      "arch": "arm64",
+      "name": "reeve_1.2.3_windows_arm64.zip",
+      "url": "https://github.com/EdwardShen125/reeve/releases/download/v1.2.3/reeve_1.2.3_windows_arm64.zip",
+      "sha256": "6edfa4a879b70ca38a8103adb0c2aafe91f2cd83f1c5111c4760da4f0a3373b7",
+      "size": 15000005
+    }
+  ]
+}
