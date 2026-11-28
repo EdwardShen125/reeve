@@ -1,0 +1,5 @@
+# A line that is not JSON-RPC.
+{"after":"initialize","send":[{"result":{"codexHome":"/home/u/.codex","platformFamily":"unix","platformOs":"macos","userAgent":"codex/0.144.6 (Mac OS 15.0; arm64) reeve"}}]}
+{"after":"initialized"}
+{"after":"thread/start","send":[{"result":{"thread":{"id":"th-1","sessionId":"sess-1","preview":"say hello","cwd":"/worktree","source":"app-server","cliVersion":"0.144.6","modelProvider":"openai","createdAt":1764000000,"updatedAt":1764000000,"status":{"type":"idle"},"turns":[],"ephemeral":false},"approvalPolicy":"on-request","approvalsReviewer":"user","cwd":"/worktree","model":"gpt-5-codex","modelProvider":"openai","sandbox":{"type":"workspaceWrite","writableRoots":["/worktree"],"networkAccess":false}}}]}
+{"after":"turn/start","send":[{"result":{"turn":{"id":"turn-1","status":"inProgress","items":[]}}}],"garbage":"{not json"}

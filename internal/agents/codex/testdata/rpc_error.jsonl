@@ -1,0 +1,4 @@
+# The server refuses thread/start.
+{"after":"initialize","send":[{"result":{"codexHome":"/home/u/.codex","platformFamily":"unix","platformOs":"macos","userAgent":"codex/0.144.6 (Mac OS 15.0; arm64) reeve"}}]}
+{"after":"initialized"}
+{"after":"thread/start","send":[{"error":{"code":-32602,"message":"invalid cwd"}}]}

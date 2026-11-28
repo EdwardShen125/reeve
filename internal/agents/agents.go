@@ -85,9 +85,10 @@ const MessageMax = 64 << 10
 type Run interface {
 	// Wait blocks until the agent finishes its turn, the ceiling ends it
 	// or Cancel is called. A finished turn is a Result and a nil error,
-	// whatever the agent made of the task; a process that could not be
-	// read, a protocol the adapter does not understand and a cancel are
-	// errors (ctx.Err() for the last).
+	// whatever the agent made of the task; a turn the agent could not
+	// finish is a *TurnError with what it produced so far in the Result;
+	// a process that could not be read, a protocol the adapter does not
+	// understand and a cancel are errors (ctx.Err() for the last).
 	Wait() (Result, error)
 	Cancel()
 }
@@ -101,6 +102,22 @@ type Adapter interface {
 	// ctx, and never starts a turn.
 	Detect(ctx context.Context) (Status, error)
 	Start(ctx context.Context, s Session, sink Sink) (Run, error)
+}
+
+// TurnError is a turn that ended without completing: the vendor's own
+// status (failed, interrupted) and message. A job that meets one ends
+// failed; the Result Wait answers beside it keeps what the agent produced.
+type TurnError struct {
+	Agent   string
+	Status  string
+	Message string
+}
+
+func (e *TurnError) Error() string {
+	if e.Message == "" {
+		return e.Agent + ": turn " + e.Status
+	}
+	return e.Agent + ": turn " + e.Status + ": " + e.Message
 }
 
 // Registry holds the adapters a daemon may delegate to, by name. The zero
