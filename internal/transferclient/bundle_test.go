@@ -161,8 +161,12 @@ func cloneOf(t *testing.T, bundle string) string {
 	t.Helper()
 	dst := filepath.Join(t.TempDir(), "worktree")
 	// Not --quiet: a clone that found nothing to check out exits 0, and
-	// only its warning says so.
-	gitT(t, filepath.Dir(dst), "clone", bundle, dst)
+	// only its warning says so. The bytes are the bundle's, as the target
+	// materializes them: no line-ending conversion by the local git.
+	gitT(t, filepath.Dir(dst), "-c", "core.autocrlf=false", "clone", bundle, dst)
+	// Recorded in the clone too, as the target records it in the worktree,
+	// so a later checkout there keeps the bytes.
+	gitT(t, dst, "config", "core.autocrlf", "false")
 	if gitT(t, dst, "rev-parse", "-q", "--verify", "HEAD") == "" {
 		t.Fatalf("a clone of %s has nothing checked out", bundle)
 	}

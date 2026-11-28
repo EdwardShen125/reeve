@@ -1143,8 +1143,13 @@ func TestDelegateSyncWIPEndToEnd(t *testing.T) {
 	}
 	// The worktree is named after the repository and the job, under the
 	// data root, and its HEAD is reeve's commit on top of the WIP commit.
+	// Its bytes are the bundle's: no line-ending conversion by the local
+	// git (Git for Windows would check out CRLF), recorded in its config.
 	s := fa.last()
 	wt := filepath.Join(realPath(t, ts.home), "worktrees", "api-"+j.JobID)
+	if got := strings.TrimSpace(testGit(t, wt, "config", "core.autocrlf")); got != "false" {
+		t.Fatalf("the worktree's core.autocrlf is %q, want false", got)
+	}
 	if filepath.Clean(s.Worktree) != filepath.Clean(wt) {
 		t.Fatalf("worktree %s, wanted %s", s.Worktree, wt)
 	}
@@ -1245,7 +1250,12 @@ func TestDelegateSyncHeadFromABundle(t *testing.T) {
 	j = delegateRPC(t, ts.ctl, map[string]any{"task": "x", "agent": "fake", "repo": "home://src/api", "sync": "wip", "bundleTx": bad.tx, "baseCommit": wip})
 	wt = filepath.Join(realPath(t, ts.home), "worktrees", "api-"+j.JobID)
 	evs = worktreeFailed(t, ts, j, wt)
-	if lines := logLines(evs, "'"+filepath.Join(realPath(t, ts.home), "inbox", bad.tx, "repo.bundle")+"'"); len(lines) != 1 || !strings.Contains(lines[0], "bundle verify") {
+	// Git quotes the path with forward slashes, whatever the OS.
+	quoted := filepath.Join(realPath(t, ts.home), "inbox", bad.tx, "repo.bundle")
+	if runtime.GOOS == "windows" {
+		quoted = filepath.ToSlash(quoted)
+	}
+	if lines := logLines(evs, "'"+quoted+"'"); len(lines) != 1 || !strings.Contains(lines[0], "bundle verify") {
 		t.Fatalf("no log line carries git's stderr: %v", logLines(evs, "bundle"))
 	}
 	if fa.started() != 1 {

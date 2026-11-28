@@ -600,7 +600,17 @@ func (s *Server) delegateBundleWorktree(ctx context.Context, jobID string, b bun
 		return "", "", err
 	}
 	// From here git may have made the directory: a failure removes it.
-	if _, err = runGit(ctx, s.dataHome(), "clone", "--quiet", "--no-hardlinks", bundle, wt); err != nil {
+	// The worktree holds the bundle's bytes, not the target's line-ending
+	// preference: Git for Windows checks out CRLF by default, which would
+	// make every file differ from what the orchestrator committed. The
+	// setting is the worktree's own, so the agent's git and the finalizing
+	// agree; a repository that wants CRLF says so in .gitattributes, which
+	// still holds over it.
+	if _, err = runGit(ctx, s.dataHome(), "-c", "core.autocrlf=false", "clone", "--quiet", "--no-hardlinks", bundle, wt); err != nil {
+		s.removeWorktree(jobID, wt)
+		return "", "", fmt.Errorf("worktree %s: %w", wt, err)
+	}
+	if _, err = runGit(ctx, wt, "config", "core.autocrlf", "false"); err != nil {
 		s.removeWorktree(jobID, wt)
 		return "", "", fmt.Errorf("worktree %s: %w", wt, err)
 	}
