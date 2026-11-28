@@ -23,12 +23,15 @@ import (
 	"bytes"
 	"context"
 	"crypto/ed25519"
+	"crypto/rand"
 	"crypto/tls"
+	"encoding/hex"
 	"encoding/json"
 	"fmt"
 	"io"
 	"net"
 	"net/http"
+	"slices"
 	"strings"
 	"time"
 
@@ -179,10 +182,44 @@ func over(dial func(context.Context) (net.Conn, error)) *http.Client {
 	}
 }
 
+// IdempotentMethods are the RPC methods an Idempotency-Key is REQUIRED on
+// (PROTOCOL section 4): the ones that start or settle work, where a
+// retry must not run the request twice. Call mints a key for each of them
+// and CallWithKey sends the caller's; on any other method no key is sent.
+// The daemon holds the same list (daemon.idempotentMethods); a test keeps
+// the two equal.
+var IdempotentMethods = []string{
+	"reeve.exec.run", "reeve.delegate", "reeve.approvals.decide", "reeve.transfer.finalize",
+}
+
+// NewIdempotencyKey mints a key: 16 bytes of crypto/rand as 32 hex
+// characters, inside the 8 to 128 visible ASCII a daemon takes.
+func NewIdempotencyKey() (string, error) {
+	var b [16]byte
+	if _, err := rand.Read(b[:]); err != nil {
+		return "", fmt.Errorf("rpcclient: idempotency key: %w", err)
+	}
+	return hex.EncodeToString(b[:]), nil
+}
+
 // Call performs one JSON-RPC call and decodes its result into out. A daemon's
 // error answer comes back as the *wire.Error itself, so a verb can act on
-// data.reason.
+// data.reason. On the methods that need one (IdempotentMethods) the call
+// carries a fresh Idempotency-Key; a caller that retries and wants the
+// daemon to answer the first result rather than run again keeps the key
+// and uses CallWithKey.
 func (c *Client) Call(ctx context.Context, method string, params, out any) error {
+	return c.CallWithKey(ctx, "", method, params, out)
+}
+
+// CallWithKey is Call with the caller's Idempotency-Key on the methods that
+// need one (PROTOCOL section 4): a retry passes the key of its first
+// attempt, so the daemon answers the first result, or waits for the first
+// request still in flight, instead of running the request again. An empty
+// key mints one, as Call does. On any other method the key is not sent.
+// The key is not signed (section 3 fixes the covered components) and the
+// daemon validates it: a malformed one is its -32602 to answer.
+func (c *Client) CallWithKey(ctx context.Context, key, method string, params, out any) error {
 	body, err := json.Marshal(struct {
 		JSONRPC string `json:"jsonrpc"`
 		ID      string `json:"id"`
@@ -192,7 +229,14 @@ func (c *Client) Call(ctx context.Context, method string, params, out any) error
 	if err != nil {
 		return err
 	}
-	resp, err := c.do(ctx, http.MethodPost, "/v1/rpc", body)
+	if !slices.Contains(IdempotentMethods, method) {
+		key = "" // the header is for the mutating methods only (section 4)
+	} else if key == "" {
+		if key, err = NewIdempotencyKey(); err != nil {
+			return err
+		}
+	}
+	resp, err := c.do(ctx, http.MethodPost, "/v1/rpc", body, key)
 	if err != nil {
 		return err
 	}
@@ -223,7 +267,7 @@ func (c *Client) Call(ctx context.Context, method string, params, out any) error
 
 // Get fetches one of the GET endpoints (/v1/card, /.well-known/reeve.json).
 func (c *Client) Get(ctx context.Context, path string, out any) error {
-	resp, err := c.do(ctx, http.MethodGet, path, nil)
+	resp, err := c.do(ctx, http.MethodGet, path, nil, "")
 	if err != nil {
 		return err
 	}
@@ -406,8 +450,10 @@ func readAnswer(r io.Reader) ([]byte, error) {
 // protocol version header: whatever answered is not a reeve daemon. A
 // client with credentials signs the request with the node key (RFC 9421
 // over the body, a fresh nonce per call) and, when it holds a token,
-// carries it as the bearer.
-func (c *Client) do(ctx context.Context, method, path string, body []byte) (*http.Response, error) {
+// carries it as the bearer. idemKey, when not empty, is the Idempotency-Key
+// of a mutating call (PROTOCOL section 4); it is not among the signed
+// components, which section 3 fixes.
+func (c *Client) do(ctx context.Context, method, path string, body []byte, idemKey string) (*http.Response, error) {
 	var reader io.Reader
 	if body != nil {
 		reader = bytes.NewReader(body)
@@ -418,6 +464,9 @@ func (c *Client) do(ctx context.Context, method, path string, body []byte) (*htt
 	}
 	req.Header.Set("Content-Type", "application/json")
 	req.Header.Set("Reeve-Protocol-Version", wire.ProtocolVersion)
+	if idemKey != "" {
+		req.Header.Set("Idempotency-Key", idemKey)
+	}
 	if c.has && c.creds.Key != nil {
 		if c.creds.Token != "" {
 			req.Header.Set("Authorization", "Bearer "+c.creds.Token)

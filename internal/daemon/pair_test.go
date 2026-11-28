@@ -210,6 +210,11 @@ func call(t *testing.T, h http.Handler, method string, params any) (*wire.Respon
 		t.Fatal(err)
 	}
 	r := httptest.NewRequest(http.MethodPost, "/v1/rpc", bytes.NewReader(body))
+	// A mutating method needs an Idempotency-Key (PROTOCOL section 4); a
+	// fresh one per call, as rpcclient.Call mints.
+	if slices.Contains(idempotentMethods, method) {
+		r.Header.Set(idempotencyHeader, newID("k"))
+	}
 	rec := httptest.NewRecorder()
 	h.ServeHTTP(rec, r)
 	var resp wire.Response

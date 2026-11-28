@@ -16,6 +16,9 @@ const (
 	CodePresenceBusy           = -32009
 	CodeApprovalOutcomeInvalid = -32010
 	CodeUpgradeFailed          = -32011
+	// CodeIdempotencyInflight: the same Idempotency-Key's request is still
+	// running (PROTOCOL section 4); the caller retries with the same key.
+	CodeIdempotencyInflight = -32012
 
 	CodeParseError     = -32700
 	CodeInvalidRequest = -32600

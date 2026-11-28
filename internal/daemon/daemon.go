@@ -120,6 +120,9 @@ type Server struct {
 	peerCachedSrc atomic.Pointer[wire.Card]
 	// notes holds the keys of the conditions logged once (noteOnce).
 	notes sync.Map
+	// idem is the registry of the Idempotency-Keys whose request is in
+	// flight (PROTOCOL section 4); see beginIdempotency.
+	idem idemRegistry
 }
 
 type wellKnown struct {
@@ -453,6 +456,24 @@ func (s *Server) handleRPC(w http.ResponseWriter, r *http.Request) {
 		s.writeError(w, http.StatusOK, req.ID, s.principalUnknown(r))
 		return
 	}
+	// The Idempotency-Key gate (PROTOCOL section 4) comes between the
+	// principal and the dispatch: the key is scoped to both, a bad one is
+	// refused before anything is stored, and a replay is answered here
+	// without reaching the job store, the runner, the audit chain or the
+	// card. Methods that need no key get a nil claim and run as before.
+	var claim *idemClaim
+	if claim, rpcErr = s.beginIdempotency(r, req, principal); rpcErr != nil {
+		s.log.Info("rpc", "method", req.Method, "principal", principal.Subject, "code", rpcErr.Code, "reason", errorReason(rpcErr))
+		s.writeError(w, http.StatusOK, req.ID, rpcErr)
+		return
+	}
+	if claim != nil && claim.replay != nil {
+		s.log.Info("rpc", "method", req.Method, "principal", principal.Subject, "replay", true)
+		s.writeResponse(w, http.StatusOK, &wire.Response{ID: req.ID, Result: claim.replay})
+		return
+	}
+	// A handler that panics must not leave the key in flight.
+	defer claim.abandon()
 	var result any
 	switch req.Method {
 	case "reeve.hello":
@@ -517,6 +538,10 @@ func (s *Server) handleRPC(w http.ResponseWriter, r *http.Request) {
 			rpcErr = wire.Errf(wire.CodeMethodNotFound, "method_not_found", "method %q not found", req.Method)
 		}
 	}
+	// The key's record: kept as the answer on a success, released on an
+	// error (an error is never cached). Nothing to do for a method that
+	// needed no key.
+	claim.finish(result, rpcErr)
 	if rpcErr != nil {
 		s.log.Info("rpc", "method", req.Method, "principal", principal.Subject, "code", rpcErr.Code, "reason", errorReason(rpcErr))
 		s.writeError(w, http.StatusOK, req.ID, rpcErr)

@@ -105,6 +105,14 @@ func rpc(t *testing.T, h http.Handler, remoteAddr, method string, params any, he
 	for k, v := range headers {
 		r.Header.Set(k, v)
 	}
+	// The mutating methods need an Idempotency-Key (PROTOCOL section 4),
+	// and a well-behaved client such as rpcclient sends one on every
+	// call: the tests of those methods get a fresh one here, as Call mints
+	// one. The tests of the header itself send it, or not, through their
+	// own request (idempotency_test.go).
+	if _, given := headers[idempotencyHeader]; !given && slices.Contains(idempotentMethods, method) {
+		r.Header.Set(idempotencyHeader, newID("k"))
+	}
 	rec := httptest.NewRecorder()
 	h.ServeHTTP(rec, r)
 	var resp wire.Response
