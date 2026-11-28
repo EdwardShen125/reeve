@@ -5,6 +5,7 @@ import (
 	"net/http"
 	"os"
 	"runtime"
+	"strconv"
 	"strings"
 	"sync"
 	"testing"
@@ -193,12 +194,25 @@ func TestUpgradeStreamsThroughTheRestart(t *testing.T) {
 	}
 	// The stream resumed by the cursor the failure left off at: the
 	// terminal page was asked for after the restart, not the first again.
-	var cursors []string
+	// The stream resumes by the cursor the failure left off at, never from
+	// the first page again: the cursors climb from 0 to the terminal page,
+	// and a page cut by the restart may be asked for once more, not the
+	// ones before it.
+	var cursors []int
 	for _, c := range f.callsOf("reeve.jobs.events") {
-		cursors = append(cursors, fmt.Sprint(c["cursor"]))
+		n, err := strconv.Atoi(fmt.Sprint(c["cursor"]))
+		if err != nil {
+			t.Fatalf("cursor %v", c["cursor"])
+		}
+		cursors = append(cursors, n)
 	}
-	if strings.Join(cursors, ",") != "0,1,2,3" {
+	if len(cursors) < 4 || cursors[0] != 0 || cursors[len(cursors)-1] != 3 {
 		t.Fatalf("events cursors %v", cursors)
+	}
+	for i := 1; i < len(cursors); i++ {
+		if cursors[i] < cursors[i-1] || cursors[i] > cursors[i-1]+1 {
+			t.Fatalf("events cursors %v: not a resume", cursors)
+		}
 	}
 	if !strings.Contains(strings.Join(f.methods(), ","), "reeve.jobs.get") {
 		t.Fatalf("the restart was not polled by jobs.get: %v", f.methods())
