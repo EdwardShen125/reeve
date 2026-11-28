@@ -5,6 +5,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"io"
 	"log/slog"
 	"path/filepath"
@@ -111,11 +112,11 @@ func TestJobsResourceAsksTheDaemonForTheCallersJobs(t *testing.T) {
 		t.Fatal(err)
 	}
 	if len(res.Contents) != 1 {
-		t.Fatalf("contents %+v", res.Contents)
+		t.Fatalf("contents %s", short(res.Contents))
 	}
 	c := res.Contents[0]
 	if c.URI != mcpface.ResourceJobsURI || c.MIMEType != "application/json" || c.Blob != nil {
-		t.Fatalf("the jobs resource %+v", c)
+		t.Fatalf("the jobs resource %s", short(c))
 	}
 	var got struct {
 		Jobs []mcpface.JobArtifacts `json:"jobs"`
@@ -180,7 +181,7 @@ func TestArtifactPagesThroughTheProxy(t *testing.T) {
 	}
 	c := res.Contents[0]
 	if c.Text != "hello world" || c.Blob != nil || c.MIMEType != "text/plain" || c.URI != uri {
-		t.Fatalf("a text page %+v", c)
+		t.Fatalf("a text page %s", short(c))
 	}
 	if meta := pageMeta(t, res); !reflect.DeepEqual(meta, map[string]any{"size": 25.0, "offset": 0.0, "sha256": "sha256:aa", "nextOffset": 11.0}) {
 		t.Fatalf("_meta.reeve %v", meta)
@@ -194,7 +195,7 @@ func TestArtifactPagesThroughTheProxy(t *testing.T) {
 		t.Fatal(err)
 	}
 	if c = res.Contents[0]; c.Text != "fourteen bytes" || c.URI != uri {
-		t.Fatalf("the last page %+v", c)
+		t.Fatalf("the last page %s", short(c))
 	}
 	if meta := pageMeta(t, res); !reflect.DeepEqual(meta, map[string]any{"size": 25.0, "offset": 11.0, "sha256": "sha256:aa"}) {
 		t.Fatalf("the last page's _meta.reeve %v", meta)
@@ -209,7 +210,7 @@ func TestArtifactPagesThroughTheProxy(t *testing.T) {
 		t.Fatal(err)
 	}
 	if c = res.Contents[0]; c.Text != "" || !bytes.Equal(c.Blob, []byte{0, 1, 2, 255}) || c.MIMEType != "application/octet-stream" || c.URI != bin {
-		t.Fatalf("a blob page %+v", c)
+		t.Fatalf("a blob page %s", short(c))
 	}
 	if meta := pageMeta(t, res); meta["size"] != float64(3*mcpface.InlineMax+5) || meta["nextOffset"] != float64(mcpface.InlineMax) || meta["sha256"] != "sha256:bb" {
 		t.Fatalf("the blob page's _meta.reeve %v", meta)
@@ -220,7 +221,7 @@ func TestArtifactPagesThroughTheProxy(t *testing.T) {
 		t.Fatal(err)
 	}
 	if c = res.Contents[0]; !bytes.Equal(c.Blob, []byte{3, 4}) {
-		t.Fatalf("the second blob page %+v", c)
+		t.Fatalf("the second blob page %s", short(c))
 	}
 	if meta := pageMeta(t, res); meta["offset"] != float64(1048576) || meta["nextOffset"] != float64(2097152) {
 		t.Fatalf("the second blob page's _meta.reeve %v", meta)
@@ -308,7 +309,7 @@ func TestResourceRefusalsAndOffContractPages(t *testing.T) {
 		t.Fatalf("an empty artifact: %v", err)
 	}
 	if c := res.Contents[0]; c.Text != "" || c.Blob != nil {
-		t.Fatalf("an empty artifact's page %+v", c)
+		t.Fatalf("an empty artifact's page %s", short(c))
 	}
 	if m := pageMeta(t, res); m["size"] != 0.0 {
 		t.Fatalf("_meta.reeve %v", m)
@@ -457,11 +458,24 @@ func TestResourcesWithoutADaemonAreNamed(t *testing.T) {
 	}
 }
 
+// short is a value for a failure message: its JSON, cut at 2 KiB, since a
+// page can be a megabyte and a log line that size stalls the runner.
+func short(v any) string {
+	b, err := json.Marshal(v)
+	if err != nil {
+		return fmt.Sprintf("%+v", v)
+	}
+	if len(b) <= 2048 {
+		return string(b)
+	}
+	return string(b[:2048]) + fmt.Sprintf("... (%d bytes)", len(b))
+}
+
 // pageMeta is _meta.reeve of a page read through the face.
 func pageMeta(t *testing.T, res *mcp.ReadResourceResult) map[string]any {
 	t.Helper()
 	if len(res.Contents) != 1 {
-		t.Fatalf("contents %+v", res.Contents)
+		t.Fatalf("contents %s", short(res.Contents))
 	}
 	reeve, ok := res.Meta["reeve"].(map[string]any)
 	if !ok {

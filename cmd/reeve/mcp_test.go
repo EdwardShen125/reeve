@@ -102,8 +102,12 @@ func TestMCPServeListsToolsAndRunsAPreApprovedCommand(t *testing.T) {
 	for _, tool := range tools.Tools {
 		names = append(names, tool.Name)
 	}
-	if !slices.Equal(names, mcpface.SortedToolNames) {
-		t.Fatalf("tools %v, want %v", names, mcpface.SortedToolNames)
+	// The proxy's backend has every half, so its face lists the delegate
+	// tool too.
+	want := append(slices.Clone(mcpface.SortedToolNames), mcpface.ToolDelegate)
+	slices.Sort(want)
+	if !slices.Equal(names, want) {
+		t.Fatalf("tools %v, want %v", names, want)
 	}
 
 	raw, _, isErr := mcpCall(t, cs, mcpface.ToolDescribe, map[string]any{})

@@ -129,7 +129,9 @@ func WithPrincipal(ctx context.Context, p wire.Principal, resolved bool) context
 // tools of PROTOCOL section 12 that have shipped, each with the table's
 // annotations and an input schema with additionalProperties:false. The
 // transfer tools (M4) go to the backend's transfer half when it has one;
-// a face without it lists them and refuses them by name.
+// a face without it lists them and refuses them by name. The delegate
+// tool (M5) goes to the backend's delegate half when it has one; a face
+// without it does not list the tool.
 func New(backend Backend, version string) *mcp.Server {
 	s := mcp.NewServer(&mcp.Implementation{Name: Name, Version: version}, nil)
 	f := &face{backend: backend}
@@ -141,6 +143,9 @@ func New(backend Backend, version string) *mcp.Server {
 	mcp.AddTool(s, pushTool, f.push)
 	mcp.AddTool(s, pullTool, f.pull)
 	mcp.AddTool(s, fetchTool, f.fetch)
+	if _, ok := backend.(DelegateBackend); ok {
+		mcp.AddTool(s, delegateTool, f.delegate)
+	}
 	f.addResources(s)
 	return s
 }
