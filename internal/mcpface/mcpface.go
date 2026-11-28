@@ -155,13 +155,15 @@ func New(backend Backend, version string) *mcp.Server {
 	}
 	// The optional halves the backend has; the daemon behind it may
 	// serve only some of them (ships).
-	var half struct{ profileSet, configure, doctor, setup, run, login bool }
+	var half struct{ profileSet, configure, doctor, setup, run, login, upgrade, upgradeRollback bool }
 	_, half.profileSet = backend.(ProfileSetBackend)
 	_, half.configure = backend.(ConfigureBackend)
 	_, half.doctor = backend.(DoctorBackend)
 	_, half.setup = backend.(SetupBackend)
 	_, half.run = backend.(PlanRunner)
 	_, half.login = backend.(LoginBackend)
+	_, half.upgrade = backend.(UpgradeBackend)
+	_, half.upgradeRollback = backend.(UpgradeRollbackBackend)
 	if ships(backend, ToolProfileSet, half.profileSet) {
 		mcp.AddTool(s, profileSetTool, f.profileSet)
 	}
@@ -176,6 +178,15 @@ func New(backend Backend, version string) *mcp.Server {
 	}
 	if ships(backend, ToolAgentLogin, half.login) {
 		mcp.AddTool(s, agentLoginTool, f.agentLogin)
+	}
+	// The upgrade tools (PROTOCOL section 8.9) go to their halves the same
+	// way; the proxy lists upgrade only when hello advertises both of its
+	// RPCs (mcpx.Face).
+	if ships(backend, ToolUpgrade, half.upgrade) {
+		mcp.AddTool(s, upgradeTool, f.upgrade)
+	}
+	if ships(backend, ToolUpgradeRollback, half.upgradeRollback) {
+		mcp.AddTool(s, upgradeRollbackTool, f.upgradeRollback)
 	}
 	f.addResources(s)
 	return s
@@ -198,11 +209,13 @@ func ships(backend Backend, tool string, half bool) bool {
 // plan through reeve.exec.run as the exec tool does, so the proxy needs
 // that advertised too (mcpx.Face).
 var OptionalToolNames = map[string]string{
-	ToolProfileSet:     "reeve.profile.set",
-	ToolAgentConfigure: "reeve.agent.configure",
-	ToolDoctor:         "reeve.doctor",
-	ToolSetup:          "reeve.setup.prepare",
-	ToolAgentLogin:     "reeve.agent.login",
+	ToolProfileSet:      "reeve.profile.set",
+	ToolAgentConfigure:  "reeve.agent.configure",
+	ToolDoctor:          "reeve.doctor",
+	ToolSetup:           "reeve.setup.prepare",
+	ToolAgentLogin:      "reeve.agent.login",
+	ToolUpgrade:         "reeve.upgrade.prepare",
+	ToolUpgradeRollback: "reeve.upgrade.rollback",
 }
 
 func boolPtr(b bool) *bool { return &b }

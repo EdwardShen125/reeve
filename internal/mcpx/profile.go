@@ -78,9 +78,9 @@ func (b *Backend) hello(ctx context.Context, c *rpcclient.Client) (wire.HelloRes
 // Face is the backend the proxy's face is built over: b, behind a word on
 // which of the tools listed only over a Backend with their half the daemon
 // serves (mcpface.Optional): each tool is listed when the daemon's hello
-// advertises the RPC behind it (mcpface.OptionalToolNames), and setup
-// needs reeve.exec.run behind it too, since it runs its install plan as
-// the exec tool does. Every half is b's as it is; a daemon that does not
+// advertises the RPC behind it (mcpface.OptionalToolNames); setup needs
+// reeve.exec.run behind it too, since it runs its install plan as the
+// exec tool does, and upgrade needs reeve.upgrade.run behind its prepare. Every half is b's as it is; a daemon that does not
 // serve one has the tool not listed, and a call to it refused by name.
 // hello is asked once, here, when the face is built; a daemon that cannot
 // be asked is not read as "does not offer": the proxy then keeps every
@@ -99,6 +99,7 @@ func (b *Backend) Face(ctx context.Context) mcpface.Backend {
 		served[tool] = slices.Contains(methods, rpc)
 	}
 	served[mcpface.ToolSetup] = served[mcpface.ToolSetup] && slices.Contains(methods, "reeve.exec.run")
+	served[mcpface.ToolUpgrade] = served[mcpface.ToolUpgrade] && slices.Contains(methods, "reeve.upgrade.run")
 	return &gatedBackend{Backend: b, served: func(tool string) bool { return served[tool] }}
 }
 
