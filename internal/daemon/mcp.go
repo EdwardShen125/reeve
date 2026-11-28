@@ -3,6 +3,7 @@ package daemon
 import (
 	"context"
 	"encoding/json"
+	"fmt"
 	"net/http"
 	"strconv"
 	"time"
@@ -59,7 +60,10 @@ func (s *Server) handleMCP(w http.ResponseWriter, r *http.Request) {
 
 type mcpBackend struct{ s *Server }
 
-var _ mcpface.Backend = mcpBackend{}
+var (
+	_ mcpface.Backend         = mcpBackend{}
+	_ mcpface.TransferBackend = mcpBackend{}
+)
 
 // call runs one of the daemon's own job methods for the principal, exactly
 // as the RPC dispatcher does: the owner's surface check and the param
@@ -129,6 +133,55 @@ func (b mcpBackend) Exec(ctx context.Context, p wire.Principal, r mcpface.ExecRe
 		return mcpface.ExecResult{Job: &job}, nil
 	}
 	return mcpface.ExecResult{Job: &job, Approval: req}, nil
+}
+
+// Fetch is the fetch tool (PROTOCOL section 12): reeve.transfer.fetch for
+// the principal, through the RPC dispatcher's own path (the transfer
+// surface included). A plan the policy lets through answers the job as run
+// returned it; one that needs a human answers once the job is
+// auth-required, with its pending request, as Exec does.
+func (b mcpBackend) Fetch(ctx context.Context, p wire.Principal, r mcpface.FetchRequest) (mcpface.ExecResult, error) {
+	raw, err := json.Marshal(r)
+	if err != nil {
+		return mcpface.ExecResult{}, b.s.internal(err)
+	}
+	res, werr := b.s.handleTransferMethod(&wire.Request{Method: "reeve.transfer.fetch", Params: raw}, p)
+	if werr != nil {
+		return mcpface.ExecResult{}, werr
+	}
+	job, _ := res.(wire.Job)
+	// The stored plan says whether a human must approve, as prepare's answer
+	// does for exec.
+	sp, ok, err := b.s.opt.Jobs.Plan(job.PlanID)
+	if err != nil || !ok {
+		return mcpface.ExecResult{}, b.s.internal(fmt.Errorf("plan %q: %v", job.PlanID, err))
+	}
+	if !sp.Plan.NeedsApproval {
+		return mcpface.ExecResult{Job: &job}, nil
+	}
+	job = b.awaitPause(ctx, job.JobID)
+	req := b.pendingRequest(job.JobID)
+	if req == nil {
+		return mcpface.ExecResult{Job: &job}, nil
+	}
+	return mcpface.ExecResult{Job: &job, Approval: req}, nil
+}
+
+// Push and Pull are the two transfer tools the daemon's face lists but
+// does not run: they need the caller's local tree or disk, which only the
+// proxy has (PROTOCOL section 8.3). Implementing the whole TransferBackend
+// is what lets the face reach Fetch, so these answer what the face itself
+// answers for a backend without it.
+func (b mcpBackend) Push(context.Context, wire.Principal, mcpface.PushRequest) (mcpface.PushResult, error) {
+	return mcpface.PushResult{}, proxyOnly(mcpface.ToolPush)
+}
+
+func (b mcpBackend) Pull(context.Context, wire.Principal, mcpface.PullRequest) (mcpface.PullResult, error) {
+	return mcpface.PullResult{}, proxyOnly(mcpface.ToolPull)
+}
+
+func proxyOnly(tool string) error {
+	return wire.NewError(wire.CodeMethodNotFound, "proxy_only", tool+" runs on the proxy: call it through `reeve mcp serve`")
 }
 
 // awaitPause waits for a job to reach auth-required or a terminal state

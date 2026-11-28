@@ -26,6 +26,7 @@ var transferMethods = []string{
 	"reeve.transfer.manifest", "reeve.transfer.status", "reeve.transfer.finalize",
 	"reeve.transfer.pull",
 	"reeve.transfer.list", "reeve.transfer.discard",
+	"reeve.transfer.fetch",
 }
 
 // chunkHeader carries a chunk's sha256 as hex on the upload endpoint.
@@ -158,6 +159,8 @@ func (s *Server) handleTransferMethod(req *wire.Request, principal wire.Principa
 		}
 		s.auditTransfer(principal, "discard", "ok", id, "")
 		return map[string]any{"transferId": id, "state": "discarded"}, nil
+	case "reeve.transfer.fetch":
+		return s.transferFetch(principal, req)
 	}
 	return nil, wire.Errf(wire.CodeMethodNotFound, "method_not_found", "method %q not found", req.Method)
 }

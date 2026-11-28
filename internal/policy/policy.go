@@ -42,7 +42,7 @@ func SurfaceFor(op string) string {
 		return SurfaceExec
 	case wire.OpDelegate:
 		return SurfaceDelegate
-	case wire.OpTransferPush, wire.OpTransferPull:
+	case wire.OpTransferPush, wire.OpTransferPull, wire.OpTransferFetch:
 		return SurfaceTransfer
 	}
 	return ""
@@ -132,7 +132,7 @@ func (e *Engine) Evaluate(p wire.Principal, plan wire.Plan) Decision {
 		if !p.Owner && !slices.Contains(p.Surfaces, SurfaceFor(plan.Op)) {
 			return deny("surface.exec", "%s is not a surface granted to %s", SurfaceFor(plan.Op), principalName(p))
 		}
-	case wire.OpTransferPush, wire.OpTransferPull:
+	case wire.OpTransferPush, wire.OpTransferPull, wire.OpTransferFetch:
 		if !p.Owner && !slices.Contains(p.Surfaces, SurfaceFor(plan.Op)) {
 			return deny("surface.transfer", "%s is not a surface granted to %s", SurfaceFor(plan.Op), principalName(p))
 		}
@@ -150,7 +150,7 @@ func (e *Engine) Evaluate(p wire.Principal, plan wire.Plan) Decision {
 	switch plan.Op {
 	case "exec":
 		d = e.exec(plan.Exec)
-	case wire.OpTransferPush, wire.OpTransferPull:
+	case wire.OpTransferPush, wire.OpTransferPull, wire.OpTransferFetch:
 		d = e.transfer(plan.Op, plan.Transfer)
 	default:
 		d = e.delegate(plan.Delegate)
@@ -162,8 +162,11 @@ func (e *Engine) Evaluate(p wire.Principal, plan wire.Plan) Decision {
 }
 
 // transfer is gate 3 for a file transfer: a push lands only under an
-// allowed root and a pull reads only under one. There is no approval and
-// no command; the bytes themselves are checked by the transfer store.
+// allowed root, a pull reads only under one, and a fetch (which downloads)
+// lands under one and needs egress, which the egress policy decides as it
+// does for an exec: deny is a denial, ask is a human's approval. There is
+// no command; the bytes themselves are checked by the transfer store or,
+// for a fetch, against the plan's sha256.
 func (e *Engine) transfer(op string, x *wire.TransferPlan) Decision {
 	if x == nil {
 		return deny("surface", "a transfer plan without a direction")
@@ -172,9 +175,9 @@ func (e *Engine) transfer(op string, x *wire.TransferPlan) Decision {
 		return deny("surface", "the plan is a %s but its transfer is a %s", op, x.Direction)
 	}
 	switch x.Direction {
-	case wire.OpTransferPush:
+	case wire.OpTransferPush, wire.OpTransferFetch:
 		if x.Dest == "" {
-			return deny("repos.allow", "the push names no destination")
+			return deny("repos.allow", "the %s names no destination", op)
 		}
 		if !underAnyRoot(x.Dest, e.r.Repos) {
 			return deny("repos.allow", "%s is not an allowed root (policy.repos.allow)", x.Dest)
@@ -191,7 +194,18 @@ func (e *Engine) transfer(op string, x *wire.TransferPlan) Decision {
 	default:
 		return deny("surface", "%q is not a transfer direction", x.Direction)
 	}
-	return Decision{Allowed: true}
+	d := Decision{Allowed: true}
+	if x.Direction == wire.OpTransferFetch {
+		// A fetch is egress by definition: the plan has no flag to clear.
+		switch e.r.Egress {
+		case "deny":
+			return deny("egress", "a fetch needs egress and policy.egress is deny")
+		case "ask":
+			d.ApprovalKinds = append(d.ApprovalKinds, KindEgress)
+			d.NeedsApproval = true
+		}
+	}
+	return d
 }
 
 // timeoutCap is the timeout the daemon enforces: the plan's own, unless

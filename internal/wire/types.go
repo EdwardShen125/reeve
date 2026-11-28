@@ -21,14 +21,15 @@ const CardTTL = 60 * time.Second
 
 // Operations.
 const (
-	OpExec         = "exec"
-	OpDelegate     = "delegate"
-	OpTransferPush = "transfer.push"
-	OpTransferPull = "transfer.pull"
-	OpSetup        = "setup"
-	OpConfigure    = "agent.configure"
-	OpLogin        = "agent.login"
-	OpUpgrade      = "upgrade"
+	OpExec          = "exec"
+	OpDelegate      = "delegate"
+	OpTransferPush  = "transfer.push"
+	OpTransferPull  = "transfer.pull"
+	OpTransferFetch = "transfer.fetch"
+	OpSetup         = "setup"
+	OpConfigure     = "agent.configure"
+	OpLogin         = "agent.login"
+	OpUpgrade       = "upgrade"
 )
 
 // Job states: the A2A TaskState names (PROTOCOL section 6). submitted is the
@@ -249,12 +250,15 @@ type TransferRef struct {
 }
 
 // TransferPlan is a file transfer a plan describes: where a push lands
-// (Dest, a home:// root) or what a pull reads (Paths, home:// paths).
-// Direction is the plan's own op (transfer.push | transfer.pull).
+// (Dest, a home:// root), what a pull reads (Paths, home:// paths), or what
+// a fetch downloads (URL to Dest, the bytes hashing to SHA256). Direction
+// is the plan's own op (transfer.push | transfer.pull | transfer.fetch).
 type TransferPlan struct {
 	Direction string   `json:"direction"`
 	Dest      string   `json:"dest,omitempty"`
 	Paths     []string `json:"paths,omitempty"`
+	URL       string   `json:"url,omitempty"`
+	SHA256    string   `json:"sha256,omitempty"`
 }
 
 // Plan is what an operation will do, hashed before approval.
