@@ -61,10 +61,12 @@ func (s *Server) handleMCP(w http.ResponseWriter, r *http.Request) {
 type mcpBackend struct{ s *Server }
 
 var (
-	_ mcpface.Backend          = mcpBackend{}
-	_ mcpface.TransferBackend  = mcpBackend{}
-	_ mcpface.ResourcesBackend = mcpBackend{}
-	_ mcpface.DelegateBackend  = mcpBackend{}
+	_ mcpface.Backend           = mcpBackend{}
+	_ mcpface.TransferBackend   = mcpBackend{}
+	_ mcpface.ResourcesBackend  = mcpBackend{}
+	_ mcpface.DelegateBackend   = mcpBackend{}
+	_ mcpface.ProfileSetBackend = mcpBackend{}
+	_ mcpface.ConfigureBackend  = mcpBackend{}
 )
 
 // call runs one of the daemon's own job methods for the principal, exactly
@@ -148,6 +150,51 @@ func (b mcpBackend) Delegate(ctx context.Context, p wire.Principal, r mcpface.De
 	}
 	job, _ := res.(wire.Job)
 	return job, nil
+}
+
+// ProfileSet is the profile_set tool's half (PROTOCOL section 8.6):
+// reeve.profile.set for the caller, through the dispatcher's own path (the
+// surface and policy.configure gates included), answering the card as it is
+// after the write. AgentConfigure is agent_configure's half: the job the
+// reeve.agent.configure RPC answers, for the caller.
+func (b mcpBackend) ProfileSet(_ context.Context, p wire.Principal, target, name string, spec json.RawMessage) (*wire.Card, error) {
+	raw, err := json.Marshal(struct {
+		Target string          `json:"target"`
+		Name   string          `json:"name"`
+		Spec   json.RawMessage `json:"spec"`
+	}{target, name, spec})
+	if err != nil {
+		return nil, err
+	}
+	res, werr := b.s.handleProfileMethod(&wire.Request{Method: "reeve.profile.set", Params: raw}, p)
+	if werr != nil {
+		return nil, werr
+	}
+	card, ok := res.(wire.Card)
+	if !ok {
+		return nil, b.s.internal(fmt.Errorf("profile.set answered %T", res))
+	}
+	return &card, nil
+}
+
+func (b mcpBackend) AgentConfigure(_ context.Context, p wire.Principal, target, profile string, verify bool) (*wire.Job, error) {
+	raw, err := json.Marshal(struct {
+		Target  string `json:"target"`
+		Profile string `json:"profile"`
+		Verify  bool   `json:"verify"`
+	}{target, profile, verify})
+	if err != nil {
+		return nil, err
+	}
+	res, werr := b.s.handleAgentConfigure(&wire.Request{Method: "reeve.agent.configure", Params: raw}, p)
+	if werr != nil {
+		return nil, werr
+	}
+	job, ok := res.(wire.Job)
+	if !ok {
+		return nil, b.s.internal(fmt.Errorf("agent.configure answered %T", res))
+	}
+	return &job, nil
 }
 
 // Fetch is the fetch tool (PROTOCOL section 12): reeve.transfer.fetch for
