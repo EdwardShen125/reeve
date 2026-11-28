@@ -254,6 +254,8 @@ func (s *Server) runLogin(ctx context.Context, rr *run, j wire.Job, agent, cmd s
 	defer func() { _ = errF.Close() }()
 	lines := s.lineSink(j.JobID)
 	parse := &deviceAuth{agent: agent}
+	// parse, timer and sent are shared by the runner's line callback and
+	// the timer goroutine that emits the event: under emitMu, every access.
 	var (
 		emitMu sync.Mutex
 		sent   bool
@@ -275,6 +277,8 @@ func (s *Server) runLogin(ctx context.Context, rr *run, j wire.Job, agent, cmd s
 		lines.add(line)
 		// Once the URL and the code are known the event follows within
 		// authGrace, with whatever the next lines said of the expiry.
+		emitMu.Lock()
+		defer emitMu.Unlock()
 		if parse.feed(line) && timer == nil {
 			timer = time.AfterFunc(authGrace, emit)
 		}
@@ -282,16 +286,24 @@ func (s *Server) runLogin(ctx context.Context, rr *run, j wire.Job, agent, cmd s
 	res, rerr := s.opt.Runner(ctx, wire.ExecPlan{Cmd: cmd, Cwd: "home://", TimeoutSec: int(loginCeiling / time.Second), Egress: true}, opts)
 	lines.stop()
 	// The runner returned: no line follows, so a pending event goes now,
-	// before the terminal record.
+	// before the terminal record. The timer is stopped under the lock; an
+	// emit it started already is serialized with this one by the lock, and
+	// the second finds sent.
+	emitMu.Lock()
 	if timer != nil {
 		timer.Stop()
-		emit()
+		timer = nil
 	}
+	emitMu.Unlock()
+	emit()
 	state, reason := loginOutcome(ctx, res, rerr)
 	if rerr != nil && state != wire.JobCanceled {
 		s.opt.Log.Error("login", "job", j.JobID, "err", rerr)
 	}
-	if text := parse.text(); text != "" {
+	emitMu.Lock()
+	text := parse.text()
+	emitMu.Unlock()
+	if text != "" {
 		s.updateJob(j.JobID, func(stored *wire.Job) {
 			if stored.Result == nil {
 				stored.Result = &wire.JobResult{}
