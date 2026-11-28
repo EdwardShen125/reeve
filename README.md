@@ -118,7 +118,7 @@ Every verb takes `--home` (the data root; `$REEVE_HOME`, else `~/reeve`); the ta
 | `revoke <nodeId>` | drop a pairing; its token and key stop working together |
 | `mcp serve` | the MCP face on stdin and stdout, as Claude Code and Codex launch it |
 | `setup [AGENT] [--dry-run] [--scope user\|project] [--wait]` | with an AGENT: the vendor's official installer on the target through the gates, approval always, the card re-probed; without: register reeve into the Claude Code and Codex it finds, through `claude mcp add` and `codex mcp add` (`--scope` is Claude Code's; Codex has one scope) |
-| `doctor [--target T]` | the findings, each with the exact fix: an agent missing or logged out, a profile's endpoint not answering, plaintext on a non-loopback listen, a named secret not set |
+| `doctor [--target T]` | the findings, each with the exact fix: an agent missing or logged out, a profile's endpoint not answering, plaintext on a non-loopback listen, a named secret not set, no exec root allowed |
 | `agent login AGENT [--target T]` | codex: the device login's URL and code, then the end; claude: the setup-token finding (its login needs a pasted code) |
 | `version` | the version |
 

@@ -67,12 +67,13 @@ func TestDoctorReportsEveryFindingWithItsFix(t *testing.T) {
 	gatewayConfig(ts.s.opt.Config, dead, hostPort(live))
 	ts.s.opt.Secrets = memSecrets{}
 	ts.s.opt.Config.Listen, ts.s.opt.Config.Network = "0.0.0.0:4747", config.Network{TLS: config.TLSOff}
+	ts.s.opt.Config.Policy.Repos.Allow = []string{"home://"}
 	r, e := doctor(t, ts, false, map[string]any{"target": "win11-pro"})
 	if e != nil {
 		t.Fatal(e)
 	}
 	want := []Finding{
-		{Subject: "agent.claude", State: "auth-expired", Fix: "claude setup-token on a machine with a browser, then CLAUDE_CODE_OAUTH_TOKEN_FROM in a profile's claude.env (reeve secret set); reeve agent login claude says why it cannot run here"},
+		{Subject: "agent.claude", State: "auth-expired", Fix: "claude auth login on this machine if it has a browser; else claude setup-token on a machine with a browser, then CLAUDE_CODE_OAUTH_TOKEN_FROM in a profile's claude.env (reeve secret set); reeve agent login claude says why it cannot run here"},
 		{Subject: "agent.codex", State: "missing", Fix: "brew install --cask codex, or: reeve setup codex"},
 		{Subject: "network.tls", State: "plaintext", Fix: "network.tls: auto (the listener is not loopback and speaks plaintext; or network.trusted: true on a network that already encrypts)"},
 		{Subject: "profile.gateway", State: "endpoint-unreachable"},
@@ -124,12 +125,37 @@ func TestDoctorIsCleanWhenNothingIsWrong(t *testing.T) {
 		&probeAdapter{name: agentClaude, st: agents.Status{Installed: true, Version: "2.1.4", Auth: agents.AuthReady}},
 	)
 	gatewayConfig(ts.s.opt.Config, hostPort(live), hostPort(live))
+	ts.s.opt.Config.Policy.Repos.Allow = []string{"home://"}
 	ts.s.opt.Secrets = memSecrets{"LLAM_KEY": "x"}
 	_, resp := rpc(t, ts.ctl, "", methodDoctor, nil, nil)
 	if body := resp.Result; body == nil {
 		t.Fatal("no result")
 	} else if !strings.Contains(string(okResult(t, resp)), `"findings":[]`) {
 		t.Fatalf("findings %s", okResult(t, resp))
+	}
+}
+
+// A file that allows no root refuses every exec plan; the finding names
+// the key, and goes away once a root is allowed.
+func TestDoctorNamesEmptyRoots(t *testing.T) {
+	ts := newAssistServer(t, identity.Chain{}, setupRules("allow", "on-risk"), (&fakeRunner{}).run, time.Minute)
+	register(ts, &probeAdapter{name: agentCodex, st: agents.Status{Installed: true, Version: "0.144.6", Auth: agents.AuthReady}})
+	r, _ := doctor(t, ts, false, nil)
+	var f *Finding
+	for i := range r.Findings {
+		if r.Findings[i].Subject == subjectRepos {
+			f = &r.Findings[i]
+		}
+	}
+	if f == nil || f.State != stateEmpty || !strings.Contains(f.Fix, "repos: { allow: [home://] }") {
+		t.Fatalf("roots finding %+v (all: %+v)", f, r.Findings)
+	}
+	ts.s.opt.Config.Policy.Repos.Allow = []string{"home://src"}
+	r, _ = doctor(t, ts, false, nil)
+	for _, x := range r.Findings {
+		if x.Subject == subjectRepos {
+			t.Fatalf("still a finding with a root: %+v", x)
+		}
 	}
 }
 

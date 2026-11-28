@@ -52,20 +52,21 @@ func (a Adapter) Detect(ctx context.Context) (agents.Status, error) {
 		return agents.Status{}, ctx.Err()
 	}
 	var auth authStatus
-	if err == nil {
-		err = json.Unmarshal([]byte(out), &auth)
-	}
+	// The JSON is trusted whatever the exit code: Claude Code 2.1 answers
+	// a logged-out `auth status --json` with {loggedIn:false} and exit 1,
+	// and an exit code alone would read as "cannot tell".
+	jerr := json.Unmarshal([]byte(out), &auth)
 	switch {
-	case err == nil:
-		if auth.LoggedIn {
-			st.Auth = agents.AuthReady
-			if auth.AuthMethod != "" {
-				st.Detail = "logged in via " + auth.AuthMethod
-			}
-			break
+	case jerr == nil && auth.LoggedIn:
+		st.Auth = agents.AuthReady
+		if auth.AuthMethod != "" {
+			st.Detail = "logged in via " + auth.AuthMethod
 		}
+	case jerr == nil:
 		st.Auth = agents.AuthLoginRequired
 		st.Detail = "not logged in; run `claude auth login`"
+	case err == nil:
+		st.Detail = truncate("claude auth status: " + strings.TrimSpace(out))
 	case exitStatus(err) >= 0:
 		// An older CLI without `auth status`, or one that cannot read its
 		// own credentials: the detail is what it said.

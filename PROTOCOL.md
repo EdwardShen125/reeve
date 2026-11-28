@@ -323,7 +323,7 @@ Internal: proxy to daemon, daemon to daemon. Orchestrators never see this table;
 | `reeve.upgrade.prepare` | `target, version?` | Plan with version, asset URL, sha256 and manifest signature; `approvalKinds:["upgrade"]` |
 | `reeve.upgrade.run` | `planId` | Job; `completed` once the new binary answers `hello` |
 | `reeve.lease.acquire / release` | `resource, ttl` | lease |
-| `reeve.doctor` | `target?` | `{findings:[{subject, state, fix?}]}`: `agent.<name>` `missing` or `auth-expired`, `profile.<name>` `endpoint-unreachable` or `secret-missing`, `network.tls` `plaintext`, sorted by subject; dials only, no model call |
+| `reeve.doctor` | `target?` | `{findings:[{subject, state, fix?}]}`: `agent.<name>` `missing` or `auth-expired`, `profile.<name>` `endpoint-unreachable` or `secret-missing`, `network.tls` `plaintext`, `policy.repos.allow` `empty` (no root allowed, so every exec plan is refused), sorted by subject; dials only, no model call |
 | `reeve.setup.prepare` | `target, agent` | Plan (op `exec`) whose command is the vendor's installer for the platform, verbatim: `home://`, 900 s, `egress:true`, `needsApproval:true` and `approvalKinds:["install"]` whatever the policy says; run through `reeve.exec.run`; the card is re-probed when the job ends |
 | `reeve.profile.list` | `target?` | `{profiles:[{name, origin: file\|set, default, codex?, claude?}]}`, sorted by name; the sections as declared (names and URLs, never a value) |
 | `reeve.profile.set` | `target, name, spec` | Card (re-signed); `-32602` `spec` for a profile the file's rules refuse |

@@ -261,13 +261,16 @@ func TestAgentLoginClaudeIsRefusedWithTheSetupTokenFinding(t *testing.T) {
 	if fr.calls != 0 {
 		t.Fatal("something ran for a login that needs a terminal")
 	}
+	// One event, the terminal phase, carrying the finding: nothing ran, so
+	// there is no log line to print it a second time.
 	evs := events(t, ts, j.JobID)
-	var pp phasePayload
-	if err := json.Unmarshal(evs[len(evs)-1].Payload, &pp); err != nil || pp.Reason != reasonInteractive || pp.Phase != wire.JobFailed {
-		t.Fatalf("terminal phase %+v", pp)
+	if len(evs) != 1 {
+		t.Fatalf("%d events, want the terminal phase alone", len(evs))
 	}
-	if len(evs) < 3 || evs[0].Kind != wire.EvLogLine {
-		t.Fatalf("events %+v", evs)
+	var pp phasePayload
+	if err := json.Unmarshal(evs[0].Payload, &pp); err != nil || pp.Reason != reasonInteractive || pp.Phase != wire.JobFailed ||
+		!strings.Contains(pp.StdoutTail, "claude setup-token") {
+		t.Fatalf("terminal phase %+v", pp)
 	}
 	rows := auditRows(t, ts.home)
 	if len(rows) == 0 || rows[len(rows)-1].Op != wire.OpLogin || rows[len(rows)-1].Outcome != "failed" {

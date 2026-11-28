@@ -180,9 +180,6 @@ func (s *Server) agentLogin(principal wire.Principal, target, agent string) (wir
 		if err := s.opt.Jobs.PutJob(j); err != nil {
 			return wire.Job{}, s.internal(err)
 		}
-		for _, line := range strings.Split(interactiveText(agent), "\n") {
-			s.delegateLog(j.JobID, line)
-		}
 		if _, err := s.opt.Jobs.AppendEvent(j.JobID, wire.EvJobPhase, phasePayload{Phase: wire.JobFailed, Reason: reasonInteractive, StdoutTail: interactiveText(agent)}); err != nil {
 			return wire.Job{}, s.internal(err)
 		}

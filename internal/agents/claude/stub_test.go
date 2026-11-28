@@ -27,6 +27,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"testing"
 	"time"
@@ -141,7 +142,9 @@ func stubMain() int {
 			return 1
 		}
 		fmt.Fprintln(os.Stdout, envOr("REEVE_CLAUDE_STUB_AUTH", `{"loggedIn":true,"authMethod":"claude.ai","apiProvider":"firstParty","analyticsDisabled":false}`))
-		return 0
+		// The real CLI exits 1 when logged out; the JSON still says so.
+		code, _ := strconv.Atoi(envOr("REEVE_CLAUDE_STUB_AUTH_EXIT", "0"))
+		return code
 	case len(args) >= 2 && args[0] == BridgeSubcommand && args[1] == BridgeServe:
 		return bridgeMain(args[2:])
 	case len(args) >= 2 && args[0] == "-p":

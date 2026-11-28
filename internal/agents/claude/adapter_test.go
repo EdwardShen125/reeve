@@ -255,6 +255,15 @@ func TestDetectReadsVersionAndLogin(t *testing.T) {
 		t.Fatalf("not logged in: %+v", st)
 	}
 
+	// Claude Code 2.1 exits 1 on a logged-out status; the JSON is what
+	// says, or every logged-out machine would read "unknown".
+	t.Setenv("REEVE_CLAUDE_STUB_AUTH_EXIT", "1")
+	st, err = (Adapter{}).Detect(context.Background())
+	if err != nil || !st.Installed || st.Auth != agents.AuthLoginRequired {
+		t.Fatalf("logged out with exit 1: %+v %v", st, err)
+	}
+	t.Setenv("REEVE_CLAUDE_STUB_AUTH_EXIT", "0")
+
 	// A newer patch of the pinned minor speaks the same protocol.
 	t.Setenv("REEVE_CLAUDE_STUB_VERSION", "2.1.300 (Claude Code)")
 	if st, err = (Adapter{}).Detect(context.Background()); err != nil || !st.Installed {

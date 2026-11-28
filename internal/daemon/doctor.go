@@ -47,6 +47,11 @@ const (
 	stateEndpointUnreachable = "endpoint-unreachable"
 	statePlaintext           = "plaintext"
 	stateSecretMissing       = "secret-missing"
+	stateEmpty               = "empty"
+
+	// subjectRepos is the exec roots' subject: with none allowed, every
+	// exec plan (an installer's included) is refused.
+	subjectRepos = "policy.repos.allow"
 
 	// subjectNetwork is the network finding's subject; the fix is the key
 	// to set (network.tls: auto).
@@ -72,7 +77,7 @@ func loginFix(agent string) string {
 	case agentCodex:
 		return "codex login --device-auth, or: reeve agent login codex"
 	case agentClaude:
-		return "claude setup-token on a machine with a browser, then CLAUDE_CODE_OAUTH_TOKEN_FROM in a profile's claude.env (reeve secret set); reeve agent login claude says why it cannot run here"
+		return "claude auth login on this machine if it has a browser; else claude setup-token on a machine with a browser, then CLAUDE_CODE_OAUTH_TOKEN_FROM in a profile's claude.env (reeve secret set); reeve agent login claude says why it cannot run here"
 	}
 	return "reeve agent login " + agent
 }
@@ -92,6 +97,9 @@ func (s *Server) doctor(ctx context.Context, target string) (DoctorResult, *wire
 	out = append(out, s.agentFindings(ctx)...)
 	out = append(out, s.profileFindings(ctx)...)
 	if f, ok := s.networkFinding(); ok {
+		out = append(out, f)
+	}
+	if f, ok := s.reposFinding(); ok {
 		out = append(out, f)
 	}
 	out = append(out, s.secretFindings()...)
@@ -256,6 +264,19 @@ func reachable(ctx context.Context, raw string) (string, error) {
 	hctx, cancel := context.WithTimeout(ctx, endpointTimeout)
 	defer cancel()
 	return address, tconn.HandshakeContext(hctx)
+}
+
+// reposFinding is the empty-roots finding: a file that allows no root
+// refuses every exec plan, an installer's too, with a rule name that
+// does not say so; the fix is the key and the widest value.
+func (s *Server) reposFinding() (Finding, bool) {
+	if s.opt.Config == nil || len(s.opt.Config.Policy.Repos.Allow) > 0 {
+		return Finding{}, false
+	}
+	return Finding{
+		Subject: subjectRepos, State: stateEmpty,
+		Fix: "repos: { allow: [home://] } in reeve.yaml, or a narrower root: with none, every exec plan is refused as not an allowed root",
+	}, true
 }
 
 // networkFinding is the plaintext finding: a listen address that is not a
