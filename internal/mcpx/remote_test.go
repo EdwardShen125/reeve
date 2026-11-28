@@ -220,7 +220,7 @@ func TestRemoteDaemonUnreachableIsNamed(t *testing.T) {
 	// that is not there on Windows.
 	unreachable, needle := "unix://"+filepath.Join(t.TempDir(), "none.sock"), "none.sock"
 	if runtime.GOOS == "windows" {
-		unreachable, needle = control.PipePrefix+"none-"+strconv.FormatInt(time.Now().UnixNano(), 10), "none-"
+		unreachable, needle = "pipe:"+control.PipePrefix+"none-"+strconv.FormatInt(time.Now().UnixNano(), 10), "none-"
 	}
 	pairings, _ := identity.ReadPairings(f.home)
 	pairings[peer.NodeID] = identity.Pairing{URL: unreachable, Token: "t", Name: peer.Name, PairedAt: time.Now().UTC()}
