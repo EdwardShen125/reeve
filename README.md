@@ -84,6 +84,9 @@ The waiting `pair request` now prints `paired with <name> (<nodeId>)  surfaces: 
 ```sh
 reeve hello https://192.168.1.20:4747 --home ~/reeve      # pinned to the paired node id through the stored credential; the paired view
 reeve setup --home ~/reeve                                # claude mcp add / codex mcp add, through the vendors' own CLIs
+reeve doctor --home ~/reeve                               # what is wrong here, each finding with the exact fix
+reeve setup codex --home ~/reeve                          # the vendor's official installer, approval always, the card re-probed
+reeve agent login codex --home ~/reeve                    # the device login's URL and code, then the end
 reeve exec --home ~/reeve --cwd home://src -- 'go version'   # the local path through the gates, as a check
 ```
 
@@ -114,7 +117,9 @@ Every verb takes `--home` (the data root; `$REEVE_HOME`, else `~/reeve`); the ta
 | `pairings` | the nodes paired with this machine |
 | `revoke <nodeId>` | drop a pairing; its token and key stop working together |
 | `mcp serve` | the MCP face on stdin and stdout, as Claude Code and Codex launch it |
-| `setup [--dry-run] [--scope user\|project]` | register reeve into the Claude Code and Codex it finds, through `claude mcp add` and `codex mcp add` (`--scope` is Claude Code's; Codex has one scope) |
+| `setup [AGENT] [--dry-run] [--scope user\|project] [--wait]` | with an AGENT: the vendor's official installer on the target through the gates, approval always, the card re-probed; without: register reeve into the Claude Code and Codex it finds, through `claude mcp add` and `codex mcp add` (`--scope` is Claude Code's; Codex has one scope) |
+| `doctor [--target T]` | the findings, each with the exact fix: an agent missing or logged out, a profile's endpoint not answering, plaintext on a non-loopback listen, a named secret not set |
+| `agent login AGENT [--target T]` | codex: the device login's URL and code, then the end; claude: the setup-token finding (its login needs a pasted code) |
 | `version` | the version |
 
 ## How it works
@@ -223,7 +228,8 @@ The first deliverable is a demo: an agent running a job on another machine withi
 - [x] M5.2: profiles for one job (`delegate({profile})`: Codex `--config` overrides, Claude environment), the sealed secret store and `reeve secret set NAME`
 - [x] M5.3: profiles over RPC (`profile_set`, `reeve profile set`), the machine default switched by a verified `agent_configure` (`reeve agent configure`), gated by `policy.configure`
 - [ ] M5 (next): the OS keychain as the secret store's backend, `reeve secret set` for a remote target
-- [ ] M6 (next): doctor and the `setup` tool on a target (findings with exact fixes, approved installs, login assistance), fleet self-update (signed releases, verified swap, rollback), Windows parity, A2A-compatible task wire
+- [x] M6.1: `doctor` (findings with the exact fix), `setup AGENT` (the vendor's installer, approval always, re-probe), `agent login` (codex's device login as `auth.required`; claude's finding)
+- [ ] M6 (next): fleet self-update (signed releases, verified swap, rollback), Windows parity, A2A-compatible task wire
 
 ## License
 
