@@ -61,8 +61,9 @@ func (s *Server) handleMCP(w http.ResponseWriter, r *http.Request) {
 type mcpBackend struct{ s *Server }
 
 var (
-	_ mcpface.Backend         = mcpBackend{}
-	_ mcpface.TransferBackend = mcpBackend{}
+	_ mcpface.Backend          = mcpBackend{}
+	_ mcpface.TransferBackend  = mcpBackend{}
+	_ mcpface.ResourcesBackend = mcpBackend{}
 )
 
 // call runs one of the daemon's own job methods for the principal, exactly
@@ -165,6 +166,45 @@ func (b mcpBackend) Fetch(ctx context.Context, p wire.Principal, r mcpface.Fetch
 		return mcpface.ExecResult{Job: &job}, nil
 	}
 	return mcpface.ExecResult{Job: &job, Approval: req}, nil
+}
+
+// Artifacts is reeve.resources.list for the principal (PROTOCOL section
+// 8.4), through the RPC dispatcher's own path as Fetch is: the transfer
+// surface included, and the policy over a pull of the listed paths.
+func (b mcpBackend) Artifacts(_ context.Context, p wire.Principal, jobID string) ([]mcpface.JobArtifacts, error) {
+	res, werr := b.transferCall("reeve.resources.list", struct {
+		JobID string `json:"jobId"`
+	}{jobID}, p)
+	if werr != nil {
+		return nil, werr
+	}
+	list, _ := res.(resourcesListResult)
+	return list.Jobs, nil
+}
+
+// ArtifactPage is reeve.resources.read for the principal, the same way:
+// one page of a job's artifact with the facts of the whole file.
+func (b mcpBackend) ArtifactPage(_ context.Context, p wire.Principal, jobID, name string, offset int64) (mcpface.ArtifactPage, error) {
+	res, werr := b.transferCall("reeve.resources.read", struct {
+		JobID  string `json:"jobId"`
+		Name   string `json:"name"`
+		Offset int64  `json:"offset"`
+	}{jobID, name, offset}, p)
+	if werr != nil {
+		return mcpface.ArtifactPage{}, werr
+	}
+	page, _ := res.(mcpface.ArtifactPage)
+	return page, nil
+}
+
+// transferCall runs one of the daemon's transfer methods for the
+// principal, as the RPC dispatcher does: the surface gate included.
+func (b mcpBackend) transferCall(method string, params any, p wire.Principal) (any, *wire.Error) {
+	raw, err := json.Marshal(params)
+	if err != nil {
+		return nil, b.s.internal(err)
+	}
+	return b.s.handleTransferMethod(&wire.Request{Method: method, Params: raw}, p)
 }
 
 // Push and Pull are the two transfer tools the daemon's face lists but

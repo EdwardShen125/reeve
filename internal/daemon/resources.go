@@ -1,0 +1,329 @@
+package daemon
+
+import (
+	"crypto/sha256"
+	"encoding/hex"
+	"errors"
+	"fmt"
+	"io"
+	"mime"
+	"net/url"
+	"os"
+	"path"
+	"path/filepath"
+	"strings"
+	"unicode/utf8"
+
+	"github.com/EdwardShen125/reeve/internal/exec"
+	"github.com/EdwardShen125/reeve/internal/jobs"
+	"github.com/EdwardShen125/reeve/internal/mcpface"
+	"github.com/EdwardShen125/reeve/internal/transfer"
+	"github.com/EdwardShen125/reeve/internal/wire"
+)
+
+// A job's artifacts as MCP resources (PROTOCOL section 8.4): the files
+// under home://jobs/JOB/, which is what reeve.transfer.pull by jobId
+// serves, read in place. The two RPCs are gated like a pull (the
+// transfer surface in handleTransferMethod, then the policy over a pull
+// plan of the paths) so the proxy can serve the same resources without
+// a local disk; the daemon's own face reaches them through mcpBackend.
+
+const (
+	// resourcesMaxJobs is how many jobs a list without a job id names.
+	resourcesMaxJobs = 50
+	// resourcesMaxArtifacts is how many artifacts one job lists.
+	resourcesMaxArtifacts = 200
+)
+
+// resourcesListResult is what reeve.resources.list answers.
+type resourcesListResult struct {
+	Jobs []mcpface.JobArtifacts `json:"jobs"`
+}
+
+// resourcesReady reports whether this daemon serves artifacts: they are
+// the files of a job store's jobs, read under a data root like a transfer.
+func (s *Server) resourcesReady() *wire.Error {
+	if s.opt.Home == "" || s.opt.Jobs == nil {
+		return wire.Errf(wire.CodeMethodNotFound, "method_not_found", "this daemon runs no jobs")
+	}
+	return nil
+}
+
+// resourcesList is reeve.resources.list: with a job id, that job and its
+// artifacts, none included; without one, the caller's jobs that left
+// artifacts, the most recent first, at most resourcesMaxJobs of them. The
+// owner sees every job; a paired principal only the ones it submitted,
+// since the names of another principal's artifacts are not its business.
+// The policy sees a pull of the listed paths, and its denial is the one
+// transferPull answers.
+func (s *Server) resourcesList(principal wire.Principal, jobID string) (resourcesListResult, *wire.Error) {
+	if e := s.resourcesReady(); e != nil {
+		return resourcesListResult{}, e
+	}
+	if jobID != "" {
+		j, e := s.resourceJob(jobID)
+		if e != nil {
+			return resourcesListResult{}, e
+		}
+		arts, e := s.jobArtifacts(principal, jobID)
+		if e != nil {
+			return resourcesListResult{}, e
+		}
+		return resourcesListResult{Jobs: []mcpface.JobArtifacts{{JobID: jobID, State: j.State, Artifacts: arts}}}, nil
+	}
+	all, err := s.opt.Jobs.Jobs("")
+	if err != nil {
+		return resourcesListResult{}, s.internal(err)
+	}
+	out := []mcpface.JobArtifacts{}
+	for _, j := range all {
+		if len(out) == resourcesMaxJobs {
+			break
+		}
+		if !principal.Owner && j.Principal != principal.Subject {
+			continue
+		}
+		arts, e := s.jobArtifacts(principal, j.JobID)
+		if e != nil {
+			return resourcesListResult{}, e
+		}
+		if len(arts) == 0 {
+			continue
+		}
+		out = append(out, mcpface.JobArtifacts{JobID: j.JobID, State: j.State, Artifacts: arts})
+	}
+	return resourcesListResult{Jobs: out}, nil
+}
+
+// resourceJob is the job a job id must name: a well-formed id, and one
+// the store knows.
+func (s *Server) resourceJob(jobID string) (wire.Job, *wire.Error) {
+	if !validJobID(jobID) {
+		return wire.Job{}, wire.Errf(wire.CodeInvalidParams, "jobId", "jobId %q is not a job id", jobID)
+	}
+	j, ok, err := s.opt.Jobs.Job(jobID)
+	if err != nil {
+		return wire.Job{}, s.internal(err)
+	}
+	if !ok {
+		return wire.Job{}, wire.Errf(wire.CodeInvalidParams, "jobId", "job %q: %v", jobID, jobs.ErrNotFound)
+	}
+	return j, nil
+}
+
+// jobArtifacts is one job's artifact list: the regular files under its
+// directory, in Walk's order, a secret-looking name left out as a pull
+// by job leaves it, at most resourcesMaxArtifacts. Each one is resolved
+// under the job's root as a pull resolves it, and the policy must allow
+// a pull of them all; a denial is the pull's, audited as one.
+func (s *Server) jobArtifacts(principal wire.Principal, jobID string) ([]mcpface.Artifact, *wire.Error) {
+	root, err := jobRoot(jobID)
+	if err != nil {
+		if errors.Is(err, os.ErrNotExist) {
+			return []mcpface.Artifact{}, nil
+		}
+		return nil, wire.Errf(wire.CodeInvalidParams, "jobId", "job %q has no artifact directory: %v", jobID, err)
+	}
+	all, err := transfer.Walk(root, nil)
+	if err != nil {
+		return nil, wire.Errf(wire.CodeInvalidParams, "jobId", "job %q has no artifact directory: %v", jobID, err)
+	}
+	arts, policyPaths := []mcpface.Artifact{}, []string{}
+	for _, p := range all {
+		if s.transfers().SensitivePath(p) != "" {
+			continue
+		}
+		// A link out of the job's directory, or a file that went away, is
+		// left out as a secret is: it is no artifact to list, and reading
+		// it by name is refused as a pull refuses it.
+		real, _, e := resolveUnder(root, p)
+		if e != nil {
+			continue
+		}
+		info, err := os.Stat(real)
+		if err != nil || !info.Mode().IsRegular() {
+			continue
+		}
+		spelled, err := policyCwd(real)
+		if err != nil {
+			return nil, s.internal(err)
+		}
+		arts, policyPaths = append(arts, mcpface.Artifact{Name: p, Size: info.Size(), MIMEType: mimeByExtension(p)}), append(policyPaths, spelled)
+		if len(arts) == resourcesMaxArtifacts {
+			break
+		}
+	}
+	if e := s.allowPull(principal, policyPaths); e != nil {
+		return nil, e
+	}
+	return arts, nil
+}
+
+// jobRoot is the job's artifact directory, home://jobs/JOB, resolved the
+// way a cwd is: through the home's symlinks, and under the home.
+func jobRoot(jobID string) (string, error) {
+	return exec.ResolveDir("home://jobs/" + jobID)
+}
+
+// allowPull evaluates a pull of the paths for the principal: nil when
+// allowed, the denial as transferPull answers it otherwise.
+func (s *Server) allowPull(principal wire.Principal, policyPaths []string) *wire.Error {
+	if len(policyPaths) == 0 {
+		return nil
+	}
+	plan := wire.Plan{Op: wire.OpTransferPull, Transfer: &wire.TransferPlan{Direction: wire.OpTransferPull, Paths: policyPaths}}
+	if d := s.opt.Policy.Evaluate(principal, plan); !d.Allowed {
+		s.auditTransfer(principal, "pull", "refused", d.Detail, d.Rule)
+		return toWireError(d.Err(""))
+	}
+	return nil
+}
+
+// resourcesRead is reeve.resources.read: one page of a job's artifact,
+// at most mcpface.InlineMax bytes from offset, with the facts of the
+// whole file. The name is a clean relative path or nothing; it resolves
+// under the job's root as a pull path does, with the same refusals, and
+// a sensitive name is refused as a pull refuses it, never read. The
+// policy sees a pull of that one file. A file larger than a page starts
+// with a signed download URL of the whole file, as a pull signs it, unless
+// the store would not take it (over transfer.maxFileBytes): that one is
+// read in pages only.
+func (s *Server) resourcesRead(principal wire.Principal, jobID, name string, offset int64) (mcpface.ArtifactPage, *wire.Error) {
+	if e := s.resourcesReady(); e != nil {
+		return mcpface.ArtifactPage{}, e
+	}
+	if _, e := s.resourceJob(jobID); e != nil {
+		return mcpface.ArtifactPage{}, e
+	}
+	if !validArtifactName(name) {
+		return mcpface.ArtifactPage{}, wire.Errf(wire.CodeInvalidParams, "name", "name %q is not a clean relative path", name)
+	}
+	root, err := jobRoot(jobID)
+	if err != nil {
+		return mcpface.ArtifactPage{}, wire.Errf(wire.CodeInvalidParams, "jobId", "job %q has no artifact directory: %v", jobID, err)
+	}
+	real, rel, e := resolveUnder(root, name)
+	if e != nil {
+		s.auditTransfer(principal, "pull", "refused", e.Message, e.Data.Rule)
+		return mcpface.ArtifactPage{}, e
+	}
+	if rule := s.transfers().SensitivePath(name); rule != "" {
+		e := sensitiveRefusal(name, rule)
+		s.auditTransfer(principal, "pull", "refused", e.Message, e.Data.Rule)
+		return mcpface.ArtifactPage{}, e
+	}
+	info, err := os.Stat(real)
+	if err != nil || !info.Mode().IsRegular() {
+		return mcpface.ArtifactPage{}, wire.Errf(wire.CodeInvalidParams, "path", "%s is not a file", name)
+	}
+	spelled, err := policyCwd(real)
+	if err != nil {
+		return mcpface.ArtifactPage{}, s.internal(err)
+	}
+	if e := s.allowPull(principal, []string{spelled}); e != nil {
+		return mcpface.ArtifactPage{}, e
+	}
+	size := info.Size()
+	// An offset is inside the file, or 0 of an empty one, whose page is
+	// empty; past the end there is no page.
+	if offset < 0 || offset > size || (offset == size && size > 0) {
+		return mcpface.ArtifactPage{}, wire.Errf(wire.CodeInvalidParams, "offset", "offset %d is not within %s (%d bytes)", offset, name, size)
+	}
+	page, err := readArtifactPage(real, size, offset, name)
+	if err != nil {
+		return mcpface.ArtifactPage{}, s.internal(err)
+	}
+	if size > mcpface.InlineMax && offset == 0 && size <= int64(s.opt.Config.Policy.Transfer.MaxFileBytes) {
+		url, e := s.signedArtifact(principal, root, filepath.ToSlash(rel))
+		if e != nil {
+			return mcpface.ArtifactPage{}, e
+		}
+		page.URL = url
+	} else {
+		s.auditTransfer(principal, "pull", "ok", fmt.Sprintf("%s %s: %d bytes read inline at %d", jobID, name, min(size-offset, mcpface.InlineMax), offset), "")
+	}
+	return page, nil
+}
+
+// validArtifactName is mcpface's rule for an artifact's name: a clean
+// relative slash path, with no empty, "." or ".." segment, no backslash
+// and no NUL.
+func validArtifactName(name string) bool {
+	if name == "" || strings.ContainsAny(name, "\x00\\") {
+		return false
+	}
+	return path.Clean("/"+name) == "/"+name
+}
+
+// sensitiveRefusal is what the store answers for a sensitive path: the
+// rule from its deny list, naming the path.
+func sensitiveRefusal(p, rule string) *wire.Error {
+	e := wire.Errf(wire.CodePolicyDenied, "policy_denied", "%s matches the sensitive deny list (%s); exclude it or allow it in policy.transfer.sensitiveExtra", p, rule)
+	e.Data.Rule, e.Data.Detail = "transfer.sensitive", e.Message
+	return e
+}
+
+// readArtifactPage reads the page of the file at real that starts at
+// offset: the whole file streamed once through sha256, then at most
+// InlineMax bytes from offset, as text when they are valid UTF-8 and as
+// a blob otherwise, never both.
+func readArtifactPage(real string, size, offset int64, name string) (mcpface.ArtifactPage, error) {
+	// #nosec G304 -- real went through resolveUnder under the job's root and the policy's root rule.
+	f, err := os.Open(real)
+	if err != nil {
+		return mcpface.ArtifactPage{}, err
+	}
+	defer f.Close() //nolint:errcheck // read-only
+	sum := sha256.New()
+	if _, err := io.Copy(sum, io.NewSectionReader(f, 0, size)); err != nil {
+		return mcpface.ArtifactPage{}, err
+	}
+	n := min(size-offset, mcpface.InlineMax)
+	page := mcpface.ArtifactPage{Size: size, Offset: offset, SHA256: "sha256:" + hex.EncodeToString(sum.Sum(nil))}
+	if n > 0 {
+		buf := make([]byte, n)
+		if _, err := f.ReadAt(buf, offset); err != nil {
+			return mcpface.ArtifactPage{}, err
+		}
+		if utf8.Valid(buf) {
+			page.Text = string(buf)
+		} else {
+			page.Blob = buf
+		}
+	}
+	page.MIMEType = mimeByExtension(name)
+	if page.MIMEType == "" {
+		if page.Blob != nil {
+			page.MIMEType = "application/octet-stream"
+		} else {
+			page.MIMEType = "text/plain"
+		}
+	}
+	if next := offset + n; next < size {
+		page.NextOffset = next
+	}
+	return page, nil
+}
+
+// mimeByExtension is the file's MIME type by its extension, without the
+// parameters; "" when the extension is unknown.
+func mimeByExtension(name string) string {
+	t := mime.TypeByExtension(strings.ToLower(filepath.Ext(name)))
+	return strings.TrimSpace(strings.SplitN(t, ";", 2)[0])
+}
+
+// signedArtifact opens a pull of the one file, as transferPull does, and
+// signs its download URL: the relative form the daemon already answers.
+func (s *Server) signedArtifact(principal wire.Principal, root, rel string) (string, *wire.Error) {
+	rec, e := s.transfers().BeginPull(principal.Subject, root, []string{rel}, nil)
+	if e != nil {
+		s.auditTransfer(principal, "pull", "refused", e.Message, e.Data.Rule)
+		return "", e
+	}
+	s.auditTransfer(principal, "pull", "ok", fmt.Sprintf("%s %d files %d bytes, manifest %s", rec.TransferID, len(rec.Manifest.Files), rec.Manifest.TotalBytes, rec.Manifest.ManifestHash), "")
+	f := rec.Manifest.Files[0]
+	key := transfer.URLKey(s.opt.Key)
+	exp := transfer.Expiry(s.opt.Now())
+	sig := transfer.Sign(key, rec.TransferID, transfer.SubjectFile(f.Path), exp)
+	return fmt.Sprintf("/v1/transfer/%s/file?path=%s&exp=%d&sig=%s", rec.TransferID, url.QueryEscape(f.Path), exp, sig), nil
+}

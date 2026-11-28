@@ -20,13 +20,15 @@ import (
 	"github.com/EdwardShen125/reeve/internal/wire"
 )
 
-// transferMethods are the transfer RPC methods (PROTOCOL section 8.3),
-// served once the daemon has a data root: the transfers live under it.
+// transferMethods are the transfer RPC methods (PROTOCOL section 8.3)
+// and the two resource reads built on a pull (section 8.4), served once
+// the daemon has a data root: the transfers live under it.
 var transferMethods = []string{
 	"reeve.transfer.manifest", "reeve.transfer.status", "reeve.transfer.finalize",
 	"reeve.transfer.pull",
 	"reeve.transfer.list", "reeve.transfer.discard",
 	"reeve.transfer.fetch",
+	"reeve.resources.list", "reeve.resources.read",
 }
 
 // chunkHeader carries a chunk's sha256 as hex on the upload endpoint.
@@ -161,6 +163,29 @@ func (s *Server) handleTransferMethod(req *wire.Request, principal wire.Principa
 		return map[string]any{"transferId": id, "state": "discarded"}, nil
 	case "reeve.transfer.fetch":
 		return s.transferFetch(principal, req)
+	case "reeve.resources.list":
+		var p struct {
+			JobID string `json:"jobId"`
+		}
+		if e := wire.DecodeParams(req, &p); e != nil {
+			return nil, e
+		}
+		return s.resourcesList(principal, p.JobID)
+	case "reeve.resources.read":
+		// A large artifact's first page opens a pull to sign: sweep first,
+		// as a pull does.
+		if err := s.sweepTransfers(); err != nil {
+			return nil, err
+		}
+		var p struct {
+			JobID  string `json:"jobId"`
+			Name   string `json:"name"`
+			Offset int64  `json:"offset"`
+		}
+		if e := wire.DecodeParams(req, &p); e != nil {
+			return nil, e
+		}
+		return s.resourcesRead(principal, p.JobID, p.Name, p.Offset)
 	}
 	return nil, wire.Errf(wire.CodeMethodNotFound, "method_not_found", "method %q not found", req.Method)
 }
