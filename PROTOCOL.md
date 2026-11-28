@@ -311,6 +311,8 @@ Internal: proxy to daemon, daemon to daemon. Orchestrators never see this table;
 | `reeve.transfer.finalize` | `txId, manifestHash, dest?, overwrite?` | `{txId, state, staged, files, bytes, expiresAt}` |
 | `reeve.transfer.pull` | `target, jobId, glob` or `paths[], cwd?` | `{txId, manifest, urls:[{path, size, sha256, url}], downloadBase, expiresAt}` |
 | `reeve.transfer.fetch` | `url, dest, sha256` (`target` is accepted and ignored: the daemon that answers is the target) | `Job`, `submitted` as `exec.run` answers one; `auth-required` with an `egress` request when `policy.egress` is `ask` |
+| `reeve.resources.list` | `jobId?` (absent: the caller's jobs with artifacts, the most recent 50; a paired principal sees only its own) | `{jobs:[{jobId, state, artifacts:[{name, size, mimeType}]}]}`; gated as `reeve.transfer.pull` (section 8.4) |
+| `reeve.resources.read` | `jobId, name, offset?` | one page of the artifact: `{size, offset, nextOffset?, sha256, mimeType?, text \| blob (base64), url?}`; gated as `reeve.transfer.pull`; `-32602` for a name that is not a clean relative path or an offset past the end (section 8.4) |
 | `reeve.pair.request` | `nodeId, signingKey, encryptionKey, surfaces[], clientInfo` (the keys base64, 32 bytes each); signed with the key in `signingKey`, `keyid = nodeId`; no bearer and no principal needed (section 8.8) | `-32001` with `data:{pending:true, pairingId}` once recorded; `-32001` without `pending` when the signature does not verify; `-32602` for a key of the wrong size, a `nodeId` that is not derived from `signingKey`, or a surface that is not `exec`, `delegate` or `transfer` |
 | `reeve.pair.poll` | `pairingId`; signed with the request's own signing key | `{token (sealed, base64url), surfaces}` once approved, delivered once; `-32001` with `data:{pending:true, pairingId}` while pending, with `data:{denied:true, pairingId}` once denied, with no data for anyone else or after delivery |
 | `reeve.pending.list` | none | `[{pairingId, nodeId, surfaces, clientInfo?, firstSeen, state: pending \| approved, owner?, approvedAt?}]`, oldest first; the owner's |
@@ -408,10 +410,15 @@ A git repository travels as a bundle: HEAD plus the dirty tree as a WIP commit o
 
 ### 8.4 Artifacts without a local proxy
 
-An orchestrator with no local disk (a web or phone client connected directly to the daemon) reads artifacts through MCP resources:
+An orchestrator with no local disk (a web or phone client connected directly to the daemon) reads a job's artifacts through MCP resources. A job's artifacts are the files under `home://jobs/{jobId}/`, the ones `transfer.pull` by `jobId` serves; a secret-looking name is left out of every listing, since nobody asked for it by name.
 
-- `resources/list` on the container `reeve://job/{jobId}` returns the job's artifacts.
-- `resources/read` on `reeve://job/{jobId}/artifact/{name}` returns the content inline (`blob`, base64) when it is at most 1 MiB; larger artifacts are returned as a `resource_link` to the signed chunk URL, plus `_meta.reeve.nextOffset` so a client without HTTP fetch ability can page with `_meta.reeve.offset`.
+MCP 2026-07-28 has no resource containers, and a `resources/read` answer carries text or blob contents only, so there is neither a listing of a container nor a `resource_link`. The face offers:
+
+- `resources/list` answers one resource, `reeve://jobs`; `resources/templates/list` answers one template, `reeve://job/{jobId}/artifact/{+name}`.
+- `resources/read` on `reeve://jobs` is the caller's jobs that left artifacts, the most recent 50, each with its state and its artifacts (`name`, `size`, `mimeType`, `uri`), as JSON text. The owner sees every job; a paired principal sees only the jobs it submitted.
+- `resources/read` on `reeve://job/{jobId}/artifact/{name}` is one page of the artifact: at most 1 MiB, `text` when the page is valid UTF-8 and `blob` otherwise, with `_meta.reeve` carrying `size`, `offset`, the whole artifact's `sha256`, `nextOffset` while a page remains, and `url`, a signed download of the whole file as a `pull` answers, for the first page of an artifact larger than a page. The request's `_meta.reeve.offset` names the page; absent is the first. Through the stdio proxy there is no `url`: the proxy owns the connection, and the client pages. An empty artifact reads as a page with neither `text` nor `blob`; an artifact over `transfer.maxFileBytes`, which the store would not take for a pull, is read in pages only, without a `url`. A job's directory may hold a link out of it: the listing leaves it out as it leaves a secret, and reading it by name is refused as a pull refuses it.
+
+Both go through the gates a `pull` does (the `transfer` surface, the policy over the paths, audited as `pull`), and a refusal is a JSON-RPC error with reeve's code and data, since a `resources/read` answer has no `isError`. (The Go MCP SDK, v1.8.0, reserves `-32003` and `-32004` for its own connection-closed sentinels, so a Go SDK client reports a `target_unavailable` or `stale_card` error from `resources/read` under that name; the error still carries reeve's code and data.) The proxy itself uses `reeve.resources.list` and `reeve.resources.read` (section 7).
 
 ### 8.5 Returning results
 
@@ -536,11 +543,11 @@ Input schemas are JSON Schema 2020-12 objects with `additionalProperties:false`,
 |---|---|
 | `io.modelcontextprotocol/tasks` extension | `exec` and `delegate` return a task handle when the client declares the extension; `tasks/get` maps to `jobs.get`, `tasks/cancel` to `jobs.cancel`, `tasks/update` carries an approval `outcome` |
 | MRTR (`InputRequiredResult` + retry) | when the client declares it, a paused job returns `inputRequests:[{kind:"approval", requestId, request}]`; the client retries with `inputResponses` carrying the `outcome` |
-| resources | artifacts without a local proxy (section 8.4) |
+| resources | artifacts without a local proxy: one resource `reeve://jobs`, one template `reeve://job/{jobId}/artifact/{+name}`, a page at a time (section 8.4; shipped with M4.3) |
 | `notifications/progress` | best-effort hint on the request stream; never the source of truth |
 | `subscriptions/listen` | P2: fleet change notifications |
 
-Registration goes through the local proxy, and `reeve setup` (M3.2) does it: `claude mcp add --scope <user|project> reeve -- <absolute reeve> mcp serve --home <absolute home>` and `codex mcp add reeve -- <absolute reeve> mcp serve --home <absolute home>`, through the vendors' own CLIs. The proxy (M3.2, M3.3) is an MCP stdio server on one side and a reeve client on the other: every tool call goes to the daemon serving that data root over its control endpoint as the owner, a target that names another node is reached with the pairing credential `identity/pairings.json` holds for it (token, signature under the local node key, the server pinned to its node id), and the job is remembered with its node so `job_events` and `approve` follow it. Manifests and bytes arrive with M4. Whether Claude Code and Codex implement MRTR and the tasks extension is unverified at the time of writing; the `approval_required` plus `approve` path is the one the demo relies on. A paired principal must sign every request (section 3) and MCP clients cannot, so on a network without identity the proxy is the only supported MCP path.
+Registration goes through the local proxy, and `reeve setup` (M3.2) does it: `claude mcp add --scope <user|project> reeve -- <absolute reeve> mcp serve --home <absolute home>` and `codex mcp add reeve -- <absolute reeve> mcp serve --home <absolute home>`, through the vendors' own CLIs. The proxy (M3.2, M3.3) is an MCP stdio server on one side and a reeve client on the other: every tool call goes to the daemon serving that data root over its control endpoint as the owner, a target that names another node is reached with the pairing credential `identity/pairings.json` holds for it (token, signature under the local node key, the server pinned to its node id), and the job is remembered with its node so `job_events` and `approve` follow it. Manifests and bytes travel as section 8.3 says: `push` and `pull` run on the proxy itself (M4.2). Whether Claude Code and Codex implement MRTR and the tasks extension is unverified at the time of writing; the `approval_required` plus `approve` path is the one the demo relies on. A paired principal must sign every request (section 3) and MCP clients cannot, so on a network without identity the proxy is the only supported MCP path.
 
 ## 13. A2A face and card externalization (deferred)
 
@@ -588,7 +595,8 @@ All three map to `approval.requested{kind: command | file-write | egress, option
 | single event | 64 KiB; an output line longer than that arrives as several `log.line` events | no |
 | events per `jobs.events` answer | 500 events and about 512 KiB (half of `MaxBody`); the rest is the next page | no |
 | stdout tail kept inline | 1 MiB | yes |
-| inline artifact in `resources/read` | 1 MiB | no |
+| inline artifact in `resources/read` | 1 MiB (base64 on the wire between the proxy and the daemon) | no |
+| one RPC answer (`rpcclient.MaxAnswer`) | 4 MiB; `MaxBody` bounds what a caller may send | no |
 | chunk size | 4 MiB | no |
 | transfer confirmation threshold | 50 MiB | yes |
 | pull URL validity | 10 min | no |
