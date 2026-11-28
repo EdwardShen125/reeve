@@ -141,6 +141,7 @@ func New(backend Backend, version string) *mcp.Server {
 	mcp.AddTool(s, pushTool, f.push)
 	mcp.AddTool(s, pullTool, f.pull)
 	mcp.AddTool(s, fetchTool, f.fetch)
+	f.addResources(s)
 	return s
 }
 
