@@ -46,6 +46,20 @@ func TestVerifyManifestAcceptsTheRealMinisignVectors(t *testing.T) {
 	if err := VerifyManifest(manifest, sig, string(pub)); err != nil {
 		t.Fatalf("the real minisign signature was refused: %v", err)
 	}
+	// The key line alone is what a build pins with -ldflags -X.
+	lines := strings.SplitN(string(pub), "\n", 2)
+	if len(lines) != 2 {
+		t.Fatalf("the vector is not a 2-line .pub file: %q", pub)
+	}
+	if err := VerifyManifest(manifest, sig, lines[1]); err != nil {
+		t.Fatalf("the key line alone was refused: %v", err)
+	}
+	// Three lines, or a 2-line file without the comment, are neither.
+	for _, bad := range []string{string(pub) + "\n", lines[1] + "\n" + lines[1]} {
+		if err := VerifyManifest(manifest, sig, bad); err == nil {
+			t.Fatalf("a malformed public key was accepted: %q", bad)
+		}
+	}
 }
 
 // Every way the signed bytes, the signature, the trusted comment or the key
@@ -86,7 +100,7 @@ func TestVerifyManifestRefusesTampering(t *testing.T) {
 		{"no trusted comment prefix", manifest, bytes.Replace(sig, []byte("trusted comment: "), []byte("comment: "), 1), string(pub), "trusted comment"},
 		{"not base64", manifest, bytes.Replace(sig, lines[1], []byte("!!!"), 1), string(pub), "base64"},
 		{"signature line too short", manifest, bytes.Replace(sig, lines[1], []byte(base64.StdEncoding.EncodeToString(make([]byte, 73))), 1), string(pub), "bytes"},
-		{"public key of one line", manifest, sig, string(pub[:54]), "lines"},
+		{"public key of one line that is not the key line", manifest, sig, string(pub[:54]), "base64"},
 		{"public key not base64", manifest, sig, "untrusted comment: x\n???\n", "base64"},
 		{"public key of the wrong length", manifest, sig, "untrusted comment: x\n" + base64.StdEncoding.EncodeToString(make([]byte, 41)) + "\n", "bytes"},
 		{"public key of another algorithm", manifest, sig, "untrusted comment: x\n" + base64.StdEncoding.EncodeToString(append([]byte("XX"), make([]byte, 40)...)) + "\n", "algorithm"},

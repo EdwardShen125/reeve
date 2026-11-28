@@ -1,6 +1,8 @@
 BINARY  := reeve
 VERSION ?= $(shell git describe --tags --always --dirty 2>/dev/null || echo dev)
-LDFLAGS := -s -w -X main.version=$(VERSION)
+# The release key's line (REEVE_RELEASE_KEY in CI); a dev build pins none.
+RELEASE_KEY ?=
+LDFLAGS := -s -w -X main.version=$(VERSION) -X github.com/EdwardShen125/reeve/internal/upgrade.ReleaseKey=$(RELEASE_KEY)
 export CGO_ENABLED := 0
 
 .PHONY: build test race vet lint fmt tidy cross clean smoke

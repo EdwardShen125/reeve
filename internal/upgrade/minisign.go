@@ -111,13 +111,15 @@ func trustedComment(line string) (string, error) {
 // base64 of "Ed", the key id and the key.
 func parsePublicKey(publicKey string) (keyID [8]byte, key ed25519.PublicKey, err error) {
 	lines := splitLines([]byte(publicKey))
-	if len(lines) != 2 {
-		return keyID, nil, fmt.Errorf("a public key file has 2 lines, this one has %d", len(lines))
+	// Two forms: the .pub file (an untrusted comment line, then the key
+	// line), or the key line alone, which is what -ldflags -X can pin.
+	keyLine := 1
+	if len(lines) == 1 {
+		keyLine = 0
+	} else if len(lines) != 2 || !strings.HasPrefix(lines[0], untrustedPrefix) {
+		return keyID, nil, fmt.Errorf("a public key is its key line alone or a 2-line .pub file, this one has %d line(s)", len(lines))
 	}
-	if !strings.HasPrefix(lines[0], untrustedPrefix) {
-		return keyID, nil, fmt.Errorf("a public key file starts with %q", untrustedPrefix)
-	}
-	raw, err := base64.StdEncoding.DecodeString(lines[1])
+	raw, err := base64.StdEncoding.DecodeString(lines[keyLine])
 	if err != nil {
 		return keyID, nil, fmt.Errorf("the key line is not base64: %w", err)
 	}

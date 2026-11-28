@@ -19,6 +19,10 @@ builds:
     goarch: [amd64, arm64]
     ldflags:
       - -s -w -X main.version={{ .Version }}
+      # The minisign key line (the .pub file's second line) the daemon
+      # verifies releases against (PROTOCOL 8.9); empty in snapshot builds,
+      # where upgrade.prepare answers "no release key pinned".
+      - -X github.com/EdwardShen125/reeve/internal/upgrade.ReleaseKey={{ .Env.REEVE_RELEASE_KEY }}
     mod_timestamp: "{{ .CommitTimestamp }}"
 
 archives:
