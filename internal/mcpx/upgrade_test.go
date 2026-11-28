@@ -582,7 +582,7 @@ func TestUpgradeRollbackThroughTheProxyToTheOwnerAndRefusedForAPeer(t *testing.T
 	if !res.IsError {
 		t.Fatalf("nothing to roll back to answered %+v", obj)
 	}
-	if e := errorOfFace(t, obj); e.Code != wire.CodeUpgradeFailed || e.Data.Reason != "upgrade_failed" || !strings.Contains(e.Message, "nothing to roll back to") || !strings.Contains(e.Message, "reeve.prev") {
+	if e := errorOfFace(t, obj); e.Code != wire.CodeUpgradeFailed || e.Data.Reason != "upgrade_failed" || !strings.Contains(e.Message, "nothing to roll back to") || !strings.Contains(e.Message, filepath.Base(d.bin)+".prev") {
 		t.Fatalf("the error is not -32011 naming the prev: %+v", e)
 	}
 	if len(d.spawn.all()) != 0 {

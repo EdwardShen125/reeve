@@ -749,7 +749,11 @@ func TestUpgradeRollbackIsTheOwnersOnTheControlEndpoint(t *testing.T) {
 	old := []byte("#!/bin/sh\necho old\n")
 	ts := newUpgradeServer(t, surfaceResolver{subject: "pair:ed19:aaaa", surfaces: []string{"exec"}}, upgradeRules("allow", "on-risk"), "", "", old)
 	// Nothing to roll back to.
-	if _, e := upgradeRollbackRPC(t, ts.ctl, ""); e == nil || e.Code != wire.CodeUpgradeFailed || !strings.Contains(e.Error(), "nothing to roll back to") || !strings.Contains(e.Error(), ts.bin+".prev") {
+	// The prev is named by its base name: Windows resolves a temp path's
+	// short form (RUNNER~1) to the long one in the daemon's answer.
+	if _, e := upgradeRollbackRPC(t, ts.ctl, ""); e == nil || e.Code != wire.CodeUpgradeFailed ||
+		!strings.Contains(e.Error(), "nothing to roll back to") ||
+		!strings.Contains(e.Error(), filepath.Base(ts.bin)+".prev") {
 		t.Fatalf("nothing to roll back: %+v", e)
 	}
 	// A reeve.prev, and the binary "new".

@@ -102,3 +102,5 @@ jobs:
           install-only: true
       - run: goreleaser check
       - run: goreleaser build --snapshot --single-target
+        env:
+          REEVE_RELEASE_KEY: "" # a snapshot pins no release key (8.9)

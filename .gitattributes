@@ -1,0 +1,3 @@
+# Signed and hashed fixtures must be byte-exact on every checkout: a CRLF
+# conversion changes the bytes the minisign signature covers.
+**/testdata/** -text
