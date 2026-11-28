@@ -343,7 +343,7 @@ func TestUpgradePrepareResolvesTheSignedReleaseIntoAPlan(t *testing.T) {
 	if !p.NeedsApproval || strings.Join(p.ApprovalKinds, ",") != policy.KindUpgrade {
 		t.Fatalf("approval %+v", p.ApprovalKinds)
 	}
-	if p.Summary != "upgrade reeve to 1.2.3 on win11-pro" || !strings.Contains(p.Detail, a.Name) || !strings.Contains(p.Detail, ts.bin) {
+	if p.Summary != "upgrade reeve to 1.2.3 on win11-pro" || !strings.Contains(p.Detail, a.Name) || !strings.Contains(p.Detail, realPath(t, ts.bin)) {
 		t.Fatalf("summary %q detail %q", p.Summary, p.Detail)
 	}
 	if d, err := p.Digest(); err != nil || d != p.Hash || p.PlanID == "" {
