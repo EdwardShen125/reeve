@@ -163,6 +163,7 @@ A remote-exec daemon is a botnet primitive, so the defaults are the product:
 
 - **Default deny.** Unknown caller, undeclared command, unknown platform: refused.
 - **Four gates in order.** Pairing (is this principal known), command surface (what may it call), node policy (allowlists over repos, commands, directories, durations, egress), exec approval (does this plan need a human).
+- **A retry is not a second run.** `exec.run`, `delegate`, `approvals.decide` and `transfer.finalize` require an `Idempotency-Key`; the same key and body replay the first answer, another body is a conflict.
 - **Approvals bind to a plan.** What gets approved is a hash of the exact plan; the stored plan is what runs; a decision must name an option the request offered. There is no skip-permissions fallback.
 - **Manifest-first transfer.** Files, bytes and secret-pattern hits (`.env`, `id_*`, `.npmrc` excluded by default) are shown before anything moves.
 - **Cards follow the caller.** No pairing and no recognized network identity sees busy or unavailable, not toolchains; a paired caller sees the full signed card; profiles and endpoints only for the owner.

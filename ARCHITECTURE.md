@@ -187,7 +187,8 @@ func (s *Store) AppendEvent(jobID, kind string, payload any) (wire.Event, error)
 func (s *Store) Events(jobID string, after uint64, limit int) ([]wire.Event, error)
 func (s *Store) PutApproval(jobID string, req wire.ApprovalRequest) error
 func (s *Store) DecideApproval(jobID, requestID string, o wire.ApprovalOutcome) error  // once
-// pairings (M2.5): PutPairing, Pairing, Pairings, DeletePairing, TouchPairing; idempotency keys and leases arrive with their milestones
+// pairings (M2.5): PutPairing, Pairing, Pairings, DeletePairing, TouchPairing;
+// idempotency (section 4): ReserveIdempotency, CompleteIdempotency, ReleaseIdempotency; leases arrive with their milestone
 ```
 
 ```go
@@ -224,7 +225,7 @@ Adapters:
   logs/
 ```
 
-bbolt buckets: `plans` (planId to the stored plan with its principal), `jobs` (jobId to Job), `events` (a nested bucket per job keyed by the 8-byte big-endian `seq`, range-scanned for cursors and deleted by job on retention), `approvals` (a nested bucket per job); `pairings` (node id to the pairing: signing key, token hash, surfaces, owner, `createdAt`, `lastSeen`; M2.5, created on the first write so a `state.db` from before opens unchanged); `idem` (key to stored response with expiry) and `leases` arrive with their milestones. One writer process per user, which bbolt's single-process model matches. Audit stays JSONL so it is greppable and shippable to something else.
+bbolt buckets: `plans` (planId to the stored plan with its principal), `jobs` (jobId to Job), `events` (a nested bucket per job keyed by the 8-byte big-endian `seq`, range-scanned for cursors and deleted by job on retention), `approvals` (a nested bucket per job); `pairings` (node id to the pairing: signing key, token hash, surfaces, owner, `createdAt`, `lastSeen`; M2.5, created on the first write so a `state.db` from before opens unchanged); `idempotency` (a 32-byte sha256 scope digest, method + principal subject + key, to `{bodyHash, state new|done, result, at}`: reserved inside the request, completed with the answer on success, released on an error, swept past 24 h on the store's clock; the body itself is never stored); `leases` arrive with their milestone. The dispatcher's gate sits between the principal and the switch, and an in-process registry lets a same-key request wait for the one in flight; the daemon's own MCP face calls the handlers in process and reserves nothing. One writer process per user, which bbolt's single-process model matches. Audit stays JSONL so it is greppable and shippable to something else.
 
 ## 7. Platform hazards, with the mitigation
 

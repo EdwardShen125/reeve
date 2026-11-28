@@ -90,7 +90,7 @@ Content-Type: application/json
 ```
 
 - `_meta.timeoutSec` is a duration from the server's receipt of the request. The server enforces the tighter of this and the policy ceiling. Wall-clock deadlines are not used: clocks drift between machines.
-- `Idempotency-Key` is REQUIRED on `exec.run`, `delegate`, `approvals.decide` and `transfer.finalize`. Same key and same canonical body (`JCS(params)`, section 5) returns the original result; same key and a different body is `-32602` with reason `idempotency_conflict`. Keys are kept 24 hours.
+- `Idempotency-Key` is REQUIRED on `exec.run`, `delegate`, `approvals.decide` and `transfer.finalize`. Same key and same canonical body (`JCS(params)`, section 5) returns the original result; same key and a different body is `-32602` with reason `idempotency_conflict`. The key is 8 to 128 visible ASCII characters; absent or blank is `-32602` `idempotency_key_required`, anything else `-32602` `idempotency_key_invalid`. The scope is the method, the principal's subject and the key; the body is `JCS(params)` with `_meta` included (absent params read as `{}`). A request that arrives with the same key and body while the first is still running waits for it, bounded by `_meta.timeoutSec` and its context, and answers `-32012` `idempotency_inflight` (retry with the same key) when it runs out. A request that fails frees its key: an error is never cached, so the same key re-executes after the policy changes. Keys are kept 24 hours, swept at the next reserve. Only the body's hash is stored, never the body.
 - Batch requests are not supported.
 - **Paths on the wire.** No `~`. Absolute paths (`/home/alice/src`, `C:\Users\alice\src`) or `home://src/api`, which the daemon resolves against the owner's home and checks against the policy's allowed roots.
 
@@ -122,7 +122,8 @@ Content-Type: application/json
 | -32700 | `parse_error` | the body is not JSON |
 | -32600 | `invalid_request` | not a JSON object, `jsonrpc` is not `"2.0"`, `method` or `id` missing (notifications are not accepted), `id` is not a string or a number |
 | -32601 | `method_not_found` | unknown method; on an optional method it means unsupported |
-| -32602 | `invalid_params` | params do not decode, a key is duplicated anywhere in the body (section 5), `reeve.fleet` with `depth` above 1 |
+| -32012 | `idempotency_inflight` | the same `Idempotency-Key`'s request is still running; retry with the same key |
+| -32602 | `invalid_params` | params do not decode, a key is duplicated anywhere in the body (section 5), `reeve.fleet` with `depth` above 1, `idempotency_key_required`, `idempotency_key_invalid`, `idempotency_conflict` (section 4) |
 | -32603 | `internal_error` | an unexpected server fault |
 
 ## 5. Objects
@@ -620,7 +621,7 @@ All three map to `approval.requested{kind: command | file-write | egress, option
 | transfer confirmation threshold | 50 MiB | yes |
 | pull URL validity | 10 min | no |
 | job and event retention | 7 days | yes |
-| idempotency key retention | 24 h | no |
+| idempotency key retention | 24 h from the reservation, swept at the next reserve | no |
 | fleet depth | 1 | no |
 
 ## 16. Conformance
