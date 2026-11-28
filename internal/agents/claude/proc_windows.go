@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"os/exec"
 	"syscall"
+	"time"
 	"unsafe"
 
 	"golang.org/x/sys/windows"
@@ -56,15 +57,50 @@ func (k *killer) started() error {
 	return nil
 }
 
-// close releases the handles once the process has exited; closing the job
-// with kill-on-close kills anything left in it, which is what we want
-// after Wait anyway.
+// close terminates whatever is left in the job once the process has
+// exited, waits until the job holds no process, and only then releases
+// the handles. Kill-on-close alone is asynchronous: a grandchild (the
+// bridge) can outlive the close call by a moment, still holding its
+// working directory, and the caller removes that directory as soon as
+// Wait answers.
 func (k *killer) close() {
+	if k.job != 0 {
+		_ = windows.TerminateJobObject(k.job, 1)
+		k.drain()
+	}
 	if k.proc != 0 {
 		_ = windows.CloseHandle(k.proc)
 	}
 	if k.job != 0 {
 		_ = windows.CloseHandle(k.job)
+	}
+}
+
+// jobAccounting is JOBOBJECT_BASIC_ACCOUNTING_INFORMATION (winnt.h), which
+// x/sys/windows does not declare: four LARGE_INTEGERs, then five DWORDs.
+type jobAccounting struct {
+	TotalUserTime             int64
+	TotalKernelTime           int64
+	ThisPeriodTotalUserTime   int64
+	ThisPeriodTotalKernelTime int64
+	TotalPageFaultCount       uint32
+	TotalProcesses            uint32
+	ActiveProcesses           uint32
+	TotalTerminatedProcesses  uint32
+}
+
+// drain waits, for a few seconds, until the job has no active process.
+func (k *killer) drain() {
+	deadline := time.Now().Add(5 * time.Second)
+	for {
+		var info jobAccounting
+		// #nosec G103 -- the Win32 API takes the accounting struct by pointer; info outlives the call.
+		err := windows.QueryInformationJobObject(k.job, windows.JobObjectBasicAccountingInformation,
+			uintptr(unsafe.Pointer(&info)), uint32(unsafe.Sizeof(info)), nil)
+		if err != nil || info.ActiveProcesses == 0 || time.Now().After(deadline) {
+			return
+		}
+		time.Sleep(20 * time.Millisecond)
 	}
 }
 
