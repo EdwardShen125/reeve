@@ -236,17 +236,24 @@ func (c *Client) Get(ctx context.Context, path string, out any) error {
 	return nil
 }
 
-// readAnswer reads a whole answer, up to wire.MaxBody. An answer past that
-// is named: the daemon bounds its pages (events come 500 at a time, the
-// tails in a terminal event are 4 KiB), so a larger one is not a reeve
-// daemon, and a truncated read would only look like broken JSON.
+// MaxAnswer is the most one answer may be. It is above wire.MaxBody, which
+// bounds what a caller may send the daemon: a page of an artifact is 1 MiB
+// and base64 on the wire (PROTOCOL 8.4), and an answer past 4 MiB is not a
+// page the daemon bounds.
+const MaxAnswer = 4 << 20
+
+// readAnswer reads a whole answer, up to MaxAnswer. An answer past that is
+// named: the daemon bounds its pages (events come 500 at a time, an
+// artifact's page is 1 MiB, the tails in a terminal event are 4 KiB), so a
+// larger one is not a reeve daemon, and a truncated read would only look
+// like broken JSON.
 func readAnswer(r io.Reader) ([]byte, error) {
-	raw, err := io.ReadAll(io.LimitReader(r, wire.MaxBody+1))
+	raw, err := io.ReadAll(io.LimitReader(r, MaxAnswer+1))
 	if err != nil {
 		return nil, err
 	}
-	if len(raw) > wire.MaxBody {
-		return nil, fmt.Errorf("the answer exceeds MaxBody (%d bytes)", int64(wire.MaxBody))
+	if len(raw) > MaxAnswer {
+		return nil, fmt.Errorf("the answer exceeds MaxAnswer (%d bytes)", int64(MaxAnswer))
 	}
 	return raw, nil
 }

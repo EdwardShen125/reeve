@@ -1,7 +1,9 @@
 package rpcclient
 
 import (
+	"bytes"
 	"context"
+	"encoding/json"
 	"errors"
 	"io"
 	"log/slog"
@@ -18,6 +20,7 @@ import (
 	"github.com/EdwardShen125/reeve/internal/control"
 	"github.com/EdwardShen125/reeve/internal/daemon"
 	"github.com/EdwardShen125/reeve/internal/identity"
+	"github.com/EdwardShen125/reeve/internal/mcpface"
 	"github.com/EdwardShen125/reeve/internal/wire"
 )
 
@@ -117,14 +120,14 @@ func TestAnRPCErrorIsReturnedAsTheWireError(t *testing.T) {
 	}
 }
 
-// An answer larger than wire.MaxBody is named, not reported as a truncated
+// An answer larger than MaxAnswer is named, not reported as a truncated
 // JSON: the daemon bounds its pages, so this means a peer that is not one.
-func TestAnAnswerOverMaxBodyIsNamed(t *testing.T) {
-	h := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+func TestAnAnswerOverMaxAnswerIsNamed(t *testing.T) {
+	h := http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
 		w.Header().Set("Reeve-Protocol-Version", wire.ProtocolVersion)
 		w.Header().Set("Content-Type", "application/json")
 		w.Write([]byte(`{"jsonrpc":"2.0","id":"reeve.describe","result":"`))
-		w.Write([]byte(strings.Repeat("x", int(wire.MaxBody)+16)))
+		w.Write([]byte(strings.Repeat("x", int(MaxAnswer)+16)))
 		_, _ = w.Write([]byte(`"}`))
 	})
 	ts := httptest.NewServer(h)
@@ -134,8 +137,39 @@ func TestAnAnswerOverMaxBodyIsNamed(t *testing.T) {
 		t.Fatal(err)
 	}
 	err = c.Call(context.Background(), "reeve.describe", nil, nil)
-	if err == nil || !strings.Contains(err.Error(), "exceeds MaxBody") {
+	if err == nil || !strings.Contains(err.Error(), "exceeds MaxAnswer") {
 		t.Fatalf("got %v", err)
+	}
+}
+
+// A full page of an artifact travels whole: a page is 1 MiB, base64 on
+// the wire, which is past wire.MaxBody, the bound on what a caller may
+// send the daemon. The bound on an answer is MaxAnswer, above it.
+func TestAFullArtifactPageFitsAnAnswer(t *testing.T) {
+	raw := []byte(strings.Repeat("p", mcpface.InlineMax))
+	h := http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.Header().Set("Reeve-Protocol-Version", wire.ProtocolVersion)
+		w.Header().Set("Content-Type", "application/json")
+		b, _ := json.Marshal(map[string]any{"jsonrpc": "2.0", "id": "reeve.resources.read", "result": mcpface.ArtifactPage{
+			Size: mcpface.InlineMax, Offset: 0, SHA256: "sha256:aa", MIMEType: "text/plain", Blob: raw,
+		}})
+		if len(b) <= int(wire.MaxBody) {
+			t.Errorf("the answer is %d bytes, not past MaxBody", len(b))
+		}
+		_, _ = w.Write(b)
+	})
+	ts := httptest.NewServer(h)
+	defer ts.Close()
+	c, err := New(ts.URL)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var page mcpface.ArtifactPage
+	if err := c.Call(context.Background(), "reeve.resources.read", nil, &page); err != nil {
+		t.Fatalf("a full page: %v", err)
+	}
+	if !bytes.Equal(page.Blob, raw) {
+		t.Fatalf("the page came back as %d bytes", len(page.Blob))
 	}
 }
 
