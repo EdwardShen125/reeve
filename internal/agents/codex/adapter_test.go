@@ -443,17 +443,21 @@ func TestFilePermissionsAndUnsupportedRequests(t *testing.T) {
 	if len(reqs) != 2 {
 		t.Fatalf("approvals %+v", reqs)
 	}
-	// The stub runs in the worktree as the OS resolved it (/var vs
-	// /private/var on macOS).
-	worktree, _ := filepath.EvalSymlinks(s.Worktree)
-	worktree = filepath.ToSlash(worktree)
+	rec := readRecord(t, recPath)
+	// The stub names files under its own working directory, as the OS
+	// spelled it (/var vs /private/var on macOS; the short name of the
+	// temp directory on Windows).
+	worktree := filepath.ToSlash(rec.Cwd)
+	if worktree == "" {
+		resolved, _ := filepath.EvalSymlinks(s.Worktree)
+		worktree = filepath.ToSlash(resolved)
+	}
 	if reqs[0].RequestID != "srv-f" || reqs[0].Kind != "file-write" || reqs[0].Title != worktree+"/hello.txt, "+worktree+"/README.md, "+worktree+"/old.txt" || reqs[0].Description != "writes outside the workspace" {
 		t.Fatalf("file approval %+v", reqs[0])
 	}
 	if reqs[1].RequestID != "srv-p" || reqs[1].Kind != "egress" || reqs[1].Description != "needs the network to fetch modules In "+worktree {
 		t.Fatalf("permissions approval %+v", reqs[1])
 	}
-	rec := readRecord(t, recPath)
 	if d, _ := rec.Decisions["srv-f"].(map[string]any); d["decision"] != "acceptForSession" {
 		t.Fatalf("srv-f decision %v", rec.Decisions)
 	}

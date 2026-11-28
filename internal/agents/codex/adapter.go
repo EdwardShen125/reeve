@@ -228,6 +228,8 @@ type run struct {
 	done   chan struct{}
 	once   sync.Once
 	waited chan struct{}
+	// endedByCtx: the stream ended only after the run's ctx was over.
+	endedByCtx bool
 }
 
 // handshake runs the client's opening sequence, per the schema's order.
@@ -832,6 +834,10 @@ func (r *run) end(err error) {
 	r.once.Do(func() {
 		r.mu.Lock()
 		r.err, r.ended = err, true
+		// A stream that ends after the run's ctx was already over ended
+		// because of it (Cancel, the ceiling, the parent): the run's end
+		// is the context's, whatever the stream then said.
+		r.endedByCtx = r.ctx.Err() != nil
 		r.mu.Unlock()
 		close(r.done)
 	})
@@ -854,11 +860,18 @@ func (r *run) Wait() (agents.Result, error) {
 	case <-r.done:
 	case <-r.ctx.Done():
 	}
+	// The process is reaped before the run is answered: a process holds
+	// its working directory open on Windows, and the daemon removes a
+	// worktree as soon as a run is over.
+	select {
+	case <-r.waited:
+	case <-time.After(10 * time.Second):
+	}
 	r.mu.Lock()
 	defer r.mu.Unlock()
-	if r.canceled {
-		// Cancel, or a refused approval: the run's end is the context's
-		// (or would be, a moment later), whatever the stream then said.
+	if r.canceled || r.endedByCtx {
+		// Cancel, a refused approval, the ceiling or the parent's ctx:
+		// the run's end is the context's, whatever the stream then said.
 		if err := r.ctx.Err(); err != nil {
 			return agents.Result{}, err
 		}
