@@ -2,8 +2,9 @@
 // reeve.describe and reeve.fleet, serves the card in the caller's tier,
 // re-probes itself on the TTL cadence, publishes the well-known document and,
 // over the control endpoint only, runs exec plans as jobs (reeve.exec.*,
-// reeve.jobs.*, reeve.approvals.*) behind the policy gates, recording every
-// decision in the audit chain. Everything else arrives with its milestone.
+// reeve.jobs.*, reeve.approvals.*) behind the policy gates, records every
+// decision in the audit chain, and holds the node's secrets (reeve.secret.*,
+// the owner's, unadvertised). Everything else arrives with its milestone.
 package daemon
 
 import (
@@ -30,6 +31,7 @@ import (
 	"github.com/EdwardShen125/reeve/internal/jobs"
 	"github.com/EdwardShen125/reeve/internal/mcpface"
 	"github.com/EdwardShen125/reeve/internal/policy"
+	"github.com/EdwardShen125/reeve/internal/secrets"
 	"github.com/EdwardShen125/reeve/internal/wire"
 )
 
@@ -86,6 +88,10 @@ type Options struct {
 	// ApprovalWindow is how long a plan needing approval waits before it
 	// is rejected; policy.approvalWindowSec when zero.
 	ApprovalWindow time.Duration
+	// Secrets is the node's secret store (OpenSecrets), the values a
+	// profile names (PROTOCOL section 8.6). nil answers no secret method;
+	// the methods are never advertised whatever is here.
+	Secrets secrets.Store
 }
 
 // Server serves one node.
@@ -409,7 +415,11 @@ func (s *Server) handleRPC(w http.ResponseWriter, r *http.Request) {
 			result = s.fleet(principal)
 		}
 	default:
-		if s.opt.Home != "" && slices.Contains(transferMethods, req.Method) {
+		// The secret methods are gated inside: the owner on the control
+		// endpoint or nobody, and never advertised.
+		if isSecretMethod(req.Method) {
+			result, rpcErr = s.handleSecretMethod(principal, req)
+		} else if s.opt.Home != "" && slices.Contains(transferMethods, req.Method) {
 			result, rpcErr = s.handleTransferMethod(req, principal)
 		} else if s.opt.Jobs != nil {
 			result, rpcErr = s.handleJobMethod(r.Context(), req, principal)

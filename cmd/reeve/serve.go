@@ -67,6 +67,13 @@ func newServeCmd() *cobra.Command {
 			if err != nil {
 				return err
 			}
+			// The secrets a profile names are sealed under the node's
+			// encryption key (8.6); a store that cannot open is a startup
+			// error, not a daemon that quietly holds no secrets.
+			secretsStore, err := daemon.OpenSecrets(root)
+			if err != nil {
+				return err
+			}
 			// The agents this node can hand a task to; hello offers delegate
 			// only with one registered.
 			reg := agentRegistry()
@@ -103,6 +110,7 @@ func newServeCmd() *cobra.Command {
 				Config: cfg, Key: key, Card: c, Probe: probeNow, Fleet: peers, Agents: reg,
 				Version: version, Methods: methods, Capabilities: capabilities, Log: log,
 				Home: root, Jobs: store, Policy: policy.New(policyRules(cfg.Policy)), Audit: aud,
+				Secrets:  secretsStore,
 				Resolver: resolver,
 			})
 			// The control endpoint is the owner's path (DESIGN FR6): the CLI
