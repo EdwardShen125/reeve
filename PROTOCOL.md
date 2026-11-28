@@ -329,7 +329,9 @@ Internal: proxy to daemon, daemon to daemon. Orchestrators never see this table;
 | `reeve.profile.set` | `target, name, spec` | Card |
 | `reeve.agent.configure` | `target, profile, verify?` | Job: `finalizing` runs the verify call; `completed`, or rolled back and `failed` |
 | `reeve.agent.login` | `target, agent` | Job (detached; events carry `auth.required`) |
-| `reeve.secret.set` | `target, name`; the value travels only in the `X-Reeve-Secret` header | `{name, setAt}` |
+| `reeve.secret.set` | landed (M5.2): `name, value`, over the control endpoint, the owner only; M5.3: `target, name` with the value only in the `X-Reeve-Secret` header over TLS | `{name}` (M5.3: `{name, setAt}`) |
+| `reeve.secret.delete` | `name` | `{name}`; the owner only, as above |
+| `reeve.secret.list` | `{}` (M5.3: `target?`) | `{names[]}`; the owner only, as above |
 
 Rules:
 
@@ -443,7 +445,7 @@ Finalizing on the target: the daemon stages the worktree (`git add -A`) and diff
 
 ### 8.6 Profiles: model and endpoint changes from the orchestrator
 
-A profile is a named set of runtime overrides kept by reeve on the target (`agent_profiles` in `reeve.yaml`) and compiled when the daemon starts the agent: Codex as `--config key=value` arguments (including inline `model_providers.<id>` tables, `model_provider`, `model`, `model_reasoning_effort`) and `--profile`; Claude Code as environment (`ANTHROPIC_MODEL`, `ANTHROPIC_BASE_URL`, `ANTHROPIC_AUTH_TOKEN` or `ANTHROPIC_API_KEY`, `ANTHROPIC_CUSTOM_HEADERS`). The vendor's own configuration files are never written.
+A profile is a named set of runtime overrides kept by reeve on the target (`agent_profiles` in `reeve.yaml`) and compiled when the daemon starts the agent: Codex as `--config key=value` arguments after the subcommand (including inline `model_providers.<id>` tables, `model_provider`, `model`, `model_reasoning_effort`; `--profile` is not among `app-server`'s options, so it is not used); Claude Code as environment (`ANTHROPIC_MODEL`, `ANTHROPIC_BASE_URL`, `ANTHROPIC_AUTH_TOKEN` or `ANTHROPIC_API_KEY`, `ANTHROPIC_CUSTOM_HEADERS`). The vendor's own configuration files are never written.
 
 Three scopes: `delegate({profile})` applies to one job; `agent.configure({target, profile, verify:true})` changes the machine default and is a policy mutation (approval per `policy.configure`, audit row, card updated); the orchestrator loops over targets for a fleet change. `profile.set` upserts a profile from the orchestrator.
 
@@ -460,6 +462,7 @@ policy:
 ```
 
 - A profile names secrets (`env_key`, `*_FROM`); it never contains values. Values live in the target's OS keychain, set once by `reeve secret set <target> NAME` (CLI only; reads stdin; sends the value in the `X-Reeve-Secret` header over TLS). They MUST NOT appear in cards, events, logs, audit rows or idempotency storage, and there is no MCP tool for them, because tool arguments end up in orchestrator transcripts.
+- A secret's value is sealed on disk under `<home>/secrets` with a key derived (HKDF-SHA256) from the node's encryption key: one 0600 file per name, and a sealed index of the names (M5.2; the OS keychain becomes the backend in M5.3). `reeve secret set NAME` reads the value from stdin and hands it to the local daemon over the control endpoint; `reeve.secret.set`, `reeve.secret.delete` and `reeve.secret.list` exist on that face only, answer the owner only, are audited by name and are neither advertised in `hello` nor reachable over TLS (the `X-Reeve-Secret` path for a remote target is M5.3). A profile that names a secret the target does not hold refuses `delegate` with `invalid_params` naming the secret, before any job exists; `profile_unknown` names a profile the file does not define. `codex.extra` may not set `approval_policy=never` or `sandbox_mode=danger-full-access`: Codex's own gates stay on.
 - `verify` runs one minimal model call under the new profile before the switch is committed; failure restores the previous profile and puts the vendor's error text on the job. Known limits are reported as doctor findings, not guessed away: Codex `wire_api` must match what the endpoint serves; behind a non-Anthropic `ANTHROPIC_BASE_URL`, Claude Code turns off Remote Control and some connectors.
 - `delegate.default` picks the agent when a call names none; placement falls back along `delegate.defaultProfile` when an agent's `auth` is `expired`.
 

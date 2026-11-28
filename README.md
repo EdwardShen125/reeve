@@ -74,6 +74,7 @@ reeve pair request --to https://192.168.1.20:4747 --surface exec,transfer --home
 reeve pending list --home ~/reeve                        # id, node id, pending, the name the caller gave, the surfaces it asked for
 reeve pending approve p-1a2b3c4d5e6 --surface exec,transfer --home ~/reeve   # the owner decides the surfaces; --owner makes the node an owner
 reeve pairings --home ~/reeve                            # the approved node, its surfaces, paired and last seen
+reeve secret set LLAM_KEY --home ~/reeve < ~/.llam.key   # a value a profile names: from stdin, sealed on disk, never printed
 ```
 
 The waiting `pair request` now prints `paired with <name> (<nodeId>)  surfaces: exec, transfer` and `credential stored in ~/reeve/identity/pairings.json`: the token arrived sealed to the caller's X25519 key, never in the clear. Back on the caller:
@@ -217,7 +218,8 @@ The first deliverable is a demo: an agent running a job on another machine withi
 - [x] M4.4: a git repository as a bundle (HEAD, or HEAD plus the uncommitted work as a WIP commit) for delegate's repo sync
 - [x] M5.0: delegate mode: the Codex adapter (app server over stdio), delegate jobs with approval routing, a worktree per job, `changes.patch` and outputs as artifacts
 - [x] M5.1: the Claude adapter (CLI `stream-json`; permission prompts routed through the `reeve bridge` MCP server, a deny on any failure)
-- [ ] M5 (next): profiles (switch model or endpoint from the orchestrator, verified with rollback), the OS keychain for pairing tokens
+- [x] M5.2: profiles for one job (`delegate({profile})`: Codex `--config` overrides, Claude environment), the sealed secret store and `reeve secret set NAME`
+- [ ] M5 (next): `agent_configure` (the machine's default profile, verified with rollback), `profile.set`, the OS keychain for pairing tokens
 - [ ] M6 (next): doctor and the `setup` tool on a target (findings with exact fixes, approved installs, login assistance), fleet self-update (signed releases, verified swap, rollback), Windows parity, A2A-compatible task wire
 
 ## License
