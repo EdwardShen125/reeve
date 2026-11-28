@@ -1,6 +1,7 @@
 package main
 
 import (
+	"encoding/json"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -8,6 +9,8 @@ import (
 	"slices"
 	"strings"
 	"testing"
+
+	"github.com/EdwardShen125/reeve/internal/wire"
 )
 
 // stubCLIs puts a `claude` and a `codex` shell script into a directory that
@@ -208,6 +211,164 @@ func TestSetupReportsAMissingCLI(t *testing.T) {
 				t.Errorf("the claude hint lacks %q: %s", want, hint)
 			}
 		}
+	}
+}
+
+// installPlan is the plan reeve.setup.prepare answers for codex.
+var installPlan = wire.Plan{PlanID: "p-inst", Hash: "sha256:9f2c", Op: wire.OpExec, Target: "testbox", Exec: &wire.ExecPlan{Cmd: "brew install --cask codex", Egress: true}, NeedsApproval: true, ApprovalKinds: []string{"install"}, Summary: "Install Codex on darwin/arm64"}
+
+// installRequest is the approval the install job pauses on.
+var installRequest = wire.ApprovalRequest{RequestID: "q-inst", Kind: "install", PlanID: "p-inst", Title: "Install Codex", Options: []wire.ApprovalOption{{OptionID: "allow-once", Name: "Allow once", Kind: wire.ApprovalKindAllowOnce}, {OptionID: "reject-once", Name: "Reject", Kind: wire.ApprovalKindRejectOnce}}}
+
+// installedCard is the node's card once the install is over.
+var installedCard = wire.Card{Schema: wire.CardSchema, NodeID: "ed19:9c1a7f04", Name: "testbox", Agents: []wire.AgentInfo{{Name: "codex", Version: "0.62.0", Auth: "ok", Profile: "gateway", Model: "gpt-6.1-sol", Endpoint: "llm.internal"}, {Name: "claude", Version: "2.1.4", Auth: "expired"}}}
+
+// setupAgentDaemon answers the RPCs behind `reeve setup AGENT`: the plan,
+// exec.run by id, the events page by page (the approval request, the
+// phases, then the terminal one in state end with the given phase
+// payload), and the card afterwards. The events come one per call so the
+// verb has to poll.
+func setupAgentDaemon(t *testing.T, end, lastPayload string) *fakeRPCDaemon {
+	t.Helper()
+	return startFakeRPCDaemon(t, func(method string, params map[string]any) (any, *wire.Error) {
+		switch method {
+		case "reeve.setup.prepare":
+			if params["agent"] != "codex" {
+				return nil, wire.Errf(wire.CodeInvalidParams, "agent", `unknown agent %q on this node`, params["agent"])
+			}
+			if target, sent := params["target"]; sent && target != "mac-studio" {
+				return nil, wire.Errf(wire.CodeInvalidParams, "invalid_params", "setup.prepare %v", params)
+			}
+			return installPlan, nil
+		case "reeve.exec.run":
+			if params["planId"] != "p-inst" {
+				return nil, wire.Errf(wire.CodeInvalidParams, "invalid_params", "exec.run %v", params)
+			}
+			return wire.Job{JobID: "j-inst", Op: wire.OpSetup, State: wire.JobSubmitted, PlanID: "p-inst"}, nil
+		case "reeve.jobs.events":
+			if params["jobId"] != "j-inst" {
+				return nil, wire.Errf(wire.CodeInvalidParams, "invalid_params", "%s %v", method, params)
+			}
+			cursor, _ := params["cursor"].(float64)
+			switch int(cursor) {
+			case 0:
+				return map[string]any{"events": []wire.Event{{Seq: 1, Kind: wire.EvApprovalRequested, Payload: mustJSON(installRequest)}}, "nextCursor": 1, "state": wire.JobWorking}, nil
+			case 1:
+				return map[string]any{"events": []wire.Event{phaseEvent(2, `{"phase":"running"}`)}, "nextCursor": 2, "state": wire.JobWorking}, nil
+			default:
+				return map[string]any{"events": []wire.Event{phaseEvent(3, lastPayload)}, "nextCursor": 3, "state": end}, nil
+			}
+		case "reeve.describe":
+			if target, sent := params["target"]; sent && target != "" && target != "mac-studio" {
+				return nil, wire.Errf(wire.CodeInvalidParams, "invalid_params", "describe %v", params)
+			}
+			return installedCard, nil
+		}
+		return nil, wire.Errf(wire.CodeMethodNotFound, "method_not_found", "method %q", method)
+	})
+}
+
+func mustJSON(v any) []byte {
+	raw, _ := json.Marshal(v)
+	return raw
+}
+
+// `reeve setup AGENT` prepares the install plan through the daemon,
+// prints its command and that approval is needed, runs the plan by its
+// id, streams the job (the approval request with the `reeve approve`
+// line, the phases, the end state) and prints the card's line for the
+// agent; the exit is the job's. --no-wait returns after the job id, and
+// --target goes to the daemon.
+func TestSetupAgentInstallsThroughTheDaemonAndPrintsTheEnd(t *testing.T) {
+	f := setupAgentDaemon(t, wire.JobCompleted, `{"phase":"completed","durationMs":1200}`)
+	out, err := runRoot(t, "setup", "codex", "--home", f.home)
+	if err != nil {
+		t.Fatalf("setup codex: %v\n%s", err, out)
+	}
+	for _, want := range []string{
+		"plan p-inst  brew install --cask codex  install codex on this machine",
+		"needs approval: install",
+		"approval requested: Install Codex  (install)",
+		"approve from another terminal: reeve approve j-inst q-inst --option allow-once",
+		"▸ running",
+		"job j-inst  completed  exit 0  1200ms",
+		"codex  version 0.62.0  auth ok  profile gateway  model gpt-6.1-sol  endpoint llm.internal",
+	} {
+		if !strings.Contains(out, want) {
+			t.Errorf("missing %q in:\n%s", want, out)
+		}
+	}
+	if strings.Contains(out, "claude  version") {
+		t.Errorf("another agent's line is printed:\n%s", out)
+	}
+	if want := []string{"reeve.setup.prepare", "reeve.exec.run", "reeve.jobs.events", "reeve.jobs.events", "reeve.jobs.events", "reeve.describe"}; strings.Join(f.methods(), ",") != strings.Join(want, ",") {
+		t.Fatalf("calls %v, want %v", f.methods(), want)
+	}
+	if p := f.last("reeve.setup.prepare"); p["target"] != nil || p["agent"] != "codex" {
+		t.Fatalf("setup.prepare params %v", p)
+	}
+	// A denied approval ends the job rejected: a non-zero exit, the
+	// state on the output, and still the card's line.
+	f = setupAgentDaemon(t, wire.JobRejected, `{"phase":"rejected","reason":"the human refused"}`)
+	out, err = runRoot(t, "setup", "codex", "--home", f.home, "--target", "mac-studio")
+	if err == nil || !strings.Contains(err.Error(), "job j-inst rejected") {
+		t.Fatalf("a refused install exited with %v", err)
+	}
+	for _, want := range []string{"install codex on mac-studio", "job j-inst  rejected  the human refused"} {
+		if !strings.Contains(out, want) {
+			t.Errorf("missing %q in:\n%s", want, out)
+		}
+	}
+	if p := f.last("reeve.setup.prepare"); p["target"] != "mac-studio" {
+		t.Fatalf("setup.prepare params %v", p)
+	}
+	if p := f.last("reeve.describe"); p["target"] != "mac-studio" {
+		t.Fatalf("describe params %v", p)
+	}
+	// --no-wait: the plan and the job id, no events read.
+	f = setupAgentDaemon(t, wire.JobCompleted, `{"phase":"completed"}`)
+	out, err = runRoot(t, "setup", "codex", "--no-wait", "--home", f.home)
+	if err != nil {
+		t.Fatalf("setup codex --no-wait: %v\n%s", err, out)
+	}
+	lines := nonEmptyLines(out)
+	if len(lines) != 4 || !strings.Contains(lines[2], "job j-inst  submitted") || !strings.Contains(lines[3], "reeve approvals") {
+		t.Fatalf("--no-wait printed:\n%s", out)
+	}
+	if want := []string{"reeve.setup.prepare", "reeve.exec.run"}; strings.Join(f.methods(), ",") != strings.Join(want, ",") {
+		t.Fatalf("--no-wait calls %v, want %v", f.methods(), want)
+	}
+}
+
+// The agent is the daemon's to know: an unknown one is its refusal, the
+// verb exits non-zero with the text and no plan is run; the registration
+// flags are refused with an agent, and the job flags without one; with
+// no daemon the way out is named.
+func TestSetupAgentRefusals(t *testing.T) {
+	f := setupAgentDaemon(t, wire.JobCompleted, `{"phase":"completed"}`)
+	out, err := runRoot(t, "setup", "gemini", "--home", f.home)
+	if err == nil || !strings.Contains(err.Error(), `unknown agent "gemini"`) || out != "" {
+		t.Fatalf("an unknown agent: %v %q", err, out)
+	}
+	if methods := f.methods(); len(methods) != 1 || methods[0] != "reeve.setup.prepare" {
+		t.Fatalf("calls %v", methods)
+	}
+	if _, err = runRoot(t, "setup", "codex", "--dry-run", "--home", f.home); err == nil || !strings.Contains(err.Error(), "--dry-run") {
+		t.Fatalf("--dry-run with an agent: %v", err)
+	}
+	if _, err = runRoot(t, "setup", "codex", "--scope", "project", "--home", f.home); err == nil || !strings.Contains(err.Error(), "--scope") {
+		t.Fatalf("--scope with an agent: %v", err)
+	}
+	if _, err = runRoot(t, "setup", "--no-wait", "--home", t.TempDir()); err == nil || !strings.Contains(err.Error(), "--wait") {
+		t.Fatalf("--no-wait without an agent: %v", err)
+	}
+	if _, err = runRoot(t, "setup", "codex", "--home", shortHome(t)); err == nil || !strings.Contains(err.Error(), "no daemon is serving") {
+		t.Fatalf("no daemon: %v", err)
+	}
+	refused := wire.NewError(wire.CodePolicyDenied, "policy_denied", "policy denied: commands.allow")
+	f2 := startFakeRPCDaemon(t, func(string, map[string]any) (any, *wire.Error) { return nil, refused })
+	if _, err = runRoot(t, "setup", "codex", "--home", f2.home); err == nil || !strings.Contains(err.Error(), "commands.allow") {
+		t.Fatalf("the daemon's refusal: %v", err)
 	}
 }
 

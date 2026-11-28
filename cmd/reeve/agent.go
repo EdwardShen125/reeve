@@ -19,16 +19,26 @@ func init() {
 }
 
 // `reeve agent` is the CLI's view of an agent's runtime on a node
-// (PROTOCOL section 8.6): configure its default profile.
+// (PROTOCOL section 8.6): configure its default profile, and log it into
+// its vendor (8.7). The subcommands are registered from their own files
+// through init (agentCommands), as the root's are.
 func newAgentCmd() *cobra.Command {
 	cmd := &cobra.Command{
 		Use:   "agent",
-		Short: "Change how a node's agents run",
+		Short: "Change how a node's agents run, and log them in",
 		Args:  cobra.NoArgs,
 	}
 	cmd.AddCommand(newAgentConfigureCmd())
+	for _, add := range agentCommands {
+		cmd.AddCommand(add())
+	}
 	return cmd
 }
+
+// agentCommands are the agent verb's other subcommands, registered from
+// their own files through init, so a file per verb stays a file per
+// command (ARCHITECTURE section 4).
+var agentCommands []func() *cobra.Command
 
 // configurePhase is the job.phase event payload of a configure job: at a
 // terminal state it is the summary, with the reason (verify when the

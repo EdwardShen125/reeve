@@ -13,6 +13,10 @@
 // (Credentials.InsecureFirstContact: a pair request or poll) checks only
 // that the leaf is self-signed (identity.VerifySelfSigned). The URL keeps
 // its https scheme, so the signature covers an https @target-uri.
+//
+// It imports mcpface for the object shapes the RPC and the face share
+// (mcpface.Finding), as internal/transferclient does for its pages; it
+// never speaks MCP.
 package rpcclient
 
 import (
@@ -30,6 +34,7 @@ import (
 
 	"github.com/EdwardShen125/reeve/internal/control"
 	"github.com/EdwardShen125/reeve/internal/identity"
+	"github.com/EdwardShen125/reeve/internal/mcpface"
 	"github.com/EdwardShen125/reeve/internal/pairing"
 	"github.com/EdwardShen125/reeve/internal/wire"
 )
@@ -311,6 +316,65 @@ func (c *Client) AgentConfigure(ctx context.Context, target, profile string, ver
 		Profile string `json:"profile"`
 		Verify  bool   `json:"verify"`
 	}{target, profile, verify}, &job); err != nil {
+		return nil, err
+	}
+	return &job, nil
+}
+
+// Doctor is reeve.doctor for the node target names (a node name or node
+// id; empty is the daemon's own node): the card turned into findings
+// (mcpface.Finding, the shape the doctor tool answers too), each with
+// its fix, as the daemon lists them; an error answer is its *wire.Error.
+func (c *Client) Doctor(ctx context.Context, target string) ([]mcpface.Finding, error) {
+	var r struct {
+		Findings []mcpface.Finding `json:"findings"`
+	}
+	if err := c.Call(ctx, "reeve.doctor", struct {
+		Target string `json:"target,omitempty"`
+	}{target}, &r); err != nil {
+		return nil, err
+	}
+	return r.Findings, nil
+}
+
+// SetupPrepare is reeve.setup.prepare: the plan that installs agent (codex
+// or claude) on the node target names, its command the vendor's official
+// installer, approval always required (approvalKinds ["install"]). The
+// plan is run with reeve.exec.run like any exec plan.
+func (c *Client) SetupPrepare(ctx context.Context, target, agent string) (*wire.Plan, error) {
+	var plan wire.Plan
+	if err := c.Call(ctx, "reeve.setup.prepare", struct {
+		Target string `json:"target,omitempty"`
+		Agent  string `json:"agent"`
+	}{target, agent}, &plan); err != nil {
+		return nil, err
+	}
+	return &plan, nil
+}
+
+// ExecRun is reeve.exec.run of the plan prepared already, by its id, on
+// the daemon that prepared it: the Job as run returned it, submitted or
+// working, or auth-required once it paused for a human.
+func (c *Client) ExecRun(ctx context.Context, planID string) (*wire.Job, error) {
+	var job wire.Job
+	if err := c.Call(ctx, "reeve.exec.run", struct {
+		PlanID string `json:"planId"`
+	}{planID}, &job); err != nil {
+		return nil, err
+	}
+	return &job, nil
+}
+
+// AgentLogin is reeve.agent.login: the vendor's login for agent on the
+// node target names, as a detached Job. Its events carry auth.required
+// with the URL and the code a human completes the login with (Codex), or
+// the job ends failed (Claude Code, whose login needs a terminal).
+func (c *Client) AgentLogin(ctx context.Context, target, agent string) (*wire.Job, error) {
+	var job wire.Job
+	if err := c.Call(ctx, "reeve.agent.login", struct {
+		Target string `json:"target,omitempty"`
+		Agent  string `json:"agent"`
+	}{target, agent}, &job); err != nil {
 		return nil, err
 	}
 	return &job, nil

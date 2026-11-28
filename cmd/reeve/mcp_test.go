@@ -103,8 +103,23 @@ func TestMCPServeListsToolsAndRunsAPreApprovedCommand(t *testing.T) {
 		names = append(names, tool.Name)
 	}
 	// The proxy's backend has every half, so its face lists the delegate
-	// tool too.
+	// tool too; the tools listed only over a daemon that serves their RPC
+	// (doctor, setup, agent_login, ...) are listed as this daemon's hello
+	// says (mcpx.Face).
 	want := append(slices.Clone(mcpface.SortedToolNames), mcpface.ToolDelegate)
+	hc, _, err := clientFor("", home)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var hello wire.HelloResult
+	if err := hc.Call(context.Background(), "reeve.hello", wire.HelloParams{ProtocolVersion: wire.ProtocolVersion}, &hello); err != nil {
+		t.Fatal(err)
+	}
+	for tool, rpc := range mcpface.OptionalToolNames {
+		if slices.Contains(hello.ServerInfo.Methods, rpc) {
+			want = append(want, tool)
+		}
+	}
 	slices.Sort(want)
 	if !slices.Equal(names, want) {
 		t.Fatalf("tools %v, want %v", names, want)

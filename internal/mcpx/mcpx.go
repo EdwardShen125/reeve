@@ -283,21 +283,14 @@ func (b *Backend) Place(ctx context.Context, _ wire.Principal, filter wire.Filte
 // as run returned it. A plan that needs a human answers once the job is
 // auth-required, with the request nobody has decided.
 func (b *Backend) Exec(ctx context.Context, _ wire.Principal, r mcpface.ExecRequest) (mcpface.ExecResult, error) {
-	c := b.client
+	c, err := b.transferTarget(ctx, r.Target)
+	if err != nil {
+		return mcpface.ExecResult{}, err
+	}
 	target := r.Target
-	if target != "" {
-		self, err := b.node(ctx)
-		if err != nil {
-			return mcpface.ExecResult{}, err
-		}
-		if !isNode(self, target) {
-			// Another node: for its daemon the run is local.
-			c, _, err = b.remote.Client(ctx, target)
-			if err != nil {
-				return mcpface.ExecResult{}, err
-			}
-			target = ""
-		}
+	if c != b.client {
+		// Another node: for its daemon the run is local.
+		target = ""
 	}
 	var plan wire.Plan
 	if err := b.callOn(ctx, c, "reeve.exec.prepare", struct {
@@ -310,20 +303,28 @@ func (b *Backend) Exec(ctx context.Context, _ wire.Principal, r mcpface.ExecRequ
 	}{target, r.Cmd, r.Cwd, r.Env, r.TimeoutSec, r.Egress}, &plan); err != nil {
 		return mcpface.ExecResult{}, err
 	}
+	return b.runPlan(ctx, c, plan)
+}
+
+// runPlan is reeve.exec.run of plan on the daemon c reaches, answered as
+// Exec answers: the job as run returned it when the plan needs no
+// approval, else once the job is auth-required, with the request nobody
+// has decided. The job runs where it was prepared: events and approvals
+// follow it there. Only a paused job can hold a request nobody answered;
+// one that went terminal on the way (the policy recheck at run) has none
+// to show.
+func (b *Backend) runPlan(ctx context.Context, c *rpcclient.Client, plan wire.Plan) (mcpface.ExecResult, error) {
 	var job wire.Job
 	if err := b.callOn(ctx, c, "reeve.exec.run", struct {
 		PlanID string `json:"planId"`
 	}{plan.PlanID}, &job); err != nil {
 		return mcpface.ExecResult{}, err
 	}
-	// The job runs where it was prepared: events and approvals follow.
 	b.remember(job.JobID, c)
 	if !plan.NeedsApproval {
 		return mcpface.ExecResult{Job: &job}, nil
 	}
 	job = b.awaitPause(ctx, job.JobID, job)
-	// Only a paused job can hold a request nobody answered; one that went
-	// terminal on the way (the policy recheck at run) has none to show.
 	var req *wire.ApprovalRequest
 	if job.State == wire.JobAuthRequired {
 		req = b.pendingRequest(ctx, job.JobID)

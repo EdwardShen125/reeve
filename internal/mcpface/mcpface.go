@@ -26,9 +26,10 @@ const Name = "reeve"
 const Capability = "mcp.face"
 
 // The tools shipped so far, in the order of the PROTOCOL section 12 table.
-// delegate (M5), profile_set and agent_configure (M6) are not in this
-// list: each is listed only over a Backend with its half (delegate_tool.go,
-// profile.go, configure.go). doctor, setup and upgrade remain.
+// delegate (M5), profile_set and agent_configure (M6) and doctor, setup
+// and agent_login (M6, section 8.7) are not in this list: each is listed
+// only over a Backend with its half (delegate_tool.go, profile.go,
+// configure.go, doctor.go). upgrade remains.
 const (
 	ToolDescribe  = "describe"
 	ToolPlace     = "place"
@@ -132,9 +133,12 @@ func WithPrincipal(ctx context.Context, p wire.Principal, resolved bool) context
 // transfer tools (M4) go to the backend's transfer half when it has one;
 // a face without it lists them and refuses them by name. The delegate
 // tool (M5) goes to the backend's delegate half when it has one; a face
-// without it does not list the tool. So go profile_set and
-// agent_configure (M6) to the profile and configure halves, each on its
-// own: a daemon that advertises one RPC and not the other lists one tool.
+// without it does not list the tool. So go profile_set, agent_configure,
+// doctor, setup and agent_login (M6) to their halves, each on its own: a
+// daemon that advertises one RPC and not the other lists one tool. setup
+// needs two halves: the one that prepares the install plan and the one
+// that runs it (PlanRunner). A backend with a word on what its daemon
+// serves (Optional) is asked per tool.
 func New(backend Backend, version string) *mcp.Server {
 	s := mcp.NewServer(&mcp.Implementation{Name: Name, Version: version}, nil)
 	f := &face{backend: backend}
@@ -149,22 +153,56 @@ func New(backend Backend, version string) *mcp.Server {
 	if _, ok := backend.(DelegateBackend); ok {
 		mcp.AddTool(s, delegateTool, f.delegate)
 	}
-	if _, ok := backend.(ProfileSetBackend); ok {
+	// The optional halves the backend has; the daemon behind it may
+	// serve only some of them (ships).
+	var half struct{ profileSet, configure, doctor, setup, run, login bool }
+	_, half.profileSet = backend.(ProfileSetBackend)
+	_, half.configure = backend.(ConfigureBackend)
+	_, half.doctor = backend.(DoctorBackend)
+	_, half.setup = backend.(SetupBackend)
+	_, half.run = backend.(PlanRunner)
+	_, half.login = backend.(LoginBackend)
+	if ships(backend, ToolProfileSet, half.profileSet) {
 		mcp.AddTool(s, profileSetTool, f.profileSet)
 	}
-	if _, ok := backend.(ConfigureBackend); ok {
+	if ships(backend, ToolAgentConfigure, half.configure) {
 		mcp.AddTool(s, agentConfigureTool, f.agentConfigure)
+	}
+	if ships(backend, ToolDoctor, half.doctor) {
+		mcp.AddTool(s, doctorTool, f.doctor)
+	}
+	if ships(backend, ToolSetup, half.setup && half.run) {
+		mcp.AddTool(s, setupTool, f.setup)
+	}
+	if ships(backend, ToolAgentLogin, half.login) {
+		mcp.AddTool(s, agentLoginTool, f.agentLogin)
 	}
 	f.addResources(s)
 	return s
 }
 
-// OptionalToolNames are the profile tools listed only over a Backend with
-// their half, by the RPC the daemon behind the backend advertises: the
-// proxy lists a tool when its daemon's hello offers the RPC.
+// ships is whether the face lists an optional tool: the backend has the
+// half, and the daemon behind it serves the tool (Optional). A backend
+// without that word serves every half it has.
+func ships(backend Backend, tool string, half bool) bool {
+	if !half {
+		return false
+	}
+	o, ok := backend.(Optional)
+	return !ok || o.Serves(tool)
+}
+
+// OptionalToolNames are the tools listed only over a Backend with their
+// half, by the RPC the daemon behind the backend advertises: the proxy
+// lists a tool when its daemon's hello offers the RPC. setup runs its
+// plan through reeve.exec.run as the exec tool does, so the proxy needs
+// that advertised too (mcpx.Face).
 var OptionalToolNames = map[string]string{
 	ToolProfileSet:     "reeve.profile.set",
 	ToolAgentConfigure: "reeve.agent.configure",
+	ToolDoctor:         "reeve.doctor",
+	ToolSetup:          "reeve.setup.prepare",
+	ToolAgentLogin:     "reeve.agent.login",
 }
 
 func boolPtr(b bool) *bool { return &b }

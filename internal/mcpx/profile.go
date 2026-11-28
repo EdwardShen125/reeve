@@ -75,56 +75,38 @@ func (b *Backend) hello(ctx context.Context, c *rpcclient.Client) (wire.HelloRes
 	return hello, err
 }
 
-// Face is the backend the proxy's face is built over: b, behind only the
-// profile halves the daemon's hello advertises
-// (mcpface.OptionalToolNames), so a daemon that does not serve
-// reeve.profile.set or reeve.agent.configure does not have the tool
-// listed for it. Every other half is b's as it is. hello is asked once,
-// here, when the face is built; a daemon that cannot be asked is not read
-// as "does not offer": the proxy then keeps every half, so a daemon that
-// is down when the proxy starts is named in each answer once a tool is
-// called, as for every tool, and the tools are there when it comes up.
+// Face is the backend the proxy's face is built over: b, behind a word on
+// which of the tools listed only over a Backend with their half the daemon
+// serves (mcpface.Optional): each tool is listed when the daemon's hello
+// advertises the RPC behind it (mcpface.OptionalToolNames), and setup
+// needs reeve.exec.run behind it too, since it runs its install plan as
+// the exec tool does. Every half is b's as it is; a daemon that does not
+// serve one has the tool not listed, and a call to it refused by name.
+// hello is asked once, here, when the face is built; a daemon that cannot
+// be asked is not read as "does not offer": the proxy then keeps every
+// half, so a daemon that is down when the proxy starts is named in each
+// answer once a tool is called, as for every tool, and the tools are
+// there when it comes up.
 func (b *Backend) Face(ctx context.Context) mcpface.Backend {
 	hello, err := b.hello(ctx, b.client)
 	if err != nil {
 		b.log.Warn("hello", "target", b.client.Target(), "err", err.Error())
-		return gatedBackend{baseBackend{b, b, b}, b, b}
+		return &gatedBackend{Backend: b, served: func(string) bool { return true }}
 	}
-	profileSet := slices.Contains(hello.ServerInfo.Methods, mcpface.OptionalToolNames[mcpface.ToolProfileSet])
-	configure := slices.Contains(hello.ServerInfo.Methods, mcpface.OptionalToolNames[mcpface.ToolAgentConfigure])
-	switch {
-	case profileSet && configure:
-		return gatedBackend{baseBackend{b, b, b}, b, b}
-	case profileSet:
-		return profileOnlyBackend{baseBackend{b, b, b}, b}
-	case configure:
-		return configureOnlyBackend{baseBackend{b, b, b}, b}
+	methods := hello.ServerInfo.Methods
+	served := make(map[string]bool, len(mcpface.OptionalToolNames))
+	for tool, rpc := range mcpface.OptionalToolNames {
+		served[tool] = slices.Contains(methods, rpc)
 	}
-	return baseBackend{b, b, b}
+	served[mcpface.ToolSetup] = served[mcpface.ToolSetup] && slices.Contains(methods, "reeve.exec.run")
+	return &gatedBackend{Backend: b, served: func(tool string) bool { return served[tool] }}
 }
 
-// The gated backends expose exactly the halves their daemon advertises:
-// the embedded interfaces carry b's methods for the base face, delegate
-// and the transfers, and only the type that names a profile half has
-// that half's method, so the face lists exactly what the daemon serves.
-type baseBackend struct {
-	mcpface.Backend
-	mcpface.DelegateBackend
-	mcpface.TransferBackend
-}
-
-type profileOnlyBackend struct {
-	baseBackend
-	mcpface.ProfileSetBackend
-}
-
-type configureOnlyBackend struct {
-	baseBackend
-	mcpface.ConfigureBackend
-}
-
+// gatedBackend is the Backend behind the daemon's word: every half the
+// proxy has, listed by the face only as Serves says.
 type gatedBackend struct {
-	baseBackend
-	mcpface.ProfileSetBackend
-	mcpface.ConfigureBackend
+	*Backend
+	served func(tool string) bool
 }
+
+func (g *gatedBackend) Serves(tool string) bool { return g.served(tool) }
