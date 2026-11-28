@@ -6,8 +6,12 @@ import (
 	"errors"
 	"io"
 	"log/slog"
+	"os"
+	"os/exec"
+	"path/filepath"
 	"reflect"
 	"slices"
+	"strconv"
 	"strings"
 	"testing"
 	"time"
@@ -16,6 +20,7 @@ import (
 	"github.com/EdwardShen125/reeve/internal/mcpface"
 	"github.com/EdwardShen125/reeve/internal/rpcclient"
 	"github.com/EdwardShen125/reeve/internal/wire"
+	"github.com/modelcontextprotocol/go-sdk/mcp"
 )
 
 // The backend is the face's delegate half.
@@ -35,16 +40,18 @@ func marshal(t *testing.T, v any) string {
 }
 
 // fullDelegate is a delegate request with every field set, and fullParams
-// the params the wire carries for it: a key only when non-empty.
+// the params the wire carries for it: a key only when non-empty. A repo
+// with sync none is the target's own business, sent as spelled; wip and
+// head bundle the repository here first (the tests below).
 var fullDelegate = mcpface.DelegateRequest{
 	Target: "testbox", Task: "run dotnet test and make it pass", Agent: "codex", Profile: "gateway",
-	Repo: "home://src/api", Sync: "wip", SessionID: "s-1", TimeoutSec: 900,
+	Repo: "home://src/api", Sync: "none", SessionID: "s-1", TimeoutSec: 900,
 }
 
 func fullParams(target bool) map[string]any {
 	m := map[string]any{
 		"task": fullDelegate.Task, "agent": "codex", "profile": "gateway", "repo": "home://src/api",
-		"sync": "wip", "sessionId": "s-1", "timeoutSec": float64(900),
+		"sync": "none", "sessionId": "s-1", "timeoutSec": float64(900),
 	}
 	if target {
 		m["target"] = "testbox"
@@ -233,4 +240,357 @@ func TestDelegateErrorsPassThroughAndNameTheDaemon(t *testing.T) {
 	if !errors.As(err, &we) || we.Code != wire.CodeInternalError || we.Data.Reason != "internal_error" {
 		t.Fatalf("a result that does not decode: %v", err)
 	}
+}
+
+// pushAnswer is how a daemon that already holds every chunk answers the
+// RPCs a push makes: the manifest is opened as tx (needsConfirm as
+// asked), status wants nothing uploaded, finalize lands it. The manifests
+// are kept for the test. A method that is not one of the three is
+// method_not_found.
+func pushAnswer(method string, params map[string]any, tx string, needsConfirm bool, manifests *[]map[string]any) (any, *wire.Error) {
+	state := "receiving"
+	if needsConfirm {
+		state = "confirming"
+	}
+	switch method {
+	case "reeve.transfer.manifest":
+		m, _ := params["manifest"].(map[string]any)
+		*manifests = append(*manifests, m)
+		return map[string]any{"txId": tx, "state": state, "manifestHash": "sha256:bb", "needsConfirm": needsConfirm, "uploadBase": "/v1/transfer/" + tx + "/chunk/", "excluded": []wire.Excluded{}, "missing": []int{}, "manifest": m}, nil
+	case "reeve.transfer.status":
+		if needsConfirm {
+			return nil, wire.Errf(wire.CodeTransferFailed, "tx_expired", "nothing to upload before a confirmation")
+		}
+		return map[string]any{"txId": tx, "state": state, "manifestHash": "sha256:bb", "missing": []int{}}, nil
+	case "reeve.transfer.finalize":
+		m, _ := params["manifestHash"].(string)
+		if m != "sha256:bb" {
+			return nil, wire.Errf(wire.CodeTransferFailed, "manifest_hash", "manifestHash %v", m)
+		}
+		return map[string]any{"txId": tx, "staged": "inbox/" + tx, "files": float64(1), "bytes": float64(1024)}, nil
+	}
+	return nil, wire.Errf(wire.CodeMethodNotFound, "method_not_found", "method %q", method)
+}
+
+// pushMethods are the RPCs one push makes, in order.
+var pushMethods = []string{"reeve.transfer.manifest", "reeve.transfer.status", "reeve.transfer.finalize"}
+
+// bundleRoot points the proxy's bundle area at a directory the test can
+// see emptied; the test restores it.
+func bundleRoot(t *testing.T) string {
+	t.Helper()
+	root := t.TempDir()
+	old := bundleTempRoot
+	bundleTempRoot = root
+	t.Cleanup(func() { bundleTempRoot = old })
+	return root
+}
+
+// assertEmpty is that root holds nothing: the bundle and its clone are
+// gone, after a success as after a refusal.
+func assertEmpty(t *testing.T, root, when string) {
+	t.Helper()
+	entries, err := os.ReadDir(root)
+	if err != nil || len(entries) != 0 {
+		t.Fatalf("the bundle's temp dir was left behind %s: %v %v", when, err, entries)
+	}
+}
+
+// homeRepo makes a git repository under home://<rel> with one commit,
+// dirty as asked, with home:// resolving to a home of the test's own (HOME
+// and USERPROFILE both, as os.UserHomeDir reads them by platform); it
+// answers the commit's id. Git on PATH is a prerequisite, never a skip.
+func homeRepo(t *testing.T, rel string, dirty bool) string {
+	t.Helper()
+	home := t.TempDir()
+	t.Setenv("HOME", home)
+	t.Setenv("USERPROFILE", home)
+	t.Setenv("XDG_CONFIG_HOME", filepath.Join(home, ".config"))
+	git, err := exec.LookPath("git")
+	if err != nil {
+		t.Fatalf("git on PATH is a prerequisite of the delegate bundle tests: %v", err)
+	}
+	run := func(dir string, args ...string) string {
+		t.Helper()
+		cmd := exec.Command(git, append([]string{"-C", dir}, args...)...)
+		out, err := cmd.CombinedOutput()
+		if err != nil {
+			t.Fatalf("git %s in %s: %v\n%s", strings.Join(args, " "), dir, err, out)
+		}
+		return strings.TrimSpace(string(out))
+	}
+	repo := filepath.Join(home, filepath.FromSlash(rel))
+	if err := os.MkdirAll(repo, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	run(repo, "init", "-q", "-b", "main")
+	if err := os.WriteFile(filepath.Join(repo, "a.txt"), []byte("one\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	run(repo, "add", "-A")
+	run(repo, "-c", "user.name=reeve test", "-c", "user.email=reeve@test", "commit", "-q", "-m", "one")
+	if dirty {
+		if err := os.WriteFile(filepath.Join(repo, "a.txt"), []byte("two\n"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	return run(repo, "rev-parse", "HEAD")
+}
+
+// A delegate with a repository and sync wip bundles the repository here,
+// pushes the bundle's directory (one file, repo.bundle) to the node that
+// runs the job with the push tool's path, and sends one reeve.delegate
+// with repo as spelled, sync, the push's txId and the WIP commit as
+// baseCommit; the temp dir is gone. A bundleTx the client tries to send
+// itself never reaches the daemon.
+func TestDelegateWithWIPPushesTheBundleThenDelegates(t *testing.T) {
+	root := bundleRoot(t)
+	head := homeRepo(t, "src/api", true)
+	job := wire.Job{JobID: "j-w", Target: "testbox", Op: wire.OpDelegate, State: wire.JobWorking, Phase: "syncing"}
+	var manifests []map[string]any
+	var delegated []map[string]any
+	f := startFakeDaemon(t, func(method string, params map[string]any) (any, *wire.Error) {
+		switch method {
+		case "reeve.describe":
+			return thisNode, nil
+		case "reeve.transfer.manifest", "reeve.transfer.status", "reeve.transfer.finalize":
+			return pushAnswer(method, params, "t-w", false, &manifests)
+		case "reeve.delegate":
+			delegated = append(delegated, params)
+			return job, nil
+		}
+		return nil, wire.Errf(wire.CodeMethodNotFound, "method_not_found", "method %q", method)
+	})
+	b := f.backend(t)
+	ctx := context.Background()
+	got, err := b.Delegate(ctx, owner, mcpface.DelegateRequest{Target: "testbox", Task: "make the tests pass", Repo: "home://src/api", Sync: "wip"})
+	if err != nil || marshal(t, got) != marshal(t, job) {
+		t.Fatalf("delegate wip: %+v %v", got, err)
+	}
+	if want := append([]string{"reeve.describe"}, append(slices.Clone(pushMethods), "reeve.delegate")...); !slices.Equal(f.methods(), want) {
+		t.Fatalf("calls %v, want %v", f.methods(), want)
+	}
+	// The push: the bundle's directory, one file, nothing else.
+	if len(manifests) != 1 {
+		t.Fatalf("manifests %v", manifests)
+	}
+	m := manifests[0]
+	files, _ := m["files"].([]any)
+	if len(files) != 1 {
+		t.Fatalf("the pushed manifest is not one file: %v", m)
+	}
+	file, _ := files[0].(map[string]any)
+	if file["path"] != "repo.bundle" || file["size"] == float64(0) {
+		t.Fatalf("the pushed file %v", file)
+	}
+	pushed, _ := m["root"].(string)
+	if dir := filepath.Clean(pushed); !filepath.IsAbs(dir) || !strings.HasPrefix(dir, filepath.Clean(root)+string(filepath.Separator)) {
+		t.Fatalf("the pushed root %q is not a directory under the bundle area %s", pushed, root)
+	}
+	// The delegate: repo as spelled, sync, the push's txId and a WIP
+	// commit that is not HEAD.
+	if len(delegated) != 1 {
+		t.Fatalf("delegates %v", delegated)
+	}
+	p := delegated[0]
+	base, _ := p["baseCommit"].(string)
+	if p["repo"] != "home://src/api" || p["sync"] != "wip" || p["bundleTx"] != "t-w" || p["target"] != "testbox" || p["task"] != "make the tests pass" {
+		t.Fatalf("delegate params %v", p)
+	}
+	if len(base) != 40 || base == head || strings.ToLower(base) != base {
+		t.Fatalf("baseCommit %q, want a WIP commit beside HEAD %s", base, head)
+	}
+	if keys := len(p); keys != 6 {
+		t.Fatalf("delegate params carry more than target, task, repo, sync, bundleTx and baseCommit: %v", p)
+	}
+	assertEmpty(t, root, "after the job")
+	// Through the face: a bundleTx or baseCommit the client sends is
+	// not the daemon's business. The schema refuses what it does not
+	// know, so nothing reaches the daemon; were it passed along, the
+	// daemon would still see the push's txId.
+	f.calls = nil
+	delegated = nil
+	cs := connectFace(t, mcpface.WithPrincipal(ctx, owner, true), b)
+	r, _ := callFace(t, cs, mcpface.WithPrincipal(ctx, owner, true), mcpface.ToolDelegate, map[string]any{
+		"target": "", "task": "x", "repo": "home://src/api", "sync": "wip", "bundleTx": "t-forged", "baseCommit": strings.Repeat("0", 40),
+	})
+	text := ""
+	for _, c := range r.Content {
+		if t, ok := c.(*mcp.TextContent); ok {
+			text += t.Text
+		}
+	}
+	if !r.IsError || len(delegated) != 0 || !strings.Contains(text, "bundleTx") {
+		t.Fatalf("a client's bundleTx through the face: isError=%v delegated=%d text=%q", r.IsError, len(delegated), text)
+	}
+	assertEmpty(t, root, "after the face's call")
+}
+
+// The bundle goes where the job runs: for another node the push and the
+// delegate are the remote daemon's, the local one sees the lookup only;
+// sync head makes baseCommit HEAD, and the remote delegate carries no
+// target, as before.
+func TestDelegateWithHEADPushesTheBundleToTheRemoteNode(t *testing.T) {
+	root := bundleRoot(t)
+	head := homeRepo(t, "src/api", false)
+	f := startFakeDaemon(t, fleetHandler)
+	b := f.backend(t)
+	remote := startRemoteDaemon(t, false)
+	var manifests []map[string]any
+	remote.handle = func(method string, params map[string]any) (any, *wire.Error) {
+		switch method {
+		case "reeve.transfer.manifest", "reeve.transfer.status", "reeve.transfer.finalize":
+			return pushAnswer(method, params, "t-r", false, &manifests)
+		case "reeve.delegate":
+			if !reflect.DeepEqual(params, map[string]any{
+				"task": "x", "repo": "home://src/api", "sync": "head", "bundleTx": "t-r", "baseCommit": head,
+			}) {
+				return nil, wire.Errf(wire.CodeInvalidParams, "invalid_params", "params %v", params)
+			}
+			return wire.Job{JobID: "j-r", Op: wire.OpDelegate, State: wire.JobWorking, Phase: "syncing"}, nil
+		}
+		return nil, wire.Errf(wire.CodeMethodNotFound, "method_not_found", "method %q", method)
+	}
+	storeCredential(t, f.home, remote)
+	got, err := b.Delegate(context.Background(), owner, mcpface.DelegateRequest{Target: "mac-studio", Task: "x", Repo: "home://src/api", Sync: "head"})
+	if err != nil || got.JobID != "j-r" || got.Phase != "syncing" {
+		t.Fatalf("remote delegate: %+v %v", got, err)
+	}
+	if m := f.methods(); strings.Join(m, ",") != "reeve.describe,reeve.fleet" {
+		t.Fatalf("the local daemon was asked for more than the lookups: %v", m)
+	}
+	if want := append(slices.Clone(pushMethods), "reeve.delegate"); !slices.Equal(remote.methods(), want) {
+		t.Fatalf("the remote daemon was asked %v, want %v", remote.methods(), want)
+	}
+	if len(manifests) != 1 {
+		t.Fatalf("manifests %v", manifests)
+	}
+	if c := b.clientFor("j-r"); c == b.client {
+		t.Fatal("the remote job was not remembered with its node")
+	}
+	assertEmpty(t, root, "after the job")
+}
+
+// A repo that is not a repository on this machine is invalid_params repo
+// before anything is pushed or delegated: a path that does not exist, a
+// file, a repository without a commit; the bundle area is left empty.
+func TestDelegateRefusesARepoThatIsNotARepository(t *testing.T) {
+	root := bundleRoot(t)
+	homeRepo(t, "src/api", false)
+	file := filepath.Join(os.Getenv("HOME"), "a file")
+	if err := os.WriteFile(file, []byte("x"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	empty := filepath.Join(os.Getenv("HOME"), "src", "empty")
+	if err := os.MkdirAll(empty, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	f := startFakeDaemon(t, func(method string, params map[string]any) (any, *wire.Error) {
+		if method == "reeve.describe" {
+			return thisNode, nil
+		}
+		return nil, wire.Errf(wire.CodeMethodNotFound, "method_not_found", "method %q", method)
+	})
+	b := f.backend(t)
+	var we *wire.Error
+	for _, c := range []struct{ repo, needle string }{
+		{"home://src/missing", "home://src/missing is not a git repository"},
+		{"home://a file", "home://a file is not a git repository"},
+		{"home://src/empty", "home://src/empty"},
+		{"~/src/../elsewhere", "~/src/../elsewhere is not a git repository"},
+	} {
+		f.calls = nil
+		_, err := b.Delegate(context.Background(), owner, mcpface.DelegateRequest{Task: "x", Repo: c.repo, Sync: "wip"})
+		if !errors.As(err, &we) || we.Code != wire.CodeInvalidParams || we.Data == nil || we.Data.Reason != "repo" || !strings.Contains(err.Error(), c.needle) {
+			t.Errorf("%s: %v", c.repo, err)
+		}
+		if m := f.methods(); len(m) != 0 {
+			t.Errorf("%s: the daemon was asked %v", c.repo, m)
+		}
+	}
+	assertEmpty(t, root, "after the refusals")
+}
+
+// A push that needs a confirmation (policy.transfer.confirmBytes) is
+// policy_denied transfer.confirm_bytes naming the bytes and the transfer
+// id: the repository is too large to send unconfirmed, delegate does not
+// confirm and nothing can attach a hand-confirmed bundle yet; no job is
+// started, and the temp dir is gone. A push the
+// daemon refuses passes its error through, the same way.
+func TestDelegateAnswersAPushThatNeedsConfirmWithoutAJob(t *testing.T) {
+	root := bundleRoot(t)
+	homeRepo(t, "src/api", false)
+	var manifests []map[string]any
+	delegates := 0
+	f := startFakeDaemon(t, func(method string, params map[string]any) (any, *wire.Error) {
+		switch method {
+		case "reeve.describe":
+			return thisNode, nil
+		case "reeve.transfer.manifest", "reeve.transfer.status", "reeve.transfer.finalize":
+			return pushAnswer(method, params, "t-c", true, &manifests)
+		case "reeve.delegate":
+			delegates++
+			return nil, wire.Errf(wire.CodeInternalError, "internal_error", "no job")
+		}
+		return nil, wire.Errf(wire.CodeMethodNotFound, "method_not_found", "method %q", method)
+	})
+	b := f.backend(t)
+	_, err := b.Delegate(context.Background(), owner, mcpface.DelegateRequest{Task: "x", Repo: "home://src/api", Sync: "wip"})
+	var we *wire.Error
+	if !errors.As(err, &we) || we.Code != wire.CodePolicyDenied || we.Data == nil || we.Data.Reason != "transfer.confirm_bytes" {
+		t.Fatalf("a push needing confirmation: %v", err)
+	}
+	if len(manifests) != 1 {
+		t.Fatalf("manifests %v", manifests)
+	}
+	total := manifests[0]["totalBytes"].(float64)
+	if total == 0 || !strings.Contains(err.Error(), strconv.FormatInt(int64(total), 10)) || !strings.Contains(err.Error(), "t-c") {
+		t.Fatalf("the refusal does not name the bytes (%v) and the transfer: %v", total, err)
+	}
+	if want := []string{"reeve.transfer.manifest"}; !slices.Equal(f.methods(), want) {
+		t.Fatalf("calls %v, want %v", f.methods(), want)
+	}
+	if delegates != 0 {
+		t.Fatal("a job was started for an unconfirmed bundle")
+	}
+	assertEmpty(t, root, "after the refusal")
+	// A push the daemon refuses: its error as the push tool answers it,
+	// and nothing delegated.
+	refused := wire.NewError(wire.CodeTransferFailed, "manifest", "no manifest of yours")
+	f.handle = func(method string, params map[string]any) (any, *wire.Error) {
+		switch method {
+		case "reeve.describe":
+			return thisNode, nil
+		case "reeve.transfer.manifest":
+			return nil, refused
+		}
+		return nil, wire.Errf(wire.CodeMethodNotFound, "method_not_found", "method %q", method)
+	}
+	f.calls = nil
+	_, err = b.Delegate(context.Background(), owner, mcpface.DelegateRequest{Task: "x", Repo: "home://src/api", Sync: "head"})
+	if !sameError(err, refused) {
+		t.Fatalf("the daemon's refusal did not come back unchanged: %v", err)
+	}
+	if want := []string{"reeve.transfer.manifest"}; !slices.Equal(f.methods(), want) {
+		t.Fatalf("calls %v, want %v", f.methods(), want)
+	}
+	assertEmpty(t, root, "after the refused push")
+	// A delegate the daemon refuses after the push: its error, and the
+	// temp dir is gone all the same.
+	denied := wire.NewError(wire.CodePolicyDenied, "policy_denied", "policy.delegate")
+	f.handle = func(method string, params map[string]any) (any, *wire.Error) {
+		switch method {
+		case "reeve.transfer.manifest", "reeve.transfer.status", "reeve.transfer.finalize":
+			return pushAnswer(method, params, "t-d", false, &manifests)
+		case "reeve.delegate":
+			return nil, denied
+		}
+		return nil, wire.Errf(wire.CodeMethodNotFound, "method_not_found", "method %q", method)
+	}
+	f.calls = nil
+	_, err = b.Delegate(context.Background(), owner, mcpface.DelegateRequest{Task: "x", Repo: "home://src/api", Sync: "head"})
+	if !sameError(err, denied) || !slices.Equal(f.methods(), append(slices.Clone(pushMethods), "reeve.delegate")) {
+		t.Fatalf("a refused delegate: %v %v", err, f.methods())
+	}
+	assertEmpty(t, root, "after the refused delegate")
 }
