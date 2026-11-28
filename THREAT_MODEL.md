@@ -121,7 +121,7 @@ means reeve relies on something it does not provide.
 
 | Threat | Control | Status |
 |---|---|---|
-| Tainted update | release manifest signed with a key pinned in the binary (minisign), asset sha256, `reeve.prev` kept, the new process must answer `hello` before the job completes | designed (M6) |
+| Tainted update | release manifest signed with a key pinned in the binary (minisign: key id, the signature over the manifest or its BLAKE2b-512 prehash, the global signature over the signature and the trusted comment), asset sha256 and size under the loopback-HTTPS rule on every redirect hop, the manifest verified again at run against the plan's hash, the new binary must print the new version before the swap, `reeve.prev` kept, the new daemon must answer `hello` over its control socket with that version before the job completes or it rolls back; the approval of kind `upgrade` cannot be removed; rollback is the owner's on the control endpoint | landed (M6); residual: a rollback whose previous binary cannot be put back or started leaves the new binary serving with the job `failed`, and the owner restarts by hand |
 | Tainted dependency | `go.sum`, `go mod tidy`, govulncheck in CI, the dependency table in ARCHITECTURE.md with a reason per module | landed (CI runs govulncheck; `toolchain go1.26.11` is pinned for two stdlib findings) |
 
 ## 5. What a signature proves

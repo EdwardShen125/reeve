@@ -120,6 +120,8 @@ Every verb takes `--home` (the data root; `$REEVE_HOME`, else `~/reeve`); the ta
 | `setup [AGENT] [--dry-run] [--scope user\|project] [--wait]` | with an AGENT: the vendor's official installer on the target through the gates, approval always, the card re-probed; without: register reeve into the Claude Code and Codex it finds, through `claude mcp add` and `codex mcp add` (`--scope` is Claude Code's; Codex has one scope) |
 | `doctor [--target T]` | the findings, each with the exact fix: an agent missing or logged out, a profile's endpoint not answering, plaintext on a non-loopback listen, a named secret not set, no exec root allowed |
 | `agent login AGENT [--target T]` | codex: the device login's URL and code, then the end; claude: the setup-token finding (its login needs a pasted code) |
+| `upgrade [VERSION] [--target T] [--wait]` | the signed release, verified against the key pinned in the binary, one approval of kind `upgrade`, then the swap and the restart; the stream resumes across the restart |
+| `upgrade --rollback` | put `reeve.prev` back and restart as it; the owner's own machine |
 | `version` | the version |
 
 ## How it works
@@ -188,6 +190,19 @@ A written threat model lands before the first release anyone else runs.
 
 OpenAI and Microsoft are each building the vendor-locked version of this for their own agents. The parts that stay open are the agent to device path and machine facts.
 
+## Publishing a release
+
+The release key is a minisign key the owner keeps offline; its key line is pinned in the binary, so a build without one refuses to upgrade (`no release key pinned`).
+
+```
+minisign -G                                    # once; the .pub file's second line is REEVE_RELEASE_KEY
+REEVE_RELEASE_KEY=<the key line> goreleaser release --clean   # on the tag; the binary pins the key
+go run ./cmd/reeve release-manifest --dir dist   # dist/manifest.json over the archives
+minisign -S -m dist/manifest.json -x dist/manifest.json.minisig -t "reeve 1.2.3"   # the version in the tag
+```
+
+Upload the archives, `manifest.json` and `manifest.json.minisig` to the same release. The private key never enters the repository or the binary. An archive holds the binary alone; `upgrade` refuses one with anything else beside it.
+
 ## Contracts
 
 What users may rely on, in every version:
@@ -230,7 +245,8 @@ The first deliverable is a demo: an agent running a job on another machine withi
 - [x] M5.3: profiles over RPC (`profile_set`, `reeve profile set`), the machine default switched by a verified `agent_configure` (`reeve agent configure`), gated by `policy.configure`
 - [ ] M5 (next): the OS keychain as the secret store's backend, `reeve secret set` for a remote target
 - [x] M6.1: `doctor` (findings with the exact fix), `setup AGENT` (the vendor's installer, approval always, re-probe), `agent login` (codex's device login as `auth.required`; claude's finding)
-- [ ] M6 (next): fleet self-update (signed releases, verified swap, rollback), Windows parity, A2A-compatible task wire
+- [x] M6: self-update (PROTOCOL 8.9): a minisign-signed manifest verified against the key pinned in the binary, the archive hashed and its one binary made to print the new version before the swap, `reeve.prev` kept, a restart handoff whose self-check is `hello` over the control socket, rollback when the version differs; `reeve upgrade`, `reeve upgrade --rollback`, the `upgrade` tool
+- [ ] next: Windows parity pass, A2A-compatible task wire
 
 ## License
 
