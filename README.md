@@ -215,7 +215,8 @@ The first deliverable is a demo: an agent running a job on another machine withi
 - [x] M4.2: the proxy's `push`, `pull` and `fetch`; the target's fetch as a job, egress-approved, sha256-verified, nothing left behind on a failure
 - [x] M4.3: a job's artifacts as MCP resources (`reeve://jobs`, `reeve://job/{jobId}/artifact/{name}`), a page at a time, gated as a pull
 - [ ] M4 (next): a git repository as a bundle (with delegate's repo sync)
-- [ ] M5 (next): delegate mode: Codex (app server over stdio) and Claude (CLI `stream-json` with an approval bridge, or ACP) adapters, approval routing for those adapters, profiles (switch model or endpoint from the orchestrator, verified with rollback), the OS keychain for pairing tokens
+- [x] M5.0: delegate mode: the Codex adapter (app server over stdio), delegate jobs with approval routing, a worktree per job, `changes.patch` and outputs as artifacts
+- [ ] M5 (next): the Claude adapter (CLI `stream-json` with an approval bridge, or ACP), a repository as a bundle, profiles (switch model or endpoint from the orchestrator, verified with rollback), the OS keychain for pairing tokens
 - [ ] M6 (next): doctor and the `setup` tool on a target (findings with exact fixes, approved installs, login assistance), fleet self-update (signed releases, verified swap, rollback), Windows parity, A2A-compatible task wire
 
 ## License

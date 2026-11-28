@@ -84,7 +84,7 @@ means reeve relies on something it does not provide.
 
 | Threat | Control | Status |
 |---|---|---|
-| Escape the job | each job works in its own worktree under `~/reeve/worktrees/`; repos are restricted to the `repos.allow` globs; an exec cwd is resolved (symlinks included) and checked against them at prepare and again at run | landed for the exec cwd (M2.3/M2.4); worktrees with delegate (M5) |
+| Escape the job | each job works in its own worktree under `~/reeve/worktrees/`; repos are restricted to the `repos.allow` globs; an exec cwd is resolved (symlinks included) and checked against them at prepare and again at run | landed for the exec cwd (M2.3/M2.4) and for delegate worktrees (M5.0): a repository must be under `repos.allow`, a scratch worktree is the daemon's own under the data root, and whatever the agent runs comes back as a permission request the orchestrator answers |
 | Exfiltrate | `policy.egress` defaults to `ask` and gates every fetch (M4.2); transfers need a manifest, are confirmed over `transfer.confirmBytes` and capped by `transfer.maxFileBytes`; `denyGlobs` and the secret deny list refuse or isolate files before anything is sent | landed (M2.3 egress, M4.1/M4.2 transfers) |
 | Run forever | `policy.durations.maxSec` and per-plan `timeoutSec`; `maxSec` and `approvalWindowSec` below 1 are startup errors | landed (M2.3/M2.4: `maxSec` caps every plan, also one without a `timeoutSec`, and a timeout kills the tree) |
 
