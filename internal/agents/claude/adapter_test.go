@@ -487,11 +487,19 @@ func TestApprovalRoundTrip(t *testing.T) {
 				t.Fatalf("Wait: %+v %v", res, err)
 			}
 			if c.err != nil {
-				// The refusal was written, then the run canceled: the CLI
-				// may be killed before it records the answer, which the
-				// socket test covers instead.
-				if count(sink, wire.EvToolResult) != 0 {
-					t.Fatalf("the refused call ran: %v", sink.kinds())
+				// The refusal was written, then the run canceled. The CLI
+				// is killed right after, and whether it recorded the
+				// refusal first is a race (unix delivers a signal at once,
+				// Windows terminates the job a moment later), so what
+				// must hold is that the refused Write never happened and
+				// no tool result claims anything ran.
+				if count(sink, wire.EvFileEdit) != 0 {
+					t.Fatalf("the refused write happened: %v", sink.kinds())
+				}
+				for i := range count(sink, wire.EvToolResult) {
+					if r := payloadOf[ToolResultPayload](t, sink, wire.EvToolResult, i); !r.IsError {
+						t.Fatalf("the refused call ran: %+v", r)
+					}
 				}
 				return
 			}
@@ -675,7 +683,10 @@ func TestBridgeSocketRequiresTheToken(t *testing.T) {
 		t.Fatalf("the right token was logged: %v", sink.kinds())
 	}
 	// A malformed request line is not answered either.
-	c, _ := net.Dial("unix", socket)
+	c, err := dialSocket(context.Background(), socket)
+	if err != nil {
+		t.Fatal(err)
+	}
 	_, _ = c.Write([]byte("garbage\n"))
 	_ = c.SetDeadline(time.Now().Add(5 * time.Second))
 	got, _ := io.ReadAll(c)
