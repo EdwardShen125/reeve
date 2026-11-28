@@ -648,8 +648,11 @@ func TestProfileOverlayCorruptAtStart(t *testing.T) {
 			Config: config.Default(), Key: nil, Card: builtCard(time.Now().UTC()), Methods: testMethods, Capabilities: []string{},
 			Log: slog.New(slog.NewTextHandler(&buf, nil)), Home: home,
 		})
-		if !strings.Contains(buf.String(), path) {
-			t.Fatalf("%s: the daemon's log does not name the file: %s", tc.name, buf.String())
+		// The log quotes the path with JSON escaping (a backslash doubled on
+		// Windows), so the file is looked for by name and the root by its
+		// base.
+		if log := buf.String(); !strings.Contains(log, profilesFile) || !strings.Contains(log, filepath.Base(home)) {
+			t.Fatalf("%s: the daemon's log does not name the file: %s", tc.name, log)
 		}
 		_, resp := rpc(t, s.ControlHandler(), "", "reeve.profile.list", nil, nil)
 		if e := wantError(t, resp, nil); e.Code != wire.CodeInternalError || e.Data.Reason != "internal_error" {
