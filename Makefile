@@ -32,6 +32,16 @@ cross:
 	GOOS=linux   GOARCH=amd64 go build -o /dev/null ./cmd/reeve
 	GOOS=darwin  GOARCH=arm64 go build -o /dev/null ./cmd/reeve
 
+# M6: a snapshot build and its release manifest. GoReleaser stamps the binaries
+# with the version the archives are named after; release-manifest reads it back,
+# hashes the archives, writes dist/manifest.json and prints the minisign command
+# that signs it. Signing is the owner's step with the release key: the private
+# key never enters Go.
+.PHONY: manifest
+manifest:
+	goreleaser release --snapshot --skip=publish --clean
+	go run ./cmd/reeve release-manifest --dir dist
+
 # M0 done-when: hello over loopback returns the principal.
 smoke: build
 	@H=$$(mktemp -d /tmp/reeve-smoke.XXXXXX); \
