@@ -114,10 +114,10 @@ func (s *Server) resourceJob(jobID string) (wire.Job, *wire.Error) {
 // jobArtifacts is one job's artifact list: the regular files under its
 // directory, in Walk's order, a secret-looking name left out as a pull
 // by job leaves it, at most resourcesMaxArtifacts. Each one is resolved
-// under the job's root as a pull resolves it, and the policy must allow
+// under the job's artifact directory as a pull resolves it, and the policy must allow
 // a pull of them all; a denial is the pull's, audited as one.
 func (s *Server) jobArtifacts(principal wire.Principal, jobID string) ([]mcpface.Artifact, *wire.Error) {
-	root, err := jobRoot(jobID)
+	root, err := s.jobRoot(jobID)
 	if err != nil {
 		if errors.Is(err, os.ErrNotExist) {
 			return []mcpface.Artifact{}, nil
@@ -159,10 +159,18 @@ func (s *Server) jobArtifacts(principal wire.Principal, jobID string) ([]mcpface
 	return arts, nil
 }
 
-// jobRoot is the job's artifact directory, home://jobs/JOB, resolved the
-// way a cwd is: through the home's symlinks, and under the home.
-func jobRoot(jobID string) (string, error) {
-	return exec.ResolveDir("home://jobs/" + jobID)
+// artifactDir is the job's artifact directory under the data root, where
+// exec writes a job's stdout and stderr and a delegate its patch and
+// outputs (PROTOCOL 8.5), and what the job's artifact list names.
+func (s *Server) artifactDir(jobID string) string {
+	return filepath.Join(s.opt.Home, "artifacts", jobID)
+}
+
+// jobRoot is artifactDir resolved the way a cwd is: through the symlinks
+// on the way. A job that wrote nothing has no directory, and that is an
+// error wrapping os.ErrNotExist.
+func (s *Server) jobRoot(jobID string) (string, error) {
+	return exec.ResolveDir(s.artifactDir(jobID))
 }
 
 // allowPull evaluates a pull of the paths for the principal: nil when
@@ -198,7 +206,7 @@ func (s *Server) resourcesRead(principal wire.Principal, jobID, name string, off
 	if !validArtifactName(name) {
 		return mcpface.ArtifactPage{}, wire.Errf(wire.CodeInvalidParams, "name", "name %q is not a clean relative path", name)
 	}
-	root, err := jobRoot(jobID)
+	root, err := s.jobRoot(jobID)
 	if err != nil {
 		return mcpface.ArtifactPage{}, wire.Errf(wire.CodeInvalidParams, "jobId", "job %q has no artifact directory: %v", jobID, err)
 	}

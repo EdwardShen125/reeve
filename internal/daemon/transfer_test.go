@@ -58,11 +58,40 @@ type xferSrv struct {
 	aud  *audit.Writer
 }
 
-var xferRules = policy.Rules{Repos: []string{"home://jobs/*"}, CommandsAllow: []string{"go *"}, MaxSec: 3600, Egress: "ask", ExecApproval: "on-risk"}
+var xferRules = policy.Rules{Repos: []string{"home://jobs/*", "artifacts/*"}, CommandsAllow: []string{"go *"}, MaxSec: 3600, Egress: "ask", ExecApproval: "on-risk"}
+
+// xferRulesOver is xferRules plus the data root, under which a job's
+// artifacts lie, which the policy must let a pull read wherever the data
+// root is.
+func xferRulesOver(dataHome string) policy.Rules {
+	// The policy spells a real path as it is after the symlinks, so the
+	// rule names the resolved data root (a temp dir may lie under a link).
+	real, err := filepath.EvalSymlinks(dataHome)
+	if err != nil {
+		panic(err)
+	}
+	r := xferRules
+	r.Repos = append([]string{filepath.ToSlash(real) + "/*"}, r.Repos...)
+	return r
+}
+
+// writeArtifact writes a file into a job's artifact directory under the
+// daemon's data root, where exec and delegate leave a job's files.
+func writeArtifact(t *testing.T, dataHome, rel, body string, mode os.FileMode) {
+	t.Helper()
+	p := filepath.Join(dataHome, "artifacts", filepath.FromSlash(rel))
+	if err := os.MkdirAll(filepath.Dir(p), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(p, []byte(body), mode); err != nil {
+		t.Fatal(err)
+	}
+}
 
 // newXferSrv is a daemon with a home (so transfers are served), a policy
-// over home://jobs/* and an audit chain. $HOME is a temp dir so home://
-// paths resolve there; the reeve data root is another.
+// over home://jobs/* and its own artifacts directory, and an audit chain.
+// $HOME is a temp dir so home:// paths resolve there; the reeve data root
+// is another.
 func newXferSrv(t *testing.T, r identity.Resolver, opt func(*config.Config)) xferSrv {
 	t.Helper()
 	userHome := t.TempDir()
@@ -100,7 +129,7 @@ func newXferSrv(t *testing.T, r identity.Resolver, opt func(*config.Config)) xfe
 		Log:      slog.New(slog.NewTextHandler(io.Discard, nil)),
 		Home:     home,
 		Jobs:     store,
-		Policy:   policy.New(xferRules),
+		Policy:   policy.New(xferRulesOver(home)),
 		Runner: func(context.Context, wire.ExecPlan, exec.Options) (exec.Result, error) {
 			return exec.Result{ExitCode: 0}, nil
 		},
@@ -346,9 +375,9 @@ func TestTransferPushEndToEnd(t *testing.T) {
 	if _, err := rand.Read(bBin); err != nil {
 		t.Fatal(err)
 	}
-	writeHome(t, "jobs/j-8f3/out/a.txt", aTxt, 0o644)
-	writeHome(t, "jobs/j-8f3/out/sub/b.bin", string(bBin), 0o755)
-	writeHome(t, "jobs/j-8f3/out/.env", "TOKEN=secret\n", 0o600)
+	writeArtifact(t, src.home, "j-8f3/out/a.txt", aTxt, 0o644)
+	writeArtifact(t, src.home, "j-8f3/out/sub/b.bin", string(bBin), 0o755)
+	writeArtifact(t, src.home, "j-8f3/out/.env", "TOKEN=secret\n", 0o600)
 	if err := src.s.opt.Jobs.PutJob(wire.Job{JobID: "j-8f3", Op: "exec", State: "succeeded", Principal: "local"}); err != nil {
 		t.Fatal(err)
 	}
@@ -373,7 +402,7 @@ func TestTransferPushEndToEnd(t *testing.T) {
 		t.Fatalf("manifest %v", manifest)
 	}
 	files := manifest["files"].([]any)
-	if len(files) != 2 || files[1].(map[string]any)["path"] != "out/sub/b.bin" || files[1].(map[string]any)["sha256"] != digestOf(t, homePath(t, "jobs/j-8f3/out/sub/b.bin")) {
+	if len(files) != 2 || files[1].(map[string]any)["path"] != "out/sub/b.bin" || files[1].(map[string]any)["sha256"] != digestOf(t, filepath.Join(src.home, "artifacts", "j-8f3", "out", "sub", "b.bin")) {
 		t.Fatalf("files %v", files)
 	}
 	if runtime.GOOS != "windows" && files[1].(map[string]any)["mode"].(float64) != 0o755 {
@@ -803,10 +832,10 @@ func TestTransferFinalizeMismatchDiscardsWhole(t *testing.T) {
 // glob names, sensitive ones left out, under home://jobs/JOB/.
 func TestTransferPullByJobGlob(t *testing.T) {
 	x := newXferSrv(t, surfaceResolver{}, nil)
-	writeHome(t, "jobs/j-1/out/a.txt", "alpha", 0o644)
-	writeHome(t, "jobs/j-1/out/deep/b.bin", "beta", 0o644)
-	writeHome(t, "jobs/j-1/out/.env", "s", 0o600)
-	writeHome(t, "jobs/j-1/out/c.log", "gamma", 0o644)
+	writeArtifact(t, x.home, "j-1/out/a.txt", "alpha", 0o644)
+	writeArtifact(t, x.home, "j-1/out/deep/b.bin", "beta", 0o644)
+	writeArtifact(t, x.home, "j-1/out/.env", "s", 0o600)
+	writeArtifact(t, x.home, "j-1/out/c.log", "gamma", 0o644)
 	if err := x.s.opt.Jobs.PutJob(wire.Job{JobID: "j-1", Op: "exec", State: "succeeded", Principal: "local"}); err != nil {
 		t.Fatal(err)
 	}
@@ -838,6 +867,7 @@ func TestTransferPullByJobGlob(t *testing.T) {
 	if _, e := ownerRPC(t, x, "reeve.transfer.pull", map[string]any{"jobId": "../../x", "glob": "*"}); e == nil || e.Code != wire.CodeInvalidParams {
 		t.Fatalf("a climbing job id: %v", e)
 	}
+	writeHome(t, "jobs/j-1/out/a.txt", "alpha", 0o644)
 	// pull.begin is the same method with paths and cwd.
 	if out, e := ownerRPC(t, x, "reeve.transfer.pull", map[string]any{"paths": []string{"home://jobs/j-1/out/a.txt"}}); e != nil || out["txId"] == "" {
 		t.Fatalf("pull.begin: %v %v", out, e)

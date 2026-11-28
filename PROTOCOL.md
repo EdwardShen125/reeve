@@ -410,7 +410,7 @@ A git repository travels as a bundle: HEAD plus the dirty tree as a WIP commit o
 
 ### 8.4 Artifacts without a local proxy
 
-An orchestrator with no local disk (a web or phone client connected directly to the daemon) reads a job's artifacts through MCP resources. A job's artifacts are the files under `home://jobs/{jobId}/`, the ones `transfer.pull` by `jobId` serves; a secret-looking name is left out of every listing, since nobody asked for it by name.
+An orchestrator with no local disk (a web or phone client connected directly to the daemon) reads a job's artifacts through MCP resources. A job's artifacts are the files under the job's artifact directory, `<data home>/artifacts/{jobId}/`, where `exec` writes stdout and stderr and a delegate its patch and outputs (8.5), the ones `transfer.pull` by `jobId` serves; a secret-looking name is left out of every listing, since nobody asked for it by name.
 
 MCP 2026-07-28 has no resource containers, and a `resources/read` answer carries text or blob contents only, so there is neither a listing of a container nor a `resource_link`. The face offers:
 

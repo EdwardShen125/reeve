@@ -21,6 +21,7 @@ import (
 	"github.com/modelcontextprotocol/go-sdk/mcp"
 
 	"github.com/EdwardShen125/reeve/internal/config"
+	"github.com/EdwardShen125/reeve/internal/exec"
 	"github.com/EdwardShen125/reeve/internal/identity"
 	"github.com/EdwardShen125/reeve/internal/mcpface"
 	"github.com/EdwardShen125/reeve/internal/policy"
@@ -130,14 +131,14 @@ func faceError(t *testing.T, err error, code int) wire.ErrorData {
 // is the caller's jobs with artifacts, the most recent first.
 func TestResourcesListShowsAJobsArtifactsWithoutSecrets(t *testing.T) {
 	x := newXferSrv(t, surfaceResolver{}, nil)
-	writeHome(t, "jobs/j-1/out/a.txt", "alpha", 0o644)
-	writeHome(t, "jobs/j-1/out/deep/b.bin", "beta", 0o644)
-	writeHome(t, "jobs/j-1/out/report.html", "<html>", 0o644)
-	writeHome(t, "jobs/j-1/out/notes.zzz", "zz", 0o644)
-	writeHome(t, "jobs/j-1/out/.env", "TOKEN=secret\n", 0o600)
-	writeHome(t, "jobs/j-1/out/.env.local", "X=1", 0o600)
-	writeHome(t, "jobs/j-1/out/id_rsa", "key", 0o600)
-	writeHome(t, "jobs/j-1/out/.ssh/config", "host", 0o600)
+	writeArtifact(t, x.home, "j-1/out/a.txt", "alpha", 0o644)
+	writeArtifact(t, x.home, "j-1/out/deep/b.bin", "beta", 0o644)
+	writeArtifact(t, x.home, "j-1/out/report.html", "<html>", 0o644)
+	writeArtifact(t, x.home, "j-1/out/notes.zzz", "zz", 0o644)
+	writeArtifact(t, x.home, "j-1/out/.env", "TOKEN=secret\n", 0o600)
+	writeArtifact(t, x.home, "j-1/out/.env.local", "X=1", 0o600)
+	writeArtifact(t, x.home, "j-1/out/id_rsa", "key", 0o600)
+	writeArtifact(t, x.home, "j-1/out/.ssh/config", "host", 0o600)
 	putJob(t, x, "j-1", identity.Owner.Subject, time.Now())
 	putJob(t, x, "j-2", identity.Owner.Subject, time.Now())
 
@@ -184,7 +185,7 @@ func TestResourcesListShowsAJobsArtifactsWithoutSecrets(t *testing.T) {
 
 	// The caller's jobs: those with artifacts, the most recent first; an
 	// absent jobId is the same as "".
-	writeHome(t, "jobs/j-0/only.txt", "x", 0o644)
+	writeArtifact(t, x.home, "j-0/only.txt", "x", 0o644)
 	putJob(t, x, "j-0", identity.Owner.Subject, time.Now().Add(-time.Hour))
 	got, e = listRPC(t, x.ctl, "")
 	if e != nil || strings.Join(jobIDs(got), ",") != "j-1,j-0" {
@@ -211,12 +212,12 @@ func TestResourcesListCapsAtFiftyJobs(t *testing.T) {
 	base := time.Now().Add(-2 * time.Hour)
 	for i := range 51 {
 		id := fmt.Sprintf("j-%03d", i)
-		writeHome(t, "jobs/"+id+"/out.txt", id, 0o644)
+		writeArtifact(t, x.home, id+"/out.txt", id, 0o644)
 		putJob(t, x, id, identity.Owner.Subject, base.Add(time.Duration(i)*time.Minute))
 	}
 	// A job with nothing and one by another principal do not count.
 	putJob(t, x, "j-999", identity.Owner.Subject, time.Now())
-	writeHome(t, "jobs/j-998/out.txt", "theirs", 0o644)
+	writeArtifact(t, x.home, "j-998/out.txt", "theirs", 0o644)
 	putJob(t, x, "j-998", "pair:ed19:bbbb", time.Now())
 
 	got, e := listRPC(t, x.ctl, "")
@@ -244,11 +245,11 @@ func TestResourcesListCapsAtFiftyJobs(t *testing.T) {
 func TestResourcesListSurfaceAndOwnJobsOnly(t *testing.T) {
 	now := time.Now()
 	x := newXferSrv(t, surfaceResolver{subject: "pair:ed19:aaaa", surfaces: []string{policy.SurfaceTransfer}}, nil)
-	writeHome(t, "jobs/j-mine/out/a.txt", "mine", 0o644)
+	writeArtifact(t, x.home, "j-mine/out/a.txt", "mine", 0o644)
 	putJob(t, x, "j-mine", "pair:ed19:aaaa", now)
-	writeHome(t, "jobs/j-owner/out/a.txt", "owners", 0o644)
+	writeArtifact(t, x.home, "j-owner/out/a.txt", "owners", 0o644)
 	putJob(t, x, "j-owner", identity.Owner.Subject, now.Add(-time.Minute))
-	writeHome(t, "jobs/j-other/out/a.txt", "theirs", 0o644)
+	writeArtifact(t, x.home, "j-other/out/a.txt", "theirs", 0o644)
 	putJob(t, x, "j-other", "pair:ed19:bbbb", now.Add(-2*time.Minute))
 	putJob(t, x, "j-empty", "pair:ed19:aaaa", now.Add(-3*time.Minute))
 
@@ -287,7 +288,7 @@ func TestResourcesListSurfaceAndOwnJobsOnly(t *testing.T) {
 
 	// Without the transfer surface: the gate, before any dispatch.
 	execOnly := newXferSrv(t, surfaceResolver{subject: "pair:ed19:aaaa", surfaces: []string{policy.SurfaceExec}}, nil)
-	writeHome(t, "jobs/j-mine/out/a.txt", "mine", 0o644)
+	writeArtifact(t, x.home, "j-mine/out/a.txt", "mine", 0o644)
 	putJob(t, execOnly, "j-mine", "pair:ed19:aaaa", now)
 	for _, e := range []*wire.Error{mustErr(t, listRPCErr(t, execOnly.h, "")), mustErr(t, readRPCErr(t, execOnly.h, "j-mine", "out/a.txt", 0))} {
 		if e.Code != wire.CodePolicyDenied || e.Data.Reason != "surface.transfer" || e.Data.Rule != "surface.transfer" {
@@ -322,10 +323,10 @@ func listRPCErr(t *testing.T, h http.Handler, jobID string) *wire.Error {
 func TestResourcesReadAnswersATextPage(t *testing.T) {
 	x := newXferSrv(t, surfaceResolver{}, nil)
 	body := "hello, artifact\n"
-	writeHome(t, "jobs/j-1/out/a.txt", body, 0o644)
-	writeHome(t, "jobs/j-1/out/empty.txt", "", 0o644)
-	writeHome(t, "jobs/j-1/out/README", "plain\n", 0o644)
-	writeHome(t, "jobs/j-1/out/sub/deep/notes.txt", "déjà vu\n", 0o644)
+	writeArtifact(t, x.home, "j-1/out/a.txt", body, 0o644)
+	writeArtifact(t, x.home, "j-1/out/empty.txt", "", 0o644)
+	writeArtifact(t, x.home, "j-1/out/README", "plain\n", 0o644)
+	writeArtifact(t, x.home, "j-1/out/sub/deep/notes.txt", "déjà vu\n", 0o644)
 	putJob(t, x, "j-1", identity.Owner.Subject, time.Now())
 	sum := digestOfBytes([]byte(body))
 
@@ -394,7 +395,7 @@ func readRPCErr(t *testing.T, h http.Handler, jobID, name string, offset int64) 
 func TestResourcesReadPagesABinaryFile(t *testing.T) {
 	x := newXferSrv(t, surfaceResolver{}, nil)
 	body := bytes.Repeat([]byte{0xff}, 2*mcpface.InlineMax+5)
-	writeHome(t, "jobs/j-1/out/blob.bin", string(body), 0o644)
+	writeArtifact(t, x.home, "j-1/out/blob.bin", string(body), 0o644)
 	putJob(t, x, "j-1", identity.Owner.Subject, time.Now())
 	sum := digestOfBytes(body)
 
@@ -456,25 +457,25 @@ func TestResourcesReadPagesABinaryFile(t *testing.T) {
 // file behind a refused name is never read.
 func TestResourcesReadRefusesClimbsSecretsAndUnknownJobs(t *testing.T) {
 	x := newXferSrv(t, surfaceResolver{}, nil)
-	writeHome(t, "jobs/j-1/out/a.txt", "alpha", 0o644)
-	writeHome(t, "jobs/j-1/out/.env", "TOKEN=secret\n", 0o600)
-	writeHome(t, "jobs/j-1/out/keys/server.pem", "pem", 0o600)
+	writeArtifact(t, x.home, "j-1/out/a.txt", "alpha", 0o644)
+	writeArtifact(t, x.home, "j-1/out/.env", "TOKEN=secret\n", 0o600)
+	writeArtifact(t, x.home, "j-1/out/keys/server.pem", "pem", 0o600)
 	writeHome(t, "private/secret.txt", "s", 0o600)
 	// Where ../x lands: unreadable, so a read of it would fail otherwise
 	// than by the refusal expected here.
-	writeHome(t, "jobs/x", "outside", 0o644)
+	writeArtifact(t, x.home, "x", "outside", 0o644)
 	if runtime.GOOS != "windows" {
-		if err := os.Chmod(homePath(t, "jobs/x"), 0); err != nil {
+		if err := os.Chmod(filepath.Join(x.home, "artifacts", "x"), 0); err != nil {
 			t.Fatal(err)
 		}
-		t.Cleanup(func() { _ = os.Chmod(homePath(t, "jobs/x"), 0o644) })
+		t.Cleanup(func() { _ = os.Chmod(filepath.Join(x.home, "artifacts", "x"), 0o644) })
 	}
 	linked := true
-	if err := os.Symlink(homePath(t, "private/secret.txt"), homePath(t, "jobs/j-1/out/escape.txt")); err != nil {
+	if err := os.Symlink(homePath(t, "private/secret.txt"), filepath.Join(x.home, "artifacts", "j-1", "out", "escape.txt")); err != nil {
 		linked = false
 		t.Logf("no symlink: %v", err)
 	} else {
-		t.Cleanup(func() { _ = os.Remove(homePath(t, "jobs/j-1/out/escape.txt")) })
+		t.Cleanup(func() { _ = os.Remove(filepath.Join(x.home, "artifacts", "j-1", "out", "escape.txt")) })
 	}
 	putJob(t, x, "j-1", identity.Owner.Subject, time.Now())
 
@@ -551,10 +552,10 @@ func TestResourcesReadRefusesClimbsSecretsAndUnknownJobs(t *testing.T) {
 // as JSON-RPC errors with reeve's code and data.
 func TestMCPResourcesListAndReadThroughTheFace(t *testing.T) {
 	x := newXferSrv(t, surfaceResolver{}, nil)
-	writeHome(t, "jobs/j-1/out/a.txt", "alpha", 0o644)
-	writeHome(t, "jobs/j-1/out/.env", "TOKEN=secret\n", 0o600)
+	writeArtifact(t, x.home, "j-1/out/a.txt", "alpha", 0o644)
+	writeArtifact(t, x.home, "j-1/out/.env", "TOKEN=secret\n", 0o600)
 	big := bytes.Repeat([]byte{0xfe}, mcpface.InlineMax+3)
-	writeHome(t, "jobs/j-1/out/blob.bin", string(big), 0o644)
+	writeArtifact(t, x.home, "j-1/out/blob.bin", string(big), 0o644)
 	putJob(t, x, "j-1", identity.Owner.Subject, time.Now())
 	cs := mcpClient(t, x.ctl)
 	ctx := context.Background()
@@ -694,7 +695,7 @@ func TestAnArtifactOverMaxFileBytesReadsInPagesWithoutAURL(t *testing.T) {
 		c.Policy.Transfer.MaxFileBytes = config.ByteSize(mcpface.InlineMax)
 	})
 	body := bytes.Repeat([]byte{'x'}, mcpface.InlineMax+5)
-	writeHome(t, "jobs/j-1/out/big.log", string(body), 0o644)
+	writeArtifact(t, x.home, "j-1/out/big.log", string(body), 0o644)
 	putJob(t, x, "j-1", identity.Owner.Subject, time.Now())
 	p0, e := readRPC(t, x.ctl, "j-1", "out/big.log", 0)
 	if e != nil {
@@ -706,5 +707,92 @@ func TestAnArtifactOverMaxFileBytesReadsInPagesWithoutAURL(t *testing.T) {
 	}
 	if entries, _ := os.ReadDir(transfer.Dir(x.home)); len(entries) != 0 {
 		t.Fatalf("no transfer was opened: %v", entries)
+	}
+}
+
+// An exec job's own artifacts are what its listing and a pull by job
+// serve: runJob writes stdout and stderr under the data root's
+// artifacts/JOB, and the resources and the pull read that directory, not
+// one a test made up elsewhere.
+func TestResourcesServeAnExecJobsOwnArtifacts(t *testing.T) {
+	x := newXferSrv(t, surfaceResolver{}, nil)
+	const stdoutText, stderrText = "go version go1.26 darwin/arm64\n", "warn\n"
+	x.s.opt.Runner = func(_ context.Context, _ wire.ExecPlan, o exec.Options) (exec.Result, error) {
+		_, _ = o.Stdout.Write([]byte(stdoutText))
+		_, _ = o.Stderr.Write([]byte(stderrText))
+		return exec.Result{ExitCode: 0}, nil
+	}
+	if err := os.MkdirAll(homePath(t, "jobs/t-1"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	prepared, e := ownerRPC(t, x, "reeve.exec.prepare", map[string]any{"cmd": "go version", "cwd": "home://jobs/t-1"})
+	if e != nil {
+		t.Fatal(e)
+	}
+	run, e := ownerRPC(t, x, "reeve.exec.run", map[string]any{"planId": prepared["planId"]})
+	if e != nil {
+		t.Fatal(e)
+	}
+	jobID := run["jobId"].(string)
+	deadline := time.Now().Add(15 * time.Second)
+	for {
+		job, e := ownerRPC(t, x, "reeve.jobs.get", map[string]any{"jobId": jobID})
+		if e != nil {
+			t.Fatal(e)
+		}
+		if job["state"] != wire.JobWorking && job["state"] != wire.JobSubmitted {
+			if job["state"] != wire.JobCompleted {
+				t.Fatalf("the job ended %v", job["state"])
+			}
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("the job is still %v", job["state"])
+		}
+		time.Sleep(20 * time.Millisecond)
+	}
+	// Nothing the test wrote: the files are where runJob put them.
+	if entries, err := os.ReadDir(filepath.Join(x.home, "artifacts", jobID)); err != nil || len(entries) != 2 {
+		t.Fatalf("artifacts/JOB: %v %v", entries, err)
+	}
+	got, e := listRPC(t, x.ctl, jobID)
+	if e != nil || len(got.Jobs) != 1 || len(got.Jobs[0].Artifacts) != 2 {
+		t.Fatalf("list: %+v %v", got, e)
+	}
+	sizes := map[string]int64{}
+	for _, a := range got.Jobs[0].Artifacts {
+		sizes[a.Name] = a.Size
+	}
+	if sizes["stdout"] != int64(len(stdoutText)) || sizes["stderr"] != int64(len(stderrText)) {
+		t.Fatalf("sizes %v", sizes)
+	}
+	// The page reads the real bytes.
+	page, e := readRPC(t, x.ctl, jobID, "stdout", 0)
+	if e != nil || page.Text != stdoutText {
+		t.Fatalf("read stdout: %+v %v", page, e)
+	}
+	// A pull by job serves the same files, with a URL that answers them.
+	out, e := ownerRPC(t, x, "reeve.transfer.pull", map[string]any{"jobId": jobID, "glob": "stderr"})
+	if e != nil {
+		t.Fatal(e)
+	}
+	files := out["manifest"].(map[string]any)["files"].([]any)
+	if len(files) != 1 || files[0].(map[string]any)["path"] != "stderr" {
+		t.Fatalf("pull by job: %v", files)
+	}
+	urls := out["urls"].([]any)
+	if len(urls) != 1 || urls[0].(map[string]any)["path"] != "stderr" {
+		t.Fatalf("urls: %v", urls)
+	}
+	srv := httptest.NewServer(x.h)
+	defer srv.Close()
+	resp, err := http.Get(srv.URL + urls[0].(map[string]any)["url"].(string)) //nolint:gosec // a test server
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer resp.Body.Close()
+	body, _ := io.ReadAll(resp.Body)
+	if resp.StatusCode != http.StatusOK || string(body) != stderrText {
+		t.Fatalf("GET: %d %q", resp.StatusCode, body)
 	}
 }

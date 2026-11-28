@@ -401,7 +401,8 @@ func underRealAncestor(root, abs string) (string, error) {
 }
 
 // transferPull is reeve.transfer.pull: by job and glob, the artifacts of
-// a job under home://jobs/JOB/ the glob names (a secret-looking name is
+// a job under its artifact directory (the data root's artifacts/JOB, where
+// exec and delegate leave a job's files) the glob names (a secret-looking name is
 // left out, since nobody asked for it by name); or by paths under cwd
 // (home:// by default), each resolved under its root and accepted by the
 // policy. The store scans them into a manifest, refusing sensitive names
@@ -419,13 +420,13 @@ func (s *Server) transferPull(principal wire.Principal, jobID, glob string, path
 		if _, _, err := s.opt.Jobs.Job(jobID); err != nil {
 			return nil, wire.Errf(wire.CodeInvalidParams, "jobId", "job %q: %v", jobID, err)
 		}
-		cwd = "home://jobs/" + jobID
+		cwd = filepath.ToSlash(s.artifactDir(jobID))
 		paths = nil
 	}
 	if jobID != "" {
 		root, err := exec.ResolveDir(cwd)
 		if err != nil {
-			return nil, wire.Errf(wire.CodeInvalidParams, "cwd", "%v", err)
+			return nil, wire.Errf(wire.CodeInvalidParams, "jobId", "job %q has no artifact directory: %v", jobID, err)
 		}
 		all, err := transfer.Walk(root, nil)
 		if err != nil {
