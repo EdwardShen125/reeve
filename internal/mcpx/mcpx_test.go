@@ -473,7 +473,13 @@ func TestNoDaemonIsNamed(t *testing.T) {
 	} {
 		var we *wire.Error
 		var de *rpcclient.DialError
-		if !errors.As(err, &we) || we.Code != wire.CodeTargetUnavailable || !strings.Contains(err.Error(), filepath.Join(home, "run")) || !strings.Contains(err.Error(), "reeve serve") {
+		// The endpoint is named by its path: run/ under the root on unix,
+		// the pipe on Windows.
+		endpoint := filepath.Join(home, "run")
+		if runtime.GOOS == "windows" {
+			endpoint = control.PipePrefix
+		}
+		if !errors.As(err, &we) || we.Code != wire.CodeTargetUnavailable || !strings.Contains(err.Error(), endpoint) || !strings.Contains(err.Error(), "reeve serve") {
 			t.Fatalf("no daemon: %v", err)
 		}
 		if errors.As(err, &de) {

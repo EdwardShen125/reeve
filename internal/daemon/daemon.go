@@ -159,10 +159,10 @@ func New(opt Options) *Server {
 	s.mux.HandleFunc("POST /v1/rpc", s.handleRPC)
 	s.mux.HandleFunc("GET /v1/card", s.handleCard)
 	s.mux.HandleFunc("GET /.well-known/reeve.json", s.handleWellKnown)
-	s.mux.HandleFunc("PUT /v1/transfers/{id}/chunks/{n}", s.handleChunkPut)
-	s.mux.HandleFunc("GET /v1/transfers/{id}/chunks/{n}", s.handleChunkGet)
-	s.mux.HandleFunc("GET /v1/transfers/{id}/file", s.handleTransferFile)
-	s.mux.HandleFunc("GET /v1/transfers/{id}/bundle.tar", s.handleTransferBundle)
+	s.mux.HandleFunc("PUT /v1/transfer/{tx}/chunk/{n}", s.handleChunkPut)
+	s.mux.HandleFunc("GET /v1/transfer/{tx}/chunk/{n}", s.handleChunkGet)
+	s.mux.HandleFunc("GET /v1/transfer/{tx}/file", s.handleTransferFile)
+	s.mux.HandleFunc("GET /v1/transfer/{tx}/bundle.tar", s.handleTransferBundle)
 	return s
 }
 
@@ -469,7 +469,7 @@ func (s *Server) handleWellKnown(w http.ResponseWriter, _ *http.Request) {
 	// endpoints exist only on a daemon with a home (a store).
 	endpoints := map[string]string{"rpc": "/v1/rpc", "card": "/v1/card", "mcp": "/v1/rpc"}
 	if s.opt.Home != "" {
-		endpoints["transfer"] = "/v1/transfers/{id}/chunks/{n}"
+		endpoints["transfer"] = "/v1/transfer/{tx}/chunk/{n}"
 	}
 	s.writeJSON(w, http.StatusOK, wellKnown{
 		NodeID:          s.Card().NodeID,

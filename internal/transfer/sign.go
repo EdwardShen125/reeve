@@ -18,11 +18,21 @@ import (
 // 10 minutes, fixed).
 const URLTTL = 10 * time.Minute
 
-// Subjects of a signature: a manifest file by its path, the bundle, or a
-// chunk by "chunk/<n>".
-const (
-	SubjectBundle = "bundle.tar"
-	SubjectChunk  = "chunk/"
+// Subjects of a signature (PROTOCOL 8.3): a chunk by its number, so the
+// message is TX|N|EXP; a manifest file by "file:<path>", TX|file:PATH|EXP;
+// and the bundle by its name, TX|bundle.tar|EXP.
+const SubjectBundle = "bundle.tar"
+
+// SubjectChunk is what a chunk's signature covers: its index.
+func SubjectChunk(n int) string { return strconv.Itoa(n) }
+
+// SubjectFile is what a file's signature covers: "file:" and its manifest path.
+func SubjectFile(p string) string { return "file:" + p }
+
+// The two reasons a signed URL is refused, for the 403 body.
+var (
+	ErrURLSignature = errors.New("bad signature")
+	ErrURLExpired   = errors.New("expired")
 )
 
 // hkdfSalt and hkdfInfo domain-separate the URL key from every other use
@@ -57,32 +67,34 @@ var fallback = sync.OnceValue(func() []byte {
 
 func fallbackKey() []byte { return fallback() }
 
-// message is what a signature covers: transferId, the subject and the
-// expiry in unix seconds, separated by "|".
-func message(transferID, subject string, exp int64) string {
+// Message is what a signature covers: transferId, the subject and the
+// expiry in unix seconds, separated by "|": TX|N|EXP for a chunk,
+// TX|file:PATH|EXP for a file, TX|bundle.tar|EXP for the bundle.
+func Message(transferID, subject string, exp int64) string {
 	return transferID + "|" + subject + "|" + strconv.FormatInt(exp, 10)
 }
 
-// Sign is the hex HMAC-SHA256 over (transferId, subject, exp) with key.
+// Sign is the hex HMAC-SHA256 over Message with key.
 func Sign(key []byte, transferID, subject string, exp int64) string {
 	mac := hmac.New(sha256.New, key)
-	mac.Write([]byte(message(transferID, subject, exp)))
+	mac.Write([]byte(Message(transferID, subject, exp)))
 	return hex.EncodeToString(mac.Sum(nil))
 }
 
-// Verify checks a signature and its expiry against now. The error says
-// which of the two failed, for the 403 body.
+// Verify checks a signature and its expiry against now: ErrURLSignature
+// for a signature that is not ours over this message, ErrURLExpired for
+// one that was.
 func Verify(key []byte, transferID, subject string, exp int64, sig string, now time.Time) error {
 	given, err := hex.DecodeString(sig)
-	if err != nil {
-		return errors.New("bad signature")
+	if err != nil || len(given) != sha256.Size {
+		return ErrURLSignature
 	}
 	want, _ := hex.DecodeString(Sign(key, transferID, subject, exp))
 	if !hmac.Equal(given, want) {
-		return errors.New("bad signature")
+		return ErrURLSignature
 	}
 	if now.Unix() > exp {
-		return errors.New("expired")
+		return ErrURLExpired
 	}
 	return nil
 }
@@ -91,7 +103,7 @@ func Verify(key []byte, transferID, subject string, exp int64, sig string, now t
 func Expiry(now time.Time) int64 { return now.Add(URLTTL).Unix() }
 
 // SignedURL is the path and query for a signed download: base is the
-// endpoint (/v1/transfers/<id>/file), query the parameters it takes, so
+// endpoint (/v1/transfer/<id>/file), query the parameters it takes, so
 // the signature covers exactly what the handler will read back.
 func SignedURL(key []byte, base, transferID, subject string, now time.Time, query url.Values) string {
 	exp := Expiry(now)

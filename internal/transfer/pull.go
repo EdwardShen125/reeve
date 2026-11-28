@@ -70,17 +70,30 @@ func (s *Store) Scan(root string, paths []string) (Manifest, *wire.Error) {
 
 // BeginPull opens a transfer that serves files under root (a real
 // directory): the paths are scanned into the manifest, every limit and the
-// deny list apply, and the chunks are read from the files on demand.
-func (s *Store) BeginPull(principal, root string, paths []string) (*Record, *wire.Error) {
+// deny list apply, and the chunks are read from the files on demand. The
+// excluded entries go into the manifest, so the sender sees what the pull
+// left out.
+func (s *Store) BeginPull(principal, root string, paths []string, excluded []wire.Excluded) (*Record, *wire.Error) {
 	s.mu.Lock()
 	m, e := s.Scan(root, paths)
 	if e != nil {
 		s.mu.Unlock()
 		return nil, e
 	}
+	m.Excluded = excluded
 	rec, e := s.begin(DirectionPull, principal, m, root)
 	s.mu.Unlock()
 	return rec, e
+}
+
+// MatchGlob reports whether a glob names a path under a job's directory:
+// against the path, its base name, and every suffix at a part boundary,
+// so "b.bin", "*.bin" and "**/out/*" all name out/b.bin. "**" names all.
+func MatchGlob(glob, p string) bool {
+	if glob == "**" {
+		return true
+	}
+	return globDeep(glob, p)
 }
 
 // Walk lists the files under dir as slash-separated paths relative to it,

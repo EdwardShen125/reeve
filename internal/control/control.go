@@ -16,10 +16,18 @@ import (
 // ErrRunning is returned by Listen when another daemon owns the endpoint.
 var ErrRunning = errors.New("control: another daemon already owns the control endpoint")
 
+// PipePrefix names the Windows control pipe: \\\\.\\pipe\\reeve-<sid>-<tag>,
+// the tag being eight hex characters of the normalized root's sha256. One
+// daemon per user per data root, as on Unix where every root has its own
+// socket, so --home means the same thing on every platform and two roots
+// never collide on the pipe. Clients name an unreachable target with it.
+const PipePrefix = `\\.\pipe\reeve-`
+
 // Path is the control endpoint under a reeve data root: run/control.sock on
-// unix (ARCHITECTURE section 6) and the named pipe reeve-<user sid> on
-// Windows. A sid rather than a username: pipe names cannot carry the
-// backslash of a domain account, and a sid is unique across domains.
+// unix (ARCHITECTURE section 6) and, on Windows, PipePrefix plus the user
+// sid and the root's tag. A sid rather than a username: pipe names cannot
+// carry the backslash of a domain account, and a sid is unique across
+// domains.
 func Path(home string) string {
 	return path(home)
 }

@@ -236,7 +236,7 @@ func TestPutChunkBadDigestKeepsPreviousChunk(t *testing.T) {
 	}
 	id := rec.TransferID
 	putAll(t, s, id, streamOf(contents, "one.bin", "two.txt"))
-	chunk0 := filepath.Join(transfersDir(home), id, "chunks", "0")
+	chunk0 := filepath.Join(transfersDir(home), "chunks", hex.EncodeToString(func() []byte { h := sha256.Sum256([]byte(first)); return h[:] }()))
 	before, _ := os.ReadFile(chunk0)
 	if !bytes.Equal(before, []byte(first)) {
 		t.Fatalf("chunk 0 is %d bytes, want %d", len(before), len(first))
@@ -247,14 +247,14 @@ func TestPutChunkBadDigestKeepsPreviousChunk(t *testing.T) {
 	other := strings.Repeat("b", ChunkSize)
 	sum := sha256.Sum256([]byte(other))
 	_, e = s.PutChunk(id, 0, bytes.NewReader([]byte(other)), hex.EncodeToString(sum[:]))
-	wantError(t, e, wire.CodeTransferFailed, "chunk_exists")
+	wantError(t, e, wire.CodeTransferFailed, "chunk_hash")
 	after, _ := os.ReadFile(chunk0)
 	if !bytes.Equal(after, before) {
 		t.Fatal("a refused re-upload changed chunk 0")
 	}
 	// The same index with a digest that does not match its body either way.
 	_, e = s.PutChunk(id, 0, bytes.NewReader([]byte(other)), strings.Repeat("0", 64))
-	wantError(t, e, wire.CodeTransferFailed, "chunk_exists")
+	wantError(t, e, wire.CodeTransferFailed, "chunk_hash")
 
 	// A fresh index with a wrong digest: refused, nothing stored.
 	s2, _, home2 := newStore(t, Config{})
@@ -271,8 +271,8 @@ func TestPutChunkBadDigestKeepsPreviousChunk(t *testing.T) {
 	if _, e := s2.PutChunk(rec2.TransferID, 0, bytes.NewReader([]byte(first)), hex.EncodeToString(wrongSum[:])); e == nil || e.Data.Reason != "chunk_hash" {
 		t.Fatalf("want chunk_hash, got %v", e)
 	}
-	if _, err := os.Stat(filepath.Join(transfersDir(home2), rec2.TransferID, "chunks", "0")); !errors.Is(err, os.ErrNotExist) {
-		t.Fatal("a refused chunk 0 left a file behind")
+	if entries, _ := os.ReadDir(filepath.Join(transfersDir(home2), "chunks")); len(entries) != 0 {
+		t.Fatalf("a refused chunk left %v behind", entries)
 	}
 	if r, _ := s2.Get(rec2.TransferID); r.ReceivedBytes != 0 || len(r.ReceivedChunks) != 0 {
 		t.Fatalf("a refused chunk was counted: %+v", r)
@@ -285,8 +285,8 @@ func TestPutChunkBadDigestKeepsPreviousChunk(t *testing.T) {
 	if _, e := s2.PutChunk(rec2.TransferID, 0, bytes.NewReader([]byte(first[:10])), hex.EncodeToString(good[:])); e == nil || e.Data.Reason != "chunk_size" {
 		t.Fatalf("want chunk_size, got %v", e)
 	}
-	if _, err := os.Stat(filepath.Join(transfersDir(home2), rec2.TransferID, "chunks", "0")); !errors.Is(err, os.ErrNotExist) {
-		t.Fatal("a short chunk left a file behind")
+	if entries, _ := os.ReadDir(filepath.Join(transfersDir(home2), "chunks")); len(entries) != 0 {
+		t.Fatalf("a short chunk left %v behind", entries)
 	}
 }
 
@@ -355,8 +355,13 @@ func TestCommitVerifiesEveryFile(t *testing.T) {
 	m := manifestFor(t, contents, "a.txt", "b.txt")
 	rec, _ := s.Begin(DirectionPush, "local", m)
 	id := rec.TransferID
-	// Missing chunk.
+	// Missing chunk: a mismatch, so the transfer is discarded whole.
 	wantError(t, func() *wire.Error { _, e := s.Commit(id); return e }(), wire.CodeTransferFailed, "chunk_missing")
+	if _, e := s.Get(id); e == nil {
+		t.Fatal("the transfer survived a failed verification")
+	}
+	rec, _ = s.Begin(DirectionPush, "local", m)
+	id = rec.TransferID
 	putAll(t, s, id, streamOf(contents, "a.txt", "b.txt"))
 	committed, e := s.Commit(id)
 	if e != nil {
@@ -383,8 +388,9 @@ func TestCommitVerifiesEveryFile(t *testing.T) {
 	if !strings.Contains(e.Message, "b.txt") {
 		t.Fatalf("the refusal does not name the file: %s", e.Message)
 	}
-	if r, _ := s2.Get(rec2.TransferID); r.State != StateReceiving {
-		t.Fatalf("state %s", r.State)
+	// A mismatch discards the transfer whole: nothing is left to retry with.
+	if _, e := s2.Get(rec2.TransferID); e == nil {
+		t.Fatal("the transfer survived a failed verification")
 	}
 	// A supplied manifestHash must match the manifest.
 	s3, _, home3 := newStore(t, Config{})

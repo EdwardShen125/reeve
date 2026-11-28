@@ -27,7 +27,11 @@ func (s *Store) parts(rec *Record) ([]part, error) {
 	if rec.Direction == DirectionPush {
 		out := make([]part, ChunkCount(m.TotalBytes))
 		for n := range out {
-			out[n] = part{s.chunkPath(rec.TransferID, n), chunkSize(m.TotalBytes, n)}
+			d := ""
+			if n < len(rec.ChunkDigests) {
+				d = rec.ChunkDigests[n]
+			}
+			out[n] = part{s.chunkFile(d), chunkSize(m.TotalBytes, n)}
 		}
 		return out, nil
 	}
@@ -130,8 +134,8 @@ func (s *Store) openStream(rec *Record, offset, n int64) (io.ReadCloser, error) 
 	return limited{Reader: io.LimitReader(r, n), Closer: r}, nil
 }
 
-// committed loads a transfer that is ready to be read: committed and not
-// expired.
+// committed loads a transfer that is ready to be read: committed or
+// finalized, and not expired.
 func (s *Store) committed(id string) (*Record, *wire.Error) {
 	rec, e := s.Get(id)
 	if e != nil {
@@ -140,7 +144,7 @@ func (s *Store) committed(id string) (*Record, *wire.Error) {
 	if rec.State == StateExpired {
 		return nil, expiredErr("transfer %s is expired", id)
 	}
-	if rec.State != StateCommitted {
+	if rec.State != StateCommitted && rec.State != StateFinalized {
 		return nil, transferErr("tx_state", "transfer %s is %s; commit it first", id, rec.State)
 	}
 	return rec, nil

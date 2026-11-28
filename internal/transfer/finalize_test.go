@@ -4,6 +4,7 @@ import (
 	"archive/tar"
 	"crypto/sha256"
 	"encoding/hex"
+	"errors"
 	"io"
 	"os"
 	"path/filepath"
@@ -208,20 +209,25 @@ func TestMaterializeVerifiesBeforeRename(t *testing.T) {
 	s, _, home := newStore(t, Config{})
 	files := []wire.ManifestFile{{Path: "a.txt", Size: 5, SHA256: hash("xxxxx"), Mode: 0o644}}
 	id := pushed(t, s, files, "a.txt")
-	// Edit the stored chunk behind the store's back.
-	chunk := filepath.Join(transfersDir(home), id, "chunks", "0")
+	// Edit the stored chunk behind the store's back: the chunk store is
+	// content-addressed, so the file is named by its digest.
+	chunk := filepath.Join(transfersDir(home), "chunks", hex.EncodeToString(func() []byte { h := sha256.Sum256([]byte("xxxxx")); return h[:] }()))
 	if err := os.WriteFile(chunk, []byte("yyyyy"), 0o644); err != nil {
 		t.Fatal(err)
 	}
 	dest := t.TempDir()
 	_, e := s.Materialize(id, dest, false)
-	wantError(t, e, wire.CodeTransferFailed, "file_write")
-	if !strings.Contains(e.Message, "sha256") {
-		t.Fatalf("%s", e.Message)
-	}
+	wantError(t, e, wire.CodeTransferFailed, "chunk_hash")
 	entries, _ := os.ReadDir(dest)
 	if len(entries) != 0 {
 		t.Fatalf("a refused finalize left %v", entries)
+	}
+	// The staging directory went whole, and with it the record.
+	if _, err := os.Stat(filepath.Join(transfersDir(home), id)); !errors.Is(err, os.ErrNotExist) {
+		t.Fatal("the staging directory survived a mismatch")
+	}
+	if _, e := s.Get(id); e == nil {
+		t.Fatal("the record survived a mismatch")
 	}
 	// A receiving transfer cannot land, and a pull neither.
 	s2, _, _ := newStore(t, Config{})

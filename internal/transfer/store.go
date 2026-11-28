@@ -1,16 +1,27 @@
 // Package transfer is the file transfer store (DESIGN FR8, PROTOCOL section
 // 8.3): a manifest goes first, the bytes follow as 4 MiB chunks over the
 // binary endpoints, and nothing lands under the destination before every
-// sha256 verified. One store per data root, under <home>/transfers/<id>/:
+// sha256 verified. One store per data root, under <home>/transfers/:
 //
-//	transfers/<id>/manifest.json   the manifest as accepted
-//	transfers/<id>/state.json      state, bytes received, created and expiry
-//	transfers/<id>/chunks/<n>      chunk n of the stream, written atomically
+//	transfers/chunks/<sha256 hex>   the chunk store, content-addressed and
+//	                               shared by every transfer: a chunk whose
+//	                               digest is already there is never stored
+//	                               twice
+//	transfers/<id>/manifest.json    the manifest as accepted
+//	transfers/<id>/state.json       state, bytes received, created and expiry
+//	transfers/<id>/stage/           the staging directory of a finalize,
+//	                               moved into the destination whole, or
+//	                               discarded whole on a mismatch
 //
 // The stream is the manifest's files concatenated in order and cut into
 // chunks, the same on both sides, so a pull's chunks are a push's chunks.
 // A push stores what the sender uploads; a pull keeps only the manifest
 // and reads its chunks from the source files on demand.
+//
+// A push's states: confirming (the manifest needs the orchestrator's
+// confirmation, nothing is accepted), receiving, committed (verified
+// whole), finalized (landed; the record goes after seven days, the landed
+// files stay), expired.
 package transfer
 
 import (
@@ -27,7 +38,6 @@ import (
 	"path/filepath"
 	"runtime"
 	"slices"
-	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -40,9 +50,11 @@ const ChunkSize = 4 << 20
 
 // Transfer states.
 const (
-	StateReceiving = "receiving"
-	StateCommitted = "committed"
-	StateExpired   = "expired"
+	StateConfirming = "confirming"
+	StateReceiving  = "receiving"
+	StateCommitted  = "committed"
+	StateFinalized  = "finalized"
+	StateExpired    = "expired"
 )
 
 // Directions.
@@ -58,10 +70,12 @@ const (
 	CommittedTTL = 7 * 24 * time.Hour
 )
 
-// Default limits: 10 GiB per transfer, 50 MiB per file (policy.transfer).
+// Default limits: 10 GiB per transfer, 50 MiB per file, a confirmation
+// asked over 50 MiB or over any excluded file (policy.transfer).
 const (
 	DefaultMaxBytes     = 10 << 30
 	DefaultMaxFileBytes = 50 << 20
+	DefaultConfirmBytes = 50 << 20
 )
 
 // Dir is the store's directory under a data root.
@@ -75,6 +89,9 @@ type Config struct {
 	MaxFileBytes int64
 	// SensitiveExtra adds globs to the default sensitive deny list.
 	SensitiveExtra []string
+	// ConfirmBytes is the totalBytes over which a manifest opens
+	// confirming (policy.transfer.confirmBytes).
+	ConfirmBytes int64
 	// Now is the clock; time.Now when nil.
 	Now func() time.Time
 }
@@ -85,6 +102,9 @@ func (c Config) withDefaults() Config {
 	}
 	if c.MaxFileBytes <= 0 {
 		c.MaxFileBytes = DefaultMaxFileBytes
+	}
+	if c.ConfirmBytes <= 0 {
+		c.ConfirmBytes = DefaultConfirmBytes
 	}
 	if c.Now == nil {
 		c.Now = time.Now
@@ -123,11 +143,52 @@ type Record struct {
 	Manifest  Manifest `json:"manifest"`
 	// Source is the real directory a pull's paths are relative to.
 	Source string `json:"source,omitempty"`
-	// ReceivedBytes and ReceivedChunks count what a push has stored so far.
-	ReceivedBytes  int64     `json:"receivedBytes"`
-	ReceivedChunks []int     `json:"receivedChunks,omitempty"`
-	CreatedAt      time.Time `json:"createdAt"`
-	ExpiresAt      time.Time `json:"expiresAt"`
+	// ReceivedBytes and ReceivedChunks count what a push has stored so
+	// far, including the chunks that were already in the store when the
+	// manifest arrived.
+	ReceivedBytes  int64 `json:"receivedBytes"`
+	ReceivedChunks []int `json:"receivedChunks,omitempty"`
+	// ChunkDigests[n] is the digest chunk n must have: the manifest's own
+	// when it lists its chunks, else the one the first upload declared.
+	ChunkDigests []string `json:"chunkDigests,omitempty"`
+	// Staged is where a finalized push landed, as the caller spelled it.
+	Staged    string    `json:"staged,omitempty"`
+	CreatedAt time.Time `json:"createdAt"`
+	ExpiresAt time.Time `json:"expiresAt"`
+}
+
+// Status is what reeve.transfer.manifest, its confirmation and
+// reeve.transfer.status answer: the record, where the chunks go, whether
+// the manifest still needs its confirmation, the manifest paths the target
+// refused, and the chunk numbers not yet in the store.
+type Status struct {
+	*Record
+	UploadBase   string          `json:"uploadBase,omitempty"`
+	NeedsConfirm bool            `json:"needsConfirm"`
+	Excluded     []wire.Excluded `json:"excluded"`
+	Missing      []int           `json:"missing"`
+}
+
+// StatusOf is the answer for a record. Excluded is empty: a path the target
+// refuses refuses the manifest whole at the manifest call, since dropping
+// a file would move every chunk boundary after it.
+func (s *Store) StatusOf(rec *Record) *Status {
+	st := &Status{Record: rec, NeedsConfirm: rec.State == StateConfirming, Excluded: []wire.Excluded{}, Missing: s.Missing(rec)}
+	if rec.Direction == DirectionPush {
+		st.UploadBase = "/v1/transfer/" + rec.TransferID + "/chunk/"
+	}
+	return st
+}
+
+// Missing is the chunk numbers not yet in the store for a push.
+func (s *Store) Missing(rec *Record) []int {
+	out := []int{}
+	for n := range ChunkCount(rec.Manifest.TotalBytes) {
+		if !slices.Contains(rec.ReceivedChunks, n) {
+			out = append(out, n)
+		}
+	}
+	return out
 }
 
 // Summary is what a finalize placed, for the audit row and the reply.
@@ -192,9 +253,12 @@ func chunkSize(total int64, n int) int64 {
 	return min(int64(ChunkSize), last)
 }
 
-// Begin validates a manifest and opens a receiving transfer for it. Every
-// refusal (a malformed manifest, a sensitive path, a limit) comes before
-// anything is written, so a refused begin stores no byte and no directory.
+// Begin validates a manifest and opens a transfer for it: a push opens
+// confirming when the manifest names excluded files or exceeds
+// ConfirmBytes, receiving otherwise, with every chunk already in the
+// store counted as received; a pull opens committed. Every refusal (a
+// malformed manifest, a sensitive path, a limit) comes before anything is
+// written, so a refused begin stores no byte and no directory.
 func (s *Store) Begin(direction, principal string, m Manifest) (*Record, *wire.Error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
@@ -220,10 +284,25 @@ func (s *Store) begin(direction, principal string, m Manifest, source string) (*
 		TransferID: NewID(), Direction: direction, State: StateReceiving, Principal: principal,
 		Manifest: m, Source: source, CreatedAt: now, ExpiresAt: now.Add(ReceivingTTL),
 	}
+	rec.ChunkDigests = make([]string, ChunkCount(m.TotalBytes))
+	for i, c := range m.Chunks {
+		rec.ChunkDigests[i] = c.SHA256
+	}
 	if direction == DirectionPull {
 		// Nothing arrives for a pull: its bytes are read from the source
 		// on demand, so it is complete the moment it exists.
 		rec.State, rec.ExpiresAt = StateCommitted, now.Add(CommittedTTL)
+	} else {
+		if len(m.Excluded) > 0 || m.TotalBytes > s.cfg.ConfirmBytes {
+			rec.State = StateConfirming
+		}
+		// A chunk the store already holds under its digest is received:
+		// a second push of the same tree sends only what is missing.
+		for n, d := range rec.ChunkDigests {
+			if d != "" && s.stored(d, chunkSize(m.TotalBytes, n)) {
+				s.received(rec, n, d)
+			}
+		}
 	}
 	if err := s.writeRecord(rec); err != nil {
 		_ = os.RemoveAll(s.transferDir(rec.TransferID))
@@ -436,10 +515,39 @@ func globDeep(pattern, p string) bool {
 	}
 }
 
+// Confirm moves a confirming transfer to receiving once the caller sends
+// back the manifest hash the manifest call answered. Anything else is
+// refused and the transfer stays as it was.
+func (s *Store) Confirm(id, manifestHash string) (*Record, *wire.Error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	rec, e := s.Get(id)
+	if e != nil {
+		return nil, e
+	}
+	if rec.State == StateExpired {
+		return nil, expiredErr("transfer %s is expired", id)
+	}
+	if rec.State != StateConfirming {
+		return nil, transferErr("tx_state", "transfer %s is %s; only a confirming transfer is confirmed", id, rec.State)
+	}
+	want, err := normalizeHash(manifestHash)
+	if err != nil || want != rec.Manifest.ManifestHash {
+		return nil, paramErr("manifest_hash", "manifestHash is not the hash the manifest call answered (%s)", rec.Manifest.ManifestHash)
+	}
+	rec.State, rec.ExpiresAt = StateReceiving, s.Now().UTC().Add(ReceivingTTL)
+	if err := s.writeRecord(rec); err != nil {
+		return nil, internal(err)
+	}
+	return rec, nil
+}
+
 // PutChunk stores chunk n of a push from r. The body is read into a
-// temporary file while it is hashed; it is renamed into place only when its
-// digest is the declared one and its size is what the manifest says, so a
-// refused chunk leaves the previous one, or nothing, exactly as it was.
+// temporary file while it is hashed; it is renamed into the chunk store
+// under its digest only when the digest is the declared one and its size
+// is what the manifest says, so a refused chunk leaves the store exactly
+// as it was. A chunk whose digest is already in the store is not read:
+// it is reported received and nothing is stored twice.
 func (s *Store) PutChunk(id string, n int, r io.Reader, declared string) (*Record, *wire.Error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
@@ -455,29 +563,29 @@ func (s *Store) PutChunk(id string, n int, r io.Reader, declared string) (*Recor
 	if err != nil {
 		return nil, chunkErr("chunk_hash", "X-Reeve-Chunk-Sha256 is not a sha256")
 	}
-	if len(rec.Manifest.Chunks) == ChunkCount(total) && rec.Manifest.Chunks[n].SHA256 != want {
+	if rec.ChunkDigests[n] != "" && rec.ChunkDigests[n] != want {
 		return nil, chunkErr("chunk_hash", "chunk %d is not the chunk the manifest names", n)
 	}
+	if slices.Contains(rec.ReceivedChunks, n) {
+		return rec, nil
+	}
 	size := chunkSize(total, n)
-	name := s.chunkPath(id, n)
-	if st, err := os.Stat(name); err == nil {
-		got, err := fileDigest(name)
-		if err != nil {
+	name := s.chunkFile(want)
+	if s.stored(want, size) {
+		// The store holds these bytes already (PROTOCOL section 8.3).
+		s.received(rec, n, want)
+		if err := s.writeRecord(rec); err != nil {
 			return nil, internal(err)
 		}
-		if got != want {
-			return nil, chunkErr("chunk_exists", "chunk %d already exists with another digest", n)
-		}
-		if st.Size() != size {
-			return nil, chunkErr("chunk_exists", "chunk %d already exists with another size", n)
-		}
-		// The same bytes again: nothing to do (PROTOCOL section 8.3).
 		return rec, nil
 	}
 	if rec.ReceivedBytes+size > total || rec.ReceivedBytes+size > s.cfg.MaxBytes {
 		return nil, chunkErr("tx_limit", "chunk %d would push the transfer past its manifest or policy.transfer.maxBytes", n)
 	}
-	tmp, err := os.CreateTemp(filepath.Dir(name), ".chunk-*")
+	if err := os.MkdirAll(s.chunkDir(), 0o755); err != nil { //nolint:gosec // #nosec G301 -- the chunks are the user's own files in transit; the home is 0700 already.
+		return nil, internal(err)
+	}
+	tmp, err := os.CreateTemp(s.chunkDir(), ".chunk-*")
 	if err != nil {
 		return nil, internal(err)
 	}
@@ -501,17 +609,30 @@ func (s *Store) PutChunk(id string, n int, r io.Reader, declared string) (*Recor
 	if err := os.Rename(tmpName, name); err != nil {
 		return nil, internal(err)
 	}
-	rec.ReceivedBytes += size
-	rec.ReceivedChunks = append(rec.ReceivedChunks, n)
-	slices.Sort(rec.ReceivedChunks)
+	s.received(rec, n, want)
 	if err := s.writeRecord(rec); err != nil {
 		return nil, internal(err)
 	}
 	return rec, nil
 }
 
+// received notes chunk n under digest d: once, however many times it is
+// reported.
+func (s *Store) received(rec *Record, n int, d string) {
+	if !slices.Contains(rec.ReceivedChunks, n) {
+		rec.ReceivedChunks = append(rec.ReceivedChunks, n)
+		slices.Sort(rec.ReceivedChunks)
+		rec.ReceivedBytes += chunkSize(rec.Manifest.TotalBytes, n)
+	}
+	for len(rec.ChunkDigests) <= n {
+		rec.ChunkDigests = append(rec.ChunkDigests, "")
+	}
+	rec.ChunkDigests[n] = d
+}
+
 // receiving loads a transfer and checks it is still receiving, in the
-// direction the caller expects.
+// direction the caller expects. A confirming one takes nothing until it
+// is confirmed; any other state is gone for uploads.
 func (s *Store) receiving(id, direction string) (*Record, *wire.Error) {
 	rec, e := s.Get(id)
 	if e != nil {
@@ -520,15 +641,19 @@ func (s *Store) receiving(id, direction string) (*Record, *wire.Error) {
 	if rec.Direction != direction {
 		return nil, chunkErr("tx_direction", "transfer %s is a %s", id, rec.Direction)
 	}
+	if rec.State == StateConfirming {
+		return nil, transferErr("tx_state", "transfer %s is confirming; confirm the manifest first", id)
+	}
 	if rec.State != StateReceiving {
 		return nil, expiredErr("transfer %s is %s", id, rec.State)
 	}
 	return rec, nil
 }
 
-// Commit verifies a push whole: every chunk present with its size, every
-// file hashing to its sha256, and nothing past the manifest's bytes. Only
-// then is the transfer committed; a mismatch leaves it receiving.
+// Commit verifies a push whole: every chunk present under its digest with
+// its size, every file hashing to its sha256. Only then is the transfer
+// committed; any mismatch answers -32008 and discards the transfer's
+// directory whole, so nothing of it is retried or landed.
 func (s *Store) Commit(id string) (*Record, *wire.Error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
@@ -536,10 +661,18 @@ func (s *Store) Commit(id string) (*Record, *wire.Error) {
 	if e != nil {
 		return nil, e
 	}
+	return s.commit(rec)
+}
+
+// commit is Commit under the lock, for a transfer already known to be
+// receiving.
+func (s *Store) commit(rec *Record) (*Record, *wire.Error) {
 	if e := s.verifyChunks(rec); e != nil {
+		s.discard(rec.TransferID)
 		return nil, e
 	}
 	if err := s.verifyFiles(rec); err != nil {
+		s.discard(rec.TransferID)
 		return nil, transferErr("file_hash", "%v", err)
 	}
 	rec.State, rec.ExpiresAt = StateCommitted, s.Now().UTC().Add(CommittedTTL)
@@ -549,28 +682,38 @@ func (s *Store) Commit(id string) (*Record, *wire.Error) {
 	return rec, nil
 }
 
-// verifyChunks checks that every chunk file exists with the size the
-// manifest implies, and with the digest the manifest lists when it does.
+// verifyChunks checks that every chunk is in the store under the digest
+// the transfer names for it, with the size the manifest implies, and
+// hashing to that digest. A chunk that fails its digest is corrupt under
+// its own name and leaves the shared store.
 func (s *Store) verifyChunks(rec *Record) *wire.Error {
-	m := &rec.Manifest
-	for n := range ChunkCount(m.TotalBytes) {
-		name := s.chunkPath(rec.TransferID, n)
-		st, err := os.Stat(name)
-		if err != nil {
+	total := rec.Manifest.TotalBytes
+	for n := range ChunkCount(total) {
+		d := ""
+		if n < len(rec.ChunkDigests) {
+			d = rec.ChunkDigests[n]
+		}
+		if d == "" {
 			return transferErr("chunk_missing", "chunk %d has not arrived", n)
 		}
-		if st.Size() != chunkSize(m.TotalBytes, n) {
-			return transferErr("chunk_size", "chunk %d is %d bytes; the manifest says %d", n, st.Size(), chunkSize(m.TotalBytes, n))
+		name := s.chunkFile(d)
+		st, err := os.Stat(name)
+		if errors.Is(err, fs.ErrNotExist) {
+			return transferErr("chunk_missing", "chunk %d has not arrived", n)
 		}
-		if len(m.Chunks) == 0 {
-			continue
+		if err != nil {
+			return internal(err)
+		}
+		if st.Size() != chunkSize(total, n) {
+			return transferErr("chunk_size", "chunk %d is %d bytes; the manifest says %d", n, st.Size(), chunkSize(total, n))
 		}
 		got, err := fileDigest(name)
 		if err != nil {
 			return internal(err)
 		}
-		if got != m.Chunks[n].SHA256 {
-			return transferErr("chunk_hash", "chunk %d does not match its manifest digest", n)
+		if got != d {
+			_ = os.Remove(name) //nolint:errcheck // corrupt under its own name; nothing may reuse it
+			return transferErr("chunk_hash", "chunk %d in the store does not match its digest", n)
 		}
 	}
 	return nil
@@ -655,7 +798,8 @@ func (s *Store) list() ([]*Record, *wire.Error) {
 	return out, nil
 }
 
-// Discard removes a transfer whatever its state. An unknown id is an error.
+// Discard removes a transfer whatever its state: its record and its
+// staging directory. An unknown id is an error.
 func (s *Store) Discard(id string) *wire.Error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
@@ -668,7 +812,16 @@ func (s *Store) Discard(id string) *wire.Error {
 	return nil
 }
 
-// Sweep removes every expired transfer and returns their ids.
+// discard is Discard under the lock, for a transfer known to exist.
+func (s *Store) discard(id string) {
+	if err := os.RemoveAll(s.transferDir(id)); err != nil {
+		_ = err // the next sweep finishes the job
+	}
+}
+
+// Sweep removes every expired transfer, returns their ids, and then
+// drops every stored chunk no transfer names any more. The files a
+// finalized push landed stay: the inbox is not the store's.
 func (s *Store) Sweep() ([]string, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
@@ -678,15 +831,48 @@ func (s *Store) Sweep() ([]string, error) {
 	}
 	var gone []string
 	for _, r := range recs {
-		if r.State != StateExpired {
+		// Expiry is a date, not a stored state (Get answers the same way).
+		if r.State != StateExpired && !s.Now().After(r.ExpiresAt) {
 			continue
 		}
-		if err := os.RemoveAll(s.transferDir(r.TransferID)); err != nil {
-			return gone, err
-		}
+		s.discard(r.TransferID)
 		gone = append(gone, r.TransferID)
 	}
-	return gone, nil
+	return gone, s.gcChunks()
+}
+
+// gcChunks removes the chunks under transfers/chunks that no transfer
+// names. Files that are not a digest are left alone.
+func (s *Store) gcChunks() error {
+	recs, e := s.list()
+	if e != nil {
+		return e
+	}
+	keep := map[string]bool{}
+	for _, r := range recs {
+		for _, d := range r.ChunkDigests {
+			if d != "" {
+				keep[hexName(d)] = true
+			}
+		}
+	}
+	entries, err := os.ReadDir(s.chunkDir())
+	if errors.Is(err, fs.ErrNotExist) {
+		return nil
+	}
+	if err != nil {
+		return err
+	}
+	for _, ent := range entries {
+		if !ent.IsDir() && isHex64(ent.Name()) && !keep[ent.Name()] {
+			if err := os.Remove(filepath.Join(s.chunkDir(), ent.Name())); err != nil {
+				return err
+			}
+		}
+	}
+	// An empty chunk store is no directory at all.
+	_ = os.Remove(s.chunkDir()) //nolint:errcheck // fails when a chunk stays, which is fine
+	return nil
 }
 
 // fileDigest is the sha256:<hex> of a file's bytes.
@@ -713,19 +899,36 @@ func validID(id string) bool {
 
 func (s *Store) transferDir(id string) string { return filepath.Join(s.dir, id) }
 
-func (s *Store) chunkPath(id string, n int) string {
-	return filepath.Join(s.dir, id, "chunks", strconv.Itoa(n))
+// chunkDir is the content-addressed chunk store every transfer shares.
+func (s *Store) chunkDir() string { return filepath.Join(s.dir, "chunks") }
+
+// chunkFile is where a chunk with the digest d (sha256:<hex>) lives.
+func (s *Store) chunkFile(d string) string { return filepath.Join(s.chunkDir(), hexName(d)) }
+
+// stored reports whether a chunk with the digest d is in the store with
+// the given size.
+func (s *Store) stored(d string, size int64) bool {
+	st, err := os.Stat(s.chunkFile(d))
+	return err == nil && st.Size() == size
+}
+
+func hexName(d string) string { return strings.TrimPrefix(d, "sha256:") }
+
+func isHex64(s string) bool {
+	if len(s) != sha256.Size*2 {
+		return false
+	}
+	_, err := hex.DecodeString(s)
+	return err == nil
 }
 
 // writeRecord persists a record and its manifest, creating the transfer
 // directory on the first write. Both files are written atomically.
 func (s *Store) writeRecord(rec *Record) error {
 	dir := s.transferDir(rec.TransferID)
-	for _, d := range []string{dir, filepath.Join(dir, "chunks")} {
-		// #nosec G301 -- the chunks are the user's own files in transit; the home is 0700 already.
-		if err := os.MkdirAll(d, 0o755); err != nil {
-			return err
-		}
+	// #nosec G301 -- the files are the user's own in transit; the home is 0700 already.
+	if err := os.MkdirAll(dir, 0o755); err != nil {
+		return err
 	}
 	state, err := json.MarshalIndent(rec, "", "  ")
 	if err != nil {

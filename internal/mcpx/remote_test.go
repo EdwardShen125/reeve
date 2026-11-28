@@ -5,10 +5,13 @@ import (
 	"errors"
 	"os"
 	"path/filepath"
+	"runtime"
+	"strconv"
 	"strings"
 	"testing"
 	"time"
 
+	"github.com/EdwardShen125/reeve/internal/control"
 	"github.com/EdwardShen125/reeve/internal/identity"
 	"github.com/EdwardShen125/reeve/internal/mcpface"
 	"github.com/EdwardShen125/reeve/internal/rpcclient"
@@ -213,14 +216,20 @@ func TestExecOnAnotherNodeRunsThereAndEventsAndApprovalsFollow(t *testing.T) {
 func TestRemoteDaemonUnreachableIsNamed(t *testing.T) {
 	f := startFakeDaemon(t, fleetHandler)
 	b := f.backend(t)
+	// A target nothing serves: a socket that is not there on unix, a pipe
+	// that is not there on Windows.
+	unreachable, needle := "unix://"+filepath.Join(t.TempDir(), "none.sock"), "none.sock"
+	if runtime.GOOS == "windows" {
+		unreachable, needle = control.PipePrefix+"none-"+strconv.FormatInt(time.Now().UnixNano(), 10), "none-"
+	}
 	pairings, _ := identity.ReadPairings(f.home)
-	pairings[peer.NodeID] = identity.Pairing{URL: "unix://" + filepath.Join(t.TempDir(), "none.sock"), Token: "t", Name: peer.Name, PairedAt: time.Now().UTC()}
+	pairings[peer.NodeID] = identity.Pairing{URL: unreachable, Token: "t", Name: peer.Name, PairedAt: time.Now().UTC()}
 	if err := identity.WritePairings(f.home, pairings); err != nil {
 		t.Fatal(err)
 	}
 	_, err := b.Exec(context.Background(), owner, mcpface.ExecRequest{Target: "mac-studio", Cmd: "go version"})
 	var we *wire.Error
-	if !errors.As(err, &we) || we.Code != wire.CodeTargetUnavailable || !strings.Contains(err.Error(), "reeve serve") || !strings.Contains(err.Error(), "none.sock") {
+	if !errors.As(err, &we) || we.Code != wire.CodeTargetUnavailable || !strings.Contains(err.Error(), "reeve serve") || !strings.Contains(err.Error(), needle) {
 		t.Fatalf("unreachable remote: %v", err)
 	}
 }

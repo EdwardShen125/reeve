@@ -16,13 +16,6 @@ import (
 	"golang.org/x/sys/windows"
 )
 
-// PipePrefix names the control pipe after the user and the data root it
-// serves: \\.\pipe\reeve-<sid>-<tag>, the tag being eight hex characters
-// of the normalized root's sha256. One daemon per user per data root, as
-// on Unix where every root has its own socket, so --home means the same
-// thing on every platform and two roots never collide on the pipe.
-const PipePrefix = `\\.\pipe\reeve-`
-
 func path(home string) string {
 	return PipePrefix + userSID() + "-" + homeTag(home)
 }

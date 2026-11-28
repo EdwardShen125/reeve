@@ -8,6 +8,7 @@ import (
 	"net/url"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"testing"
 	"time"
@@ -99,14 +100,14 @@ func TestPullReadsOnDemand(t *testing.T) {
 	writeFile(t, root, "out/one.bin", strings.Repeat("x", ChunkSize), 0o644)
 	writeFile(t, root, "out/two.txt", "hello", 0o640)
 	writeFile(t, root, "secret.key", "k", 0o600)
-	rec, e := s.BeginPull("local", root, []string{"out/one.bin", "out/two.txt"})
+	rec, e := s.BeginPull("local", root, []string{"out/one.bin", "out/two.txt"}, nil)
 	if e != nil {
 		t.Fatal(e)
 	}
 	if rec.State != StateCommitted || rec.Direction != DirectionPull || rec.Source != root || len(rec.Manifest.Files) != 2 {
 		t.Fatalf("record %+v", rec)
 	}
-	if _, e := s.BeginPull("local", root, []string{"secret.key"}); e == nil || e.Data.Rule != "transfer.sensitive" {
+	if _, e := s.BeginPull("local", root, []string{"secret.key"}, nil); e == nil || e.Data.Rule != "transfer.sensitive" {
 		t.Fatalf("a pull of a key was not refused: %v", e)
 	}
 	// Nothing but the manifest is stored: no chunks.
@@ -127,7 +128,8 @@ func TestPullReadsOnDemand(t *testing.T) {
 		t.Fatal(e)
 	}
 	buf := make([]byte, 16)
-	if _, err := io.ReadFull(r, buf); err != nil || !strings.HasPrefix(string(buf), "xxxx") || f.Mode != 0o644 {
+	// Windows keeps no mode bits: the store records 0 there by design.
+	if _, err := io.ReadFull(r, buf); err != nil || !strings.HasPrefix(string(buf), "xxxx") || (runtime.GOOS != "windows" && f.Mode != 0o644) {
 		t.Fatalf("file: %v %q %o", err, buf, f.Mode)
 	}
 	_ = r.Close()
@@ -208,18 +210,24 @@ func TestSignedURLs(t *testing.T) {
 		t.Fatal("a signature verified under another key")
 	}
 	// The URL carries the subject in its query and the signature covers it.
-	u := SignedURL(key, "/v1/transfers/t-abc/file", "t-abc", subject, now, url.Values{"path": []string{subject}})
+	u := SignedURL(key, "/v1/transfer/t-abc/file", "t-abc", SubjectFile(subject), now, url.Values{"path": []string{subject}})
 	parsed, err := url.Parse(u)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if q := parsed.Query(); q.Get("path") != subject || q.Get("exp") != "1800000600" || q.Get("sig") != sig {
+	if q := parsed.Query(); q.Get("path") != subject || q.Get("exp") != "1800000600" || q.Get("sig") != Sign(key, "t-abc", SubjectFile(subject), exp) {
 		t.Fatalf("%s", u)
 	}
 	// A chunk's signature follows the protocol's {tx}|{n}|{exp} shape with
 	// the subject chunk/<n>.
-	if Sign(key, "t", SubjectChunk+"3", 7) != Sign(key, "t", "chunk/3", 7) {
+	if SubjectChunk(3) != "3" || Sign(key, "t", SubjectChunk(3), 7) != Sign(key, "t", "3", 7) {
 		t.Fatal("chunk subject")
+	}
+	if SubjectFile("out/two.txt") != "file:out/two.txt" || SubjectBundle != "bundle.tar" {
+		t.Fatal("file or bundle subject")
+	}
+	if Verify(key, "t-abc", subject, exp, sig, now.Add(URLTTL+time.Second)) != ErrURLExpired {
+		t.Fatal("a stale url does not answer url_expired")
 	}
 }
 
