@@ -97,15 +97,39 @@ type Options struct {
 	// nil opens the one under Home, when there is one; a daemon with
 	// neither holds the file's profiles only.
 	Profiles *ProfileStore
+	// UpgradeKey is the release key a self-update verifies the manifest
+	// under (PROTOCOL section 8.9); empty falls back to the one pinned in
+	// the build (upgrade.ReleaseKey), and with neither no upgrade is
+	// prepared. UpgradeClient is the HTTP client the release is fetched
+	// with; nil is the library's default under its redirect policy.
+	UpgradeKey    string
+	UpgradeClient *http.Client
+	// UpgradeBinary is the file a self-update replaces: os.Executable()'s
+	// real path when empty. UpgradeListen is the network listen address
+	// the daemon was given, passed on to the new process so it takes the
+	// same address; empty when the address came from the config, which the
+	// new process reads again. UpgradeSpawn starts the new process; nil
+	// is the detached start (upgrade_unix.go, upgrade_windows.go).
+	UpgradeBinary string
+	UpgradeListen string
+	UpgradeSpawn  func(Spawn) error
+	// Stop is closed when the daemon asks to be stopped (RequestStop):
+	// serve selects on it beside its context, and the restart of a
+	// self-update goes through it. nil is never closed.
+	Stop chan struct{}
 }
 
 // Server serves one node.
 type Server struct {
 	opt  Options
 	card atomic.Pointer[wire.Card]
-	log  *slog.Logger
-	mux  *http.ServeMux
-	runs runs
+	// upgrading is set while an upgrade job runs on this node (8.9): the
+	// restart handoff is the one path that leaves it set, since the daemon
+	// stops; every other end clears it in finishUpgrade.
+	upgrading atomic.Bool
+	log       *slog.Logger
+	mux       *http.ServeMux
+	runs      runs
 	// mcpHandler serves the MCP face (PROTOCOL section 12) stateless on
 	// POST /v1/rpc for the requests that carry the Mcp-Method header.
 	mcpHandler http.Handler
@@ -120,6 +144,8 @@ type Server struct {
 	peerCachedSrc atomic.Pointer[wire.Card]
 	// notes holds the keys of the conditions logged once (noteOnce).
 	notes sync.Map
+	// stopOnce makes RequestStop close opt.Stop exactly once.
+	stopOnce sync.Once
 	// idem is the registry of the Idempotency-Keys whose request is in
 	// flight (PROTOCOL section 4); see beginIdempotency.
 	idem idemRegistry
@@ -166,6 +192,9 @@ func New(opt Options) *Server {
 		// setup.prepare and agent.login are jobs over the store (PROTOCOL
 		// section 8.7); doctor needs none and is always answered.
 		opt.Methods = withMethods(opt.Methods, methodSetupPrepare, methodAgentLogin)
+		// The self-update methods go with the store too (PROTOCOL
+		// section 8.9): prepare keeps a plan, run a job.
+		opt.Methods = withMethods(opt.Methods, upgradeMethods...)
 		// Delegate is answered by an agent; with none registered there is
 		// nothing to hand a task to, and hello does not offer it. A profile
 		// is applied to an agent the same way, so the profile methods go
@@ -532,6 +561,11 @@ func (s *Server) handleRPC(w http.ResponseWriter, r *http.Request) {
 			// gate inside; doctor needs no store, the other two answer
 			// method_not_found themselves without one.
 			result, rpcErr = s.handleAssistMethod(r.Context(), req, principal)
+		} else if isUpgradeMethod(req.Method) {
+			// upgrade.prepare, run and rollback (PROTOCOL section 8.9)
+			// gate inside: the exec surface for the first two, the owner
+			// on the control endpoint for rollback.
+			result, rpcErr = s.handleUpgradeMethod(r.Context(), req, principal)
 		} else if s.opt.Jobs != nil {
 			result, rpcErr = s.handleJobMethod(r.Context(), req, principal)
 		} else {
@@ -550,6 +584,20 @@ func (s *Server) handleRPC(w http.ResponseWriter, r *http.Request) {
 	s.log.Info("rpc", "method", req.Method, "principal", principal.Subject)
 	s.writeResponse(w, http.StatusOK, &wire.Response{ID: req.ID, Result: result})
 }
+
+// RequestStop asks the daemon's runner to stop it: Options.Stop is closed
+// once, and never when none was given. A self-update's restart goes
+// through it (upgrade.go), as a rollback over RPC does.
+func (s *Server) RequestStop() {
+	if s.opt.Stop == nil {
+		return
+	}
+	s.stopOnce.Do(func() { close(s.opt.Stop) })
+}
+
+// Stopped is Options.Stop: closed once RequestStop was called. Nil, and
+// so never ready, without one.
+func (s *Server) Stopped() <-chan struct{} { return s.opt.Stop }
 
 // withMethods adds methods to a list once.
 func withMethods(methods []string, add ...string) []string {

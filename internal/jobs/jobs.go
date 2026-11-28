@@ -19,6 +19,7 @@ import (
 	"path/filepath"
 	"slices"
 	"sort"
+	"strings"
 	"time"
 
 	bolt "go.etcd.io/bbolt"
@@ -68,12 +69,37 @@ type Store struct {
 // Open opens (creating if needed) <home>/state.db with owner-only mode and
 // fails every job the previous daemon left non-terminal (see Reconcile).
 func Open(home string) (*Store, error) {
+	return openStore(home, "", lockTimeout)
+}
+
+// OpenHandoff is Open for the daemon an upgrade job started (PROTOCOL
+// section 8.9): the job keep is left exactly as the previous daemon wrote
+// it, working in its restarting phase, since this process is the one that
+// completes it or rolls it back; every other non-terminal job is failed
+// as before. The file lock is waited for longer than Open's, since the
+// previous daemon may still be shutting down when this one starts.
+func OpenHandoff(home, keep string) (*Store, error) {
+	if keep == "" {
+		return nil, errors.New("jobs: OpenHandoff names no job to keep")
+	}
+	return openStore(home, keep, handoffLockTimeout)
+}
+
+// The lock waits: Open's for a daemon that found the file still held by a
+// process on its way out; the handoff's for the previous daemon's whole
+// shutdown, listeners first.
+const (
+	lockTimeout        = 2 * time.Second
+	handoffLockTimeout = 30 * time.Second
+)
+
+func openStore(home, keep string, lockWait time.Duration) (*Store, error) {
 	// #nosec G302 -- a directory needs the owner's exec bit; 0700 keeps others out.
 	if err := os.MkdirAll(home, 0o700); err != nil {
 		return nil, fmt.Errorf("jobs: %w", err)
 	}
 	// #nosec G304 -- the path is the user's own reeve data root: state.db.
-	db, err := bolt.Open(filepath.Join(home, "state.db"), 0o600, &bolt.Options{Timeout: 2 * time.Second})
+	db, err := bolt.Open(filepath.Join(home, "state.db"), 0o600, &bolt.Options{Timeout: lockWait})
 	if err != nil {
 		return nil, fmt.Errorf("jobs: %w", err)
 	}
@@ -90,8 +116,9 @@ func Open(home string) (*Store, error) {
 		return nil, fmt.Errorf("jobs: %w", err)
 	}
 	s := &Store{db: db, home: home, now: time.Now}
-	// Whatever the last daemon left running is not running any more.
-	if err := s.Reconcile("daemon restarted"); err != nil {
+	// Whatever the last daemon left running is not running any more, but
+	// for the one job this daemon was started to finish.
+	if err := s.ReconcileExcept(keep, "daemon restarted"); err != nil {
 		_ = db.Close()
 		return nil, fmt.Errorf("jobs: %w", err)
 	}
@@ -118,6 +145,23 @@ func (s *Store) Plan(id string) (StoredPlan, bool, error) {
 
 // PutJob inserts or replaces a job.
 func (s *Store) PutJob(j wire.Job) error { return s.put(bucketJobs, []byte(j.JobID), j) }
+
+// Plans lists every stored plan, sorted by id.
+func (s *Store) Plans() ([]StoredPlan, error) {
+	var out []StoredPlan
+	err := s.db.View(func(tx *bolt.Tx) error {
+		return tx.Bucket(bucketPlans).ForEach(func(k, _ []byte) error {
+			var p StoredPlan
+			if err := loadForUpdate(tx, bucketPlans, k, &p); err != nil {
+				return err
+			}
+			out = append(out, p)
+			return nil
+		})
+	})
+	slices.SortFunc(out, func(a, b StoredPlan) int { return strings.Compare(a.Plan.PlanID, b.Plan.PlanID) })
+	return out, err
+}
 
 // UpdateJob applies mutate to the stored job in one transaction and writes
 // it back. Every change to an existing job goes through here: a caller that
@@ -257,6 +301,14 @@ type ResolvedPayload struct {
 // touched, so a second pass changes nothing. Open runs it with the reason
 // "daemon restarted". One transaction: it all lands or none of it does.
 func (s *Store) Reconcile(reason string) error {
+	return s.ReconcileExcept("", reason)
+}
+
+// ReconcileExcept is Reconcile leaving the job keep as it is: the daemon an
+// upgrade started keeps the upgrade job it was started for (OpenHandoff),
+// since it is the process that ends that job. Any other value, or "", keeps
+// nothing.
+func (s *Store) ReconcileExcept(keep, reason string) error {
 	return s.db.Update(func(tx *bolt.Tx) error {
 		now := s.now().UTC()
 		jobs := tx.Bucket(bucketJobs)
@@ -268,6 +320,9 @@ func (s *Store) Reconcile(reason string) error {
 			return err
 		}
 		for _, id := range ids {
+			if id == keep {
+				continue
+			}
 			var j wire.Job
 			if err := loadForUpdate(tx, bucketJobs, []byte(id), &j); err != nil {
 				return err

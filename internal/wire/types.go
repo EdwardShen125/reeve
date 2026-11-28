@@ -402,12 +402,68 @@ type Plan struct {
 	// agent the installer sets up, which the daemon re-probes once the job
 	// ends. Nil on every other plan.
 	Setup *SetupPlan `json:"setup,omitempty"`
+	// Upgrade is a self-update (section 8.9): the release the daemon
+	// would move to, with everything the run needs, so the hash covers
+	// it. Nil on every other plan.
+	Upgrade *UpgradePlan `json:"upgrade,omitempty"`
 }
 
 // SetupPlan is the install an exec plan carries beyond its command: the
 // agent, as a delegate plan spells it.
 type SetupPlan struct {
 	Agent string `json:"agent"`
+}
+
+// UpgradePlan is a self-update (PROTOCOL section 8.9): the version the
+// new binary prints, the asset for this OS and architecture, the hash of
+// the signed manifest it was taken from (sha256:<hex> of the exact
+// bytes), and the binary the asset replaces, as its real path. The
+// signature itself is not carried: the manifest is fetched and verified
+// again under the pinned key at run, and must hash to ManifestHash.
+type UpgradePlan struct {
+	Version      string       `json:"version"`
+	Asset        ReleaseAsset `json:"asset"`
+	ManifestHash string       `json:"manifestHash"`
+	Binary       string       `json:"binary"`
+}
+
+// ReleaseAsset is one archive of a release (the manifest's entry for one
+// os/arch): its name, where it is downloaded from, the sha256 of the
+// archive as 64 hex digits and its size in bytes.
+type ReleaseAsset struct {
+	OS     string `json:"os"`
+	Arch   string `json:"arch"`
+	Name   string `json:"name"`
+	URL    string `json:"url"`
+	SHA256 string `json:"sha256"`
+	Size   int64  `json:"size"`
+}
+
+// UpgradePrepareParams is reeve.upgrade.prepare's (PROTOCOL section 8.9):
+// the node, which must be this one, and the version wanted; empty takes
+// whatever the manifest publishes, the latest.
+type UpgradePrepareParams struct {
+	Target  string `json:"target,omitempty"`
+	Version string `json:"version,omitempty"`
+}
+
+// UpgradeRunParams is reeve.upgrade.run's: the plan prepared already.
+type UpgradeRunParams struct {
+	PlanID string `json:"planId"`
+}
+
+// UpgradeRollbackParams is reeve.upgrade.rollback's: the node, this one.
+type UpgradeRollbackParams struct {
+	Target string `json:"target,omitempty"`
+}
+
+// UpgradeRollbackResult is what rollback answers: the binary put back,
+// where the previous one had been kept, and that the daemon is restarting
+// as it (the answer goes out first).
+type UpgradeRollbackResult struct {
+	Binary     string `json:"binary"`
+	Previous   string `json:"previous"`
+	Restarting bool   `json:"restarting"`
 }
 
 // AuthRequiredPayload is the payload of auth.required (PROTOCOL section

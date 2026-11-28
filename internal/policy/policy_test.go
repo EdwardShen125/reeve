@@ -114,16 +114,70 @@ func TestAKnownPrincipalWithoutASurfaceIsStoppedAtTheSurfaceGate(t *testing.T) {
 }
 
 // SurfaceFor names the surface an operation needs: exec and delegate are
-// their own; a transfer needs transfer; anything else needs none.
+// their own, and an upgrade is the exec surface's (section 8.9); a
+// transfer needs transfer; anything else needs none.
 func TestSurfaceForNamesTheSurfaceAnOperationNeeds(t *testing.T) {
 	for op, want := range map[string]string{
 		"exec": "exec", "delegate": "delegate", "transfer.push": "transfer", "transfer.pull": "transfer",
-		"setup": "", "agent.configure": "", "": "", "shell": "",
+		"upgrade": "exec", "setup": "", "agent.configure": "", "": "", "shell": "",
 	} {
 		if got := SurfaceFor(op); got != want {
 			t.Errorf("SurfaceFor(%q) = %q, want %q", op, got, want)
 		}
 	}
+}
+
+func upgradePlan() wire.Plan {
+	return wire.Plan{Op: wire.OpUpgrade, Target: "win11-pro", Upgrade: &wire.UpgradePlan{
+		Version: "1.2.3", ManifestHash: "sha256:9f2c", Binary: "/Users/me/reeve/bin/reeve",
+		Asset: wire.ReleaseAsset{OS: "darwin", Arch: "arm64", Name: "reeve_1.2.3_darwin_arm64.tar.gz", URL: "https://example.invalid/reeve_1.2.3_darwin_arm64.tar.gz", SHA256: strings.Repeat("ab", 32), Size: 15000003},
+	}, TimeoutSec: 900}
+}
+
+// An upgrade plan is the exec surface's (section 8.9): the owner and a
+// paired principal granted exec pass gates 1 and 2, one granted delegate
+// only does not; and the policy decides nothing of it but the download:
+// egress deny denies by egress, ask adds the egress kind, allow asks for
+// nothing. The upgrade approval is never the policy's to set (the daemon
+// adds it), and execApproval never changes that: under never the plan
+// is not refused for the lack of an allow-list match, unlike a command.
+func TestAnUpgradePlanNeedsTheExecSurfaceAndOnlyTheEgressRule(t *testing.T) {
+	r := rules()
+	e := New(r)
+	mustAllow(t, e.Evaluate(owner, upgradePlan()))
+	d := e.Evaluate(paired, upgradePlan())
+	mustAllow(t, d)
+	if !d.NeedsApproval || !slices.Equal(d.ApprovalKinds, []string{KindEgress}) || d.TimeoutSec != 900 {
+		t.Fatalf("under egress ask: %+v", d)
+	}
+	none := paired
+	none.Surfaces = []string{"delegate"}
+	mustDeny(t, e.Evaluate(none, upgradePlan()), "surface.exec")
+	mustDeny(t, e.Evaluate(known, upgradePlan()), "surface.exec")
+	mustDeny(t, e.Evaluate(wire.Principal{}, upgradePlan()), "pairing")
+
+	r.Egress = "allow"
+	if d := New(r).Evaluate(owner, upgradePlan()); !d.Allowed || d.NeedsApproval || len(d.ApprovalKinds) != 0 {
+		t.Fatalf("under egress allow: %+v", d)
+	}
+	r.Egress = "deny"
+	mustDeny(t, New(r).Evaluate(owner, upgradePlan()), "egress")
+
+	// execApproval never, with no command in the allow list: a command
+	// is refused, an upgrade is not.
+	r = rules()
+	r.ExecApproval = "never"
+	e = New(r)
+	mustAllow(t, e.Evaluate(owner, upgradePlan()))
+	mustDeny(t, e.Evaluate(owner, execPlan("rm -rf /", "home://src")), "commands.allow")
+
+	// No release in the plan, or a timeout over the cap: refused.
+	bare := upgradePlan()
+	bare.Upgrade = nil
+	mustDeny(t, e.Evaluate(owner, bare), "surface")
+	long := upgradePlan()
+	long.TimeoutSec = 7200
+	mustDeny(t, e.Evaluate(owner, long), "durations.maxSec")
 }
 
 // Gate 2: an operation the surface does not offer is denied by name, even

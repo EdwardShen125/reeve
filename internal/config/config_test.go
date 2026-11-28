@@ -92,6 +92,40 @@ func TestLoadKeepsDefaultsForUnsetFields(t *testing.T) {
 	}
 }
 
+// upgrade.manifestURL defaults to the project's latest release, is read
+// from the file when set (https anywhere, http on loopback only, no
+// credentials), and a value the fetch would refuse is refused here, by
+// the key's name.
+func TestUpgradeManifestURLDefaultsAndIsValidated(t *testing.T) {
+	if c, err := Load(write(t, "")); err != nil || c.Upgrade.ManifestURL != DefaultManifestURL {
+		t.Fatalf("default manifest url: %+v %v", c.Upgrade, err)
+	}
+	path := write(t, "upgrade:\n  manifestURL: http://127.0.0.1:8/release/manifest.json\n")
+	c, err := Load(path)
+	if err != nil || c.Upgrade.ManifestURL != "http://127.0.0.1:8/release/manifest.json" {
+		t.Fatalf("manifest url from file: %+v %v", c.Upgrade, err)
+	}
+	for bad, want := range map[string]string{
+		"upgrade:\n  manifestURL: http://releases.internal/manifest.json\n":          "loopback",
+		"upgrade:\n  manifestURL: ftp://releases.internal/manifest.json\n":           "scheme",
+		"upgrade:\n  manifestURL: https://user:pw@releases.internal/manifest.json\n": "credentials",
+		"upgrade:\n  manifestURL: https:///manifest.json\n":                          "host",
+	} {
+		if _, err := Load(write(t, bad)); err == nil || !strings.HasPrefix(err.Error(), "config: upgrade.") || !strings.Contains(err.Error(), want) {
+			t.Errorf("%q: %v, want a config: upgrade. error naming %q", bad, err, want)
+		}
+	}
+	// An unknown key under upgrade is refused like any other.
+	if _, err := Load(write(t, "upgrade:\n  url: x\n")); err == nil || !strings.Contains(err.Error(), "field url not found in type config.Upgrade") {
+		t.Errorf("unknown key under upgrade: %v", err)
+	}
+	// A Config built by hand with no url gets the default, not a refusal.
+	c = &Config{Listen: "127.0.0.1:4747", Network: Network{TLS: TLSAuto}, Identity: Identity{Tailscale: TailscaleAuto}, Policy: Default().Policy}
+	if err := c.defaultsAndValidate(); err != nil || c.Upgrade.ManifestURL != DefaultManifestURL {
+		t.Fatalf("hand-built config: %+v %v", c.Upgrade, err)
+	}
+}
+
 // LoadFrom reads the file under a data root the caller names, so a --home
 // flag needs no environment mutation.
 func TestLoadFromUsesTheGivenHome(t *testing.T) {

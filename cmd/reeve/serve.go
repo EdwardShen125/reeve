@@ -51,6 +51,14 @@ func newServeCmd() *cobra.Command {
 		Short: "Run the node daemon on this machine",
 		RunE: func(cmd *cobra.Command, _ []string) error {
 			log := logger(logLevel)
+			// A daemon a self-update started (PROTOCOL section 8.9) is told
+			// so by its environment, which is cleared here so nothing this
+			// process starts inherits it: it keeps the upgrade job open,
+			// and completes it or rolls back once it serves.
+			handoff, handed := daemon.HandoffFromEnv()
+			if handed {
+				log.Info("upgrade", "handoff", handoff.String(), "failed", handoff.Failed)
+			}
 			cfg, root, err := loadConfig(home)
 			if err != nil {
 				return err
@@ -101,8 +109,16 @@ func newServeCmd() *cobra.Command {
 				resolver = append(resolver, ts)
 			}
 			// Plans, jobs, events and approvals in one file; every policy
-			// decision and approval outcome in the hash chain.
-			store, err := jobs.Open(root)
+			// decision and approval outcome in the hash chain. The daemon
+			// an upgrade started keeps that job as the previous daemon
+			// left it, in its restarting phase, since it is the one to end
+			// it; the previous daemon may still be closing the file.
+			var store *jobs.Store
+			if handed {
+				store, err = jobs.OpenHandoff(root, handoff.JobID)
+			} else {
+				store, err = jobs.Open(root)
+			}
 			if err != nil {
 				return err
 			}
@@ -112,18 +128,27 @@ func newServeCmd() *cobra.Command {
 				return err
 			}
 			defer func() { _ = aud.Close() }()
+			// Stop is the daemon's own way out: a self-update's restart, or a
+			// rollback over RPC, closes it and serve shuts down as it does
+			// on a signal, so the new process takes the listeners.
+			stop := make(chan struct{})
 			s := daemon.New(daemon.Options{
 				Config: cfg, Key: key, Card: c, Probe: probeNow, Fleet: peers, Agents: reg,
 				Version: version, Methods: methods, Capabilities: capabilities, Log: log,
 				Home: root, Jobs: store, Policy: policy.New(policyRules(cfg.Policy)), Audit: aud,
 				Secrets: secretsStore, Profiles: profilesStore,
-				Resolver: resolver,
+				Resolver: resolver, Stop: stop,
+				// The self-update replaces this binary and passes the
+				// listen flag on to the new process (PROTOCOL 8.9).
+				UpgradeListen: listen,
 			})
 			// The control endpoint is the owner's path (DESIGN FR6): the CLI
 			// and the approval bridge reach the daemon here, never over TCP,
 			// where every caller is a stranger until pairing lands. A
 			// connection from another uid is closed before it says anything.
-			cln, err := control.Listen(root)
+			// The daemon an upgrade started waits for the previous one to
+			// let go of the socket.
+			cln, err := listenControl(root, handed, log)
 			if err != nil {
 				return err
 			}
@@ -135,7 +160,9 @@ func newServeCmd() *cobra.Command {
 			}
 			// The network listener: plaintext on loopback and on a trusted
 			// network, TLS with the node's own certificate otherwise (M2.6).
-			ln, err := openListener(cfg, root, key)
+			// A daemon an upgrade started waits for the address the
+			// previous one is still listening on.
+			ln, err := listenNetwork(cfg, root, key, handed, log)
 			if err != nil {
 				_ = cln.Close()
 				return err
@@ -158,6 +185,19 @@ func newServeCmd() *cobra.Command {
 			}
 			go func() { _ = s.Run(cmd.Context()) }()
 			go peers.Run(cmd.Context(), daemon.DefaultRefreshInterval)
+			if handed {
+				// The self-check once the endpoints are up: hello over
+				// this daemon's own control socket must answer the version
+				// the plan named; then the job is completed, or the
+				// previous binary is put back and this daemon stops.
+				go func() {
+					ctx, cancel := context.WithTimeout(context.Background(), daemon.HandoffTimeout)
+					defer cancel()
+					if err := s.CompleteHandoff(ctx, handoff); err != nil {
+						log.Error("upgrade", "handoff", handoff.String(), "err", err.Error())
+					}
+				}()
+			}
 			// Expired transfers go on a cadence too, not only when a
 			// begin happens to run (PROTOCOL 8.3: an hour receiving,
 			// seven days committed).
@@ -182,6 +222,8 @@ func newServeCmd() *cobra.Command {
 			case err := <-errCh:
 				return err
 			case <-cmd.Context().Done():
+			case <-stop:
+				log.Info("stopping: the daemon asked for it (a self-update's restart)")
 			}
 			ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 			defer cancel()
@@ -194,6 +236,37 @@ func newServeCmd() *cobra.Command {
 	cmd.Flags().StringVar(&listen, "listen", "", "listen address (default from reeve.yaml, 127.0.0.1:4747)")
 	cmd.Flags().StringVar(&logLevel, "log-level", "info", "debug | info | warn | error")
 	return cmd
+}
+
+// listenControl opens the control endpoint; a daemon a self-update started
+// retries while the previous daemon still answers on the socket (it is
+// on its way out), for up to daemon.HandoffTimeout.
+func listenControl(root string, handed bool, log *slog.Logger) (net.Listener, error) {
+	deadline := time.Now().Add(daemon.HandoffTimeout)
+	for {
+		cln, err := control.Listen(root)
+		if err == nil || !handed || !errors.Is(err, control.ErrRunning) || time.Now().After(deadline) {
+			return cln, err
+		}
+		log.Info("control endpoint still held by the previous daemon; waiting")
+		time.Sleep(100 * time.Millisecond)
+	}
+}
+
+// listenNetwork binds the network listener; a daemon a self-update started
+// retries while the address is still in use by the previous daemon, for up
+// to daemon.HandoffTimeout. listenAllowed is applied on every attempt, by
+// openListener.
+func listenNetwork(cfg *config.Config, root string, key ed25519.PrivateKey, handed bool, log *slog.Logger) (*listener, error) {
+	deadline := time.Now().Add(daemon.HandoffTimeout)
+	for {
+		ln, err := openListener(cfg, root, key)
+		if err == nil || !handed || !daemon.AddrInUse(err) || time.Now().After(deadline) {
+			return ln, err
+		}
+		log.Info("listen address still in use by the previous daemon; waiting", "listen", cfg.Listen)
+		time.Sleep(100 * time.Millisecond)
+	}
 }
 
 // listenAllowed refuses a listener that is not loopback while the network

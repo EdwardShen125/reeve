@@ -61,16 +61,18 @@ func (s *Server) handleMCP(w http.ResponseWriter, r *http.Request) {
 type mcpBackend struct{ s *Server }
 
 var (
-	_ mcpface.Backend           = mcpBackend{}
-	_ mcpface.TransferBackend   = mcpBackend{}
-	_ mcpface.ResourcesBackend  = mcpBackend{}
-	_ mcpface.DelegateBackend   = mcpBackend{}
-	_ mcpface.ProfileSetBackend = mcpBackend{}
-	_ mcpface.ConfigureBackend  = mcpBackend{}
-	_ mcpface.DoctorBackend     = mcpBackend{}
-	_ mcpface.SetupBackend      = mcpBackend{}
-	_ mcpface.PlanRunner        = mcpBackend{}
-	_ mcpface.LoginBackend      = mcpBackend{}
+	_ mcpface.Backend                = mcpBackend{}
+	_ mcpface.TransferBackend        = mcpBackend{}
+	_ mcpface.ResourcesBackend       = mcpBackend{}
+	_ mcpface.DelegateBackend        = mcpBackend{}
+	_ mcpface.ProfileSetBackend      = mcpBackend{}
+	_ mcpface.ConfigureBackend       = mcpBackend{}
+	_ mcpface.DoctorBackend          = mcpBackend{}
+	_ mcpface.SetupBackend           = mcpBackend{}
+	_ mcpface.PlanRunner             = mcpBackend{}
+	_ mcpface.LoginBackend           = mcpBackend{}
+	_ mcpface.UpgradeBackend         = mcpBackend{}
+	_ mcpface.UpgradeRollbackBackend = mcpBackend{}
 )
 
 // call runs one of the daemon's own job methods for the principal, exactly
@@ -273,6 +275,68 @@ func (b mcpBackend) AgentLogin(ctx context.Context, p wire.Principal, target, ag
 		return nil, b.s.internal(fmt.Errorf("agent.login answered %T", res))
 	}
 	return &job, nil
+}
+
+// UpgradePrepare is the upgrade tool's first half (PROTOCOL section 8.9):
+// the self-update plan, through the upgrade methods' own gate.
+func (b mcpBackend) UpgradePrepare(ctx context.Context, p wire.Principal, target, version string) (*wire.Plan, error) {
+	res, werr := b.upgrade(ctx, p, methodUpgradePrepare, wire.UpgradePrepareParams{Target: target, Version: version})
+	if werr != nil {
+		return nil, werr
+	}
+	plan, ok := res.(wire.Plan)
+	if !ok {
+		return nil, b.s.internal(fmt.Errorf("upgrade.prepare answered %T", res))
+	}
+	return &plan, nil
+}
+
+// UpgradeRun is the upgrade tool's second half: reeve.upgrade.run of the
+// plan, awaited as Exec awaits its own: an upgrade always needs the
+// approval, so the job is read until it is auth-required with its request,
+// or terminal.
+func (b mcpBackend) UpgradeRun(ctx context.Context, p wire.Principal, _ string, plan wire.Plan) (mcpface.ExecResult, error) {
+	res, werr := b.upgrade(ctx, p, methodUpgradeRun, wire.UpgradeRunParams{PlanID: plan.PlanID})
+	if werr != nil {
+		return mcpface.ExecResult{}, werr
+	}
+	job, ok := res.(wire.Job)
+	if !ok {
+		return mcpface.ExecResult{}, b.s.internal(fmt.Errorf("upgrade.run answered %T", res))
+	}
+	if !plan.NeedsApproval {
+		return mcpface.ExecResult{Job: &job}, nil
+	}
+	job = b.awaitPause(ctx, job.JobID)
+	req := b.pendingRequest(job.JobID)
+	if req == nil {
+		return mcpface.ExecResult{Job: &job}, nil
+	}
+	return mcpface.ExecResult{Job: &job, Approval: req}, nil
+}
+
+// UpgradeRollback is the upgrade_rollback tool's half: reeve.upgrade.rollback,
+// which the handler gates to the owner on the control endpoint.
+func (b mcpBackend) UpgradeRollback(ctx context.Context, p wire.Principal, target string) (*wire.UpgradeRollbackResult, error) {
+	res, werr := b.upgrade(ctx, p, methodUpgradeRollback, wire.UpgradeRollbackParams{Target: target})
+	if werr != nil {
+		return nil, werr
+	}
+	r, ok := res.(wire.UpgradeRollbackResult)
+	if !ok {
+		return nil, b.s.internal(fmt.Errorf("upgrade.rollback answered %T", res))
+	}
+	return &r, nil
+}
+
+// upgrade is the upgrade tools' path: the RPC handler for the caller,
+// through the dispatcher's own gate.
+func (b mcpBackend) upgrade(ctx context.Context, p wire.Principal, method string, params any) (any, *wire.Error) {
+	raw, err := json.Marshal(params)
+	if err != nil {
+		return nil, b.s.internal(err)
+	}
+	return b.s.handleUpgradeMethod(ctx, &wire.Request{Method: method, Params: raw}, p)
 }
 
 // Fetch is the fetch tool (PROTOCOL section 12): reeve.transfer.fetch for

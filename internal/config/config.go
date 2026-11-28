@@ -26,6 +26,7 @@ import (
 	"io"
 	"io/fs"
 	"maps"
+	"net"
 	"net/url"
 	"os"
 	"path/filepath"
@@ -81,7 +82,24 @@ type Config struct {
 	Owner         Owner              `yaml:"owner"`
 	Policy        Policy             `yaml:"policy"`
 	AgentProfiles map[string]Profile `yaml:"agent_profiles"`
+	// Upgrade is where a self-update looks for a release (PROTOCOL
+	// section 8.9).
+	Upgrade Upgrade `yaml:"upgrade"`
 }
+
+// Upgrade is the self-update channel (PROTOCOL section 8.9): the manifest
+// a `reeve upgrade` resolves. The signature is verified under the key
+// pinned in the binary, so the url needs no trust of its own beyond TLS.
+type Upgrade struct {
+	// ManifestURL is upgrade.manifestURL: the signed manifest of the
+	// release to move to, with its .minisig beside it. The default is the
+	// project's latest GitHub release; a test points it at its own server.
+	ManifestURL string `yaml:"manifestURL"`
+}
+
+// DefaultManifestURL is upgrade.manifestURL when the file names none: the
+// manifest published beside every archive of the project's latest release.
+const DefaultManifestURL = "https://github.com/EdwardShen125/reeve/releases/latest/download/manifest.json"
 
 // Node names this machine on cards.
 type Node struct {
@@ -342,6 +360,7 @@ func Default() *Config {
 			Configure:         ConfigureApproval,
 			Pairing:           Pairing{PendingTTL: DefaultPendingTTL},
 		},
+		Upgrade: Upgrade{ManifestURL: DefaultManifestURL},
 	}
 }
 
@@ -425,6 +444,9 @@ func (c *Config) defaultsAndValidate() error {
 		}
 		c.Node.Name = strings.ToLower(h)
 	}
+	if c.Upgrade.ManifestURL == "" {
+		c.Upgrade.ManifestURL = DefaultManifestURL
+	}
 	return c.Validate()
 }
 
@@ -498,7 +520,37 @@ func (c *Config) Validate() error {
 			return fmt.Errorf("config: policy.delegate.defaultProfile: agent_profiles has no profile %q", p.Delegate.DefaultProfile)
 		}
 	}
+	if err := c.validateUpgrade(); err != nil {
+		return err
+	}
 	return one("policy.configure", p.Configure, ConfigureOwner, ConfigureApproval)
+}
+
+// validateUpgrade checks upgrade.manifestURL: https anywhere, http only to
+// a loopback address (the fetch rule the upgrade library enforces again
+// before any dial), a host, and no credentials in the url.
+func (c *Config) validateUpgrade() error {
+	u, err := url.Parse(c.Upgrade.ManifestURL)
+	if err != nil {
+		return fmt.Errorf("config: upgrade.manifestURL: %q is not a url: %v", c.Upgrade.ManifestURL, err)
+	}
+	switch u.Scheme {
+	case "https":
+	case "http":
+		ip := net.ParseIP(u.Hostname())
+		if ip == nil || !ip.IsLoopback() {
+			return fmt.Errorf("config: upgrade.manifestURL: http is for loopback only, and %q is not a loopback address", u.Hostname())
+		}
+	default:
+		return fmt.Errorf("config: upgrade.manifestURL: the scheme must be https (http on loopback only), not %q", u.Scheme)
+	}
+	if u.Hostname() == "" {
+		return errors.New("config: upgrade.manifestURL: the url has no host")
+	}
+	if u.User != nil {
+		return errors.New("config: upgrade.manifestURL: the url must not carry credentials")
+	}
+	return nil
 }
 
 // Profile validation (PROTOCOL section 8.6): a profile names secrets and

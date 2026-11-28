@@ -605,9 +605,15 @@ type logLine struct {
 // until the window closes or ctx is done. It returns ("", "") when every
 // request was allowed; otherwise the job's terminal state and its reason.
 func (s *Server) awaitApprovals(ctx context.Context, rr *run, j wire.Job, plan wire.Plan) (string, string) {
+	return s.awaitApprovalsFor(ctx, rr, j, plan, approvalRequest)
+}
+
+// awaitApprovalsFor is awaitApprovals with the request built by build, for
+// a plan whose kinds are not an exec's (an upgrade's, section 8.9).
+func (s *Server) awaitApprovalsFor(ctx context.Context, rr *run, j wire.Job, plan wire.Plan, build func(kind string, plan wire.Plan) wire.ApprovalRequest) (string, string) {
 	var reqs []wire.ApprovalRequest
 	for _, kind := range plan.ApprovalKinds {
-		req := approvalRequest(kind, plan)
+		req := build(kind, plan)
 		if err := s.opt.Jobs.PutApproval(j.JobID, req); err != nil {
 			return wire.JobFailed, "store"
 		}

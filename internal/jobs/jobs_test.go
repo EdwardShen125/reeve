@@ -375,6 +375,60 @@ func TestReopenFailsTheJobsADeadDaemonLeftRunning(t *testing.T) {
 	}
 }
 
+// The daemon an upgrade started keeps the upgrade job it was started for
+// (OpenHandoff): working in its restarting phase, with no event and no
+// approval touched, while every other non-terminal job is failed as
+// before; a later Open with no job to keep fails that one too, so a
+// handoff that never completed does not stay open forever.
+func TestOpenHandoffKeepsTheOneJobAndFailsTheRest(t *testing.T) {
+	home := t.TempDir()
+	s, err := Open(home)
+	if err != nil {
+		t.Fatal(err)
+	}
+	handoff := job("j-up", "p-up")
+	handoff.State, handoff.Phase, handoff.Op = wire.JobWorking, "restarting", wire.OpUpgrade
+	if err := s.PutJob(handoff); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := s.AppendEvent("j-up", wire.EvJobPhase, PhasePayload{Phase: "restarting"}); err != nil {
+		t.Fatal(err)
+	}
+	other := job("j-other", "p-1")
+	if err := s.PutJob(other); err != nil {
+		t.Fatal(err)
+	}
+	before, _, _ := s.Job("j-up")
+	if err := s.Close(); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := OpenHandoff(home, ""); err == nil {
+		t.Fatal("OpenHandoff without a job to keep opened the store")
+	}
+	s, err = OpenHandoff(home, "j-up")
+	if err != nil {
+		t.Fatal(err)
+	}
+	up, _, _ := s.Job("j-up")
+	if up.State != wire.JobWorking || up.Phase != "restarting" || up.LastSeq != 1 || !up.UpdatedAt.Equal(before.UpdatedAt) {
+		t.Fatalf("the handoff job was touched: %+v", up)
+	}
+	if o, _, _ := s.Job("j-other"); o.State != wire.JobFailed {
+		t.Fatalf("another job survived the reopen: %+v", o)
+	}
+	if err := s.Close(); err != nil {
+		t.Fatal(err)
+	}
+	s, err = Open(home)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer s.Close()
+	if up, _, _ := s.Job("j-up"); up.State != wire.JobFailed || up.LastSeq != 2 {
+		t.Fatalf("a plain reopen did not fail the unfinished handoff: %+v", up)
+	}
+}
+
 // What is on disk survives a reopen.
 func TestTheStoreSurvivesAReopen(t *testing.T) {
 	home := t.TempDir()

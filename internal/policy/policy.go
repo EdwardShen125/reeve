@@ -28,6 +28,10 @@ const (
 	// (PROTOCOL section 8.7), whatever the policy says of the command:
 	// the daemon adds it to the kinds the policy asks for.
 	KindInstall = "install"
+	// KindUpgrade is the approval a self-update always needs (PROTOCOL
+	// section 8.9), whatever the policy says: the daemon adds it first,
+	// and execApproval never removes it.
+	KindUpgrade = "upgrade"
 )
 
 // Surfaces a pairing can grant (PROTOCOL section 8.8): what a node may call.
@@ -37,12 +41,13 @@ const (
 	SurfaceTransfer = "transfer"
 )
 
-// SurfaceFor is the surface an operation needs: exec and delegate are
-// their own, a transfer needs transfer, and an operation no surface grants
-// needs none (the node-policy gates decide those).
+// SurfaceFor is the surface an operation needs: exec, upgrade and delegate
+// are their own (an upgrade is the exec surface's, section 8.9), a transfer
+// needs transfer, and an operation no surface grants needs none (the
+// node-policy gates decide those).
 func SurfaceFor(op string) string {
 	switch op {
-	case wire.OpExec:
+	case wire.OpExec, wire.OpUpgrade:
 		return SurfaceExec
 	case wire.OpDelegate:
 		return SurfaceDelegate
@@ -128,11 +133,12 @@ func (e *Engine) Evaluate(p wire.Principal, plan wire.Plan) Decision {
 	if !p.Owner && p.Subject == "" {
 		return deny("pairing", "the caller is not a known principal on this node")
 	}
-	// Gate 2, command surface: exec and delegate are what this node offers,
-	// and a principal that is not the owner may call only the surfaces its
-	// pairing granted (PROTOCOL section 8.8). The owner may call both.
+	// Gate 2, command surface: exec, upgrade and delegate are what this node
+	// offers, and a principal that is not the owner may call only the
+	// surfaces its pairing granted (PROTOCOL section 8.8). The owner may
+	// call both.
 	switch plan.Op {
-	case wire.OpExec, wire.OpDelegate:
+	case wire.OpExec, wire.OpDelegate, wire.OpUpgrade:
 		if !p.Owner && !slices.Contains(p.Surfaces, SurfaceFor(plan.Op)) {
 			return deny("surface.exec", "%s is not a surface granted to %s", SurfaceFor(plan.Op), principalName(p))
 		}
@@ -154,6 +160,8 @@ func (e *Engine) Evaluate(p wire.Principal, plan wire.Plan) Decision {
 	switch plan.Op {
 	case "exec":
 		d = e.exec(plan.Exec)
+	case wire.OpUpgrade:
+		d = e.upgrade(plan.Upgrade)
 	case wire.OpTransferPush, wire.OpTransferPull, wire.OpTransferFetch:
 		d = e.transfer(plan.Op, plan.Transfer)
 	default:
@@ -208,6 +216,27 @@ func (e *Engine) transfer(op string, x *wire.TransferPlan) Decision {
 			d.ApprovalKinds = append(d.ApprovalKinds, KindEgress)
 			d.NeedsApproval = true
 		}
+	}
+	return d
+}
+
+// upgrade is gate 3 for a self-update (PROTOCOL section 8.9): no command,
+// no cwd and no repository, so neither commands.* nor repos.allow; the one
+// thing the policy decides is the download, which is egress by definition
+// and decides as a fetch's does. The upgrade approval itself is not the
+// policy's to grant or withhold: the daemon adds KindUpgrade to every
+// upgrade plan whatever execApproval says, so this never sets it.
+func (e *Engine) upgrade(x *wire.UpgradePlan) Decision {
+	if x == nil {
+		return deny("surface", "an upgrade plan without a release")
+	}
+	d := Decision{Allowed: true}
+	switch e.r.Egress {
+	case "deny":
+		return deny("egress", "an upgrade downloads its release and policy.egress is deny")
+	case "ask":
+		d.ApprovalKinds = append(d.ApprovalKinds, KindEgress)
+		d.NeedsApproval = true
 	}
 	return d
 }
