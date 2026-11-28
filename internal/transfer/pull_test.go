@@ -199,8 +199,14 @@ func TestSignedURLs(t *testing.T) {
 	if err := Verify(key, "t-abc", subject, exp, sig, now.Add(URLTTL+time.Second)); err == nil || err.Error() != "expired" {
 		t.Fatalf("expired: %v", err)
 	}
+	// The altered signature differs from the real one whatever its first
+	// byte: a real signature starts with 00 one time in 256.
+	altered := "00" + sig[2:]
+	if altered == sig {
+		altered = "01" + sig[2:]
+	}
 	for _, bad := range []struct{ id, sub, sig string }{
-		{"t-abd", subject, sig}, {"t-abc", "out/one.bin", sig}, {"t-abc", subject, "00" + sig[2:]}, {"t-abc", subject, "zz"}, {"t-abc", subject, ""},
+		{"t-abd", subject, sig}, {"t-abc", "out/one.bin", sig}, {"t-abc", subject, altered}, {"t-abc", subject, "zz"}, {"t-abc", subject, ""},
 	} {
 		if err := Verify(key, bad.id, bad.sub, exp, bad.sig, now); err == nil || err.Error() != "bad signature" {
 			t.Errorf("%+v: %v", bad, err)
