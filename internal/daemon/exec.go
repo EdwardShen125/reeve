@@ -709,18 +709,6 @@ func offeredOption(req wire.ApprovalRequest, id string) (wire.ApprovalOption, bo
 // resolved records the outcome on the request's event and in the audit
 // chain; kind is what the outcome amounts to (the option kind, or
 // canceled / timeout when no option was chosen).
-func (s *Server) resolved(j wire.Job, req wire.ApprovalRequest, o wire.ApprovalOutcome, kind string) {
-	if _, err := s.opt.Jobs.AppendEvent(j.JobID, wire.EvApprovalResolved, approvalResolved{RequestID: req.RequestID, Outcome: o, Kind: kind}); err != nil {
-		s.opt.Log.Error("approval", "err", err)
-	}
-	s.auditApproval(j, req, kind)
-}
-
-type approvalResolved struct {
-	RequestID string               `json:"requestId"`
-	Outcome   wire.ApprovalOutcome `json:"outcome"`
-	Kind      string               `json:"kind"`
-}
 
 // cancelPending decides every undecided request on a canceled job as
 // cancelled, so no approval can land on a job that will not run.
@@ -746,13 +734,15 @@ func (s *Server) decidePending(j wire.Job, req wire.ApprovalRequest, kind string
 		return
 	}
 	o := wire.ApprovalOutcome{Outcome: wire.ApprovalCancelled}
-	if err := s.opt.Jobs.DecideApproval(j.JobID, req.RequestID, o); err != nil {
+	// The decision and its event are one write: a job goroutine that wakes
+	// on the decision never records a phase ahead of the event.
+	if err := s.opt.Jobs.DecideApprovalEvent(j.JobID, req.RequestID, o, kind); err != nil {
 		if !errors.Is(err, jobs.ErrAlreadyDecided) {
 			s.opt.Log.Error("approval", "id", req.RequestID, "err", err)
 		}
 		return
 	}
-	s.resolved(j, req, o, kind)
+	s.auditApproval(j, req, kind)
 }
 
 // finish writes the terminal state, the artifacts and the summary event.
@@ -977,7 +967,13 @@ func (s *Server) approvalDecide(principal wire.Principal, jobID, requestID strin
 	if a.Decided() {
 		return wire.Job{}, wire.Errf(wire.CodeInvalidParams, "invalid_params", "request %s is already decided", requestID)
 	}
-	if err := s.opt.Jobs.DecideApproval(jobID, requestID, o); err != nil {
+	kind := "canceled"
+	if opt, offered := offeredOption(a.Request, o.OptionID); o.Outcome == wire.ApprovalSelected && offered {
+		kind = opt.Kind
+	}
+	// One write for the decision and its approval.resolved event, so the
+	// job goroutine that wakes on it cannot record a phase first.
+	if err := s.opt.Jobs.DecideApprovalEvent(jobID, requestID, o, kind); err != nil {
 		// A decision that landed between the check above and this write
 		// is the caller's race to lose, not a store failure.
 		if errors.Is(err, jobs.ErrAlreadyDecided) {
@@ -985,11 +981,7 @@ func (s *Server) approvalDecide(principal wire.Principal, jobID, requestID strin
 		}
 		return wire.Job{}, s.internal(err)
 	}
-	if opt, offered := offeredOption(a.Request, o.OptionID); o.Outcome == wire.ApprovalSelected && offered {
-		s.resolved(j, a.Request, o, opt.Kind)
-	} else {
-		s.resolved(j, a.Request, o, "canceled")
-	}
+	s.auditApproval(j, a.Request, kind)
 	if rr := s.runs.get(jobID); rr != nil {
 		select {
 		case rr.wake <- struct{}{}:

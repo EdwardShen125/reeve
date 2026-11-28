@@ -406,6 +406,29 @@ func (s *Store) DecideApproval(jobID, requestID string, o wire.ApprovalOutcome) 
 	})
 }
 
+// DecideApprovalEvent is DecideApproval with the approval.resolved event
+// in the same write. A decision and its event are then one fact: a job
+// goroutine that wakes on the decision can no longer write a phase change
+// ahead of the event that explains it, whatever the platform's timing.
+// kind is the chosen option's kind, or canceled.
+func (s *Store) DecideApprovalEvent(jobID, requestID string, o wire.ApprovalOutcome, kind string) error {
+	return s.db.Update(func(tx *bolt.Tx) error {
+		now := s.now().UTC()
+		if err := decide(tx, jobID, requestID, o, now); err != nil {
+			return err
+		}
+		var j wire.Job
+		if err := loadForUpdate(tx, bucketJobs, []byte(jobID), &j); err != nil {
+			return err
+		}
+		e := wire.Event{TS: now, Kind: wire.EvApprovalResolved, Payload: mustJSON(ResolvedPayload{RequestID: requestID, Outcome: o, Kind: kind})}
+		if err := putEvent(tx, &j, &e); err != nil {
+			return err
+		}
+		return tx.Bucket(bucketJobs).Put([]byte(jobID), mustJSON(j))
+	})
+}
+
 // decide is DecideApproval inside a write transaction. A missing request is
 // ErrNotFound, like a missing job.
 func decide(tx *bolt.Tx, jobID, requestID string, o wire.ApprovalOutcome, now time.Time) error {
