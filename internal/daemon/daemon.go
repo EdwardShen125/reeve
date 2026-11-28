@@ -18,6 +18,7 @@ import (
 	"net/http"
 	"slices"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"time"
 
@@ -92,6 +93,10 @@ type Options struct {
 	// profile names (PROTOCOL section 8.6). nil answers no secret method;
 	// the methods are never advertised whatever is here.
 	Secrets secrets.Store
+	// Profiles is the overlay of profiles set over RPC (OpenProfiles).
+	// nil opens the one under Home, when there is one; a daemon with
+	// neither holds the file's profiles only.
+	Profiles *ProfileStore
 }
 
 // Server serves one node.
@@ -107,6 +112,14 @@ type Server struct {
 	// pair is the pairing machinery (PROTOCOL section 8.8); nil without a
 	// job store, since the pairings live in it.
 	pair *pairState
+	// profiles is the overlay of profiles set over RPC; never nil.
+	profiles *ProfileStore
+	// peerCached is this node's card as a non-owner sees it, built once
+	// for the owner card peerCachedSrc names; see peerCard.
+	peerCached    atomic.Pointer[wire.Card]
+	peerCachedSrc atomic.Pointer[wire.Card]
+	// notes holds the keys of the conditions logged once (noteOnce).
+	notes sync.Map
 }
 
 type wellKnown struct {
@@ -148,9 +161,30 @@ func New(opt Options) *Server {
 		opt.Methods = withMethods(opt.Methods, execMethods...)
 		opt.Methods = withMethods(opt.Methods, pairMethods...)
 		// Delegate is answered by an agent; with none registered there is
-		// nothing to hand a task to, and hello does not offer it.
+		// nothing to hand a task to, and hello does not offer it. A profile
+		// is applied to an agent the same way, so the profile methods go
+		// with it.
 		if opt.Agents != nil && len(opt.Agents.Names()) > 0 {
 			opt.Methods = withMethods(opt.Methods, "reeve.delegate")
+			opt.Methods = withMethods(opt.Methods, profileMethods...)
+			// agent.configure is a job over an agent's adapter, gated like
+			// the profile methods.
+			opt.Methods = withMethods(opt.Methods, methodAgentConfigure)
+		}
+	}
+	// The overlay of profiles set over RPC is read once, here. One that
+	// does not parse is a startup error naming the file: a caller that
+	// opened it itself (OpenProfiles) has seen it; the daemon says so in
+	// its log and answers no profile method until it is fixed.
+	if opt.Profiles == nil {
+		if opt.Home != "" {
+			st, err := OpenProfiles(opt.Home)
+			if err != nil {
+				opt.Log.Error("profiles", "err", err.Error())
+			}
+			opt.Profiles = st
+		} else {
+			opt.Profiles = &ProfileStore{set: map[string]config.Profile{}}
 		}
 	}
 	// The face is always mounted, so it is always advertised; an existing
@@ -163,7 +197,7 @@ func New(opt Options) *Server {
 	if opt.Home != "" {
 		opt.Methods = withMethods(opt.Methods, transferMethods...)
 	}
-	s := &Server{opt: opt, log: opt.Log, mux: http.NewServeMux()}
+	s := &Server{opt: opt, log: opt.Log, mux: http.NewServeMux(), profiles: opt.Profiles}
 	if opt.Jobs != nil {
 		s.wirePairing()
 	}
@@ -198,11 +232,16 @@ func NewHTTPServer(h http.Handler) *http.Server {
 // once, here, when a key is present. It is also where an unsigned card stops
 // describing the probe and starts describing this daemon: policy.exec is
 // true exactly when a job store and a runner are wired in, whatever the
-// probe said, set before the signature covers it. A signed card is served
-// as it came; editing it would void its signature.
+// probe said, set before the signature covers it; and where the agents say
+// what the daemon applies at spawn (projectFacts), likewise before the
+// signature. A signed card that cannot be re-signed is served as it came;
+// editing it would void its signature.
 func (s *Server) SetCard(c wire.Card) {
 	if c.Sig == nil {
 		c.Policy.Exec = s.opt.Jobs != nil && s.opt.Runner != nil
+	}
+	if c.Sig == nil || s.opt.Key != nil {
+		s.projectFacts(&c)
 	}
 	if s.opt.Key != nil {
 		signed, err := card.Sign(c, s.opt.Key)
@@ -230,12 +269,44 @@ func (s *Server) view(resolved bool, p wire.Principal) any {
 	return s.viewCard(p)
 }
 
-// viewCard is view for a resolved principal.
+// viewCard is view for a resolved principal. The card is built and signed
+// per tier: the owner's card carries profile, model and endpoint (null for
+// a default); a paired principal's is the principal projection, the three
+// keys absent, signed on its own (cached per owner card, since the
+// signature covers the shape as much as the values).
 func (s *Server) viewCard(p wire.Principal) wire.Card {
-	c := card.Project(s.Card(), card.TierFor(p), s.opt.Key)
+	src := s.card.Load()
+	c := *src
+	if !p.Owner {
+		c = s.peerCard(src)
+	}
 	if !c.ExpiresAt.IsZero() && s.opt.Now().After(c.ExpiresAt) {
 		c = card.WithStale(c, true)
 	}
+	return c
+}
+
+// peerCard is this node's card as a non-owner sees it, built once per
+// owner card: card.Project's principal projection, which blanks the agent
+// facts, with the keys absent rather than null (withoutFacts), signed with
+// the node key when there is one.
+func (s *Server) peerCard(src *wire.Card) wire.Card {
+	if s.peerCachedSrc.Load() == src {
+		if c := s.peerCached.Load(); c != nil {
+			return *c
+		}
+	}
+	c := withoutFacts(card.Project(*src, card.TierPrincipal, nil))
+	if s.opt.Key != nil {
+		signed, err := card.Sign(c, s.opt.Key)
+		if err != nil {
+			s.log.Error("sign card", "err", err.Error())
+		} else {
+			c = signed
+		}
+	}
+	s.peerCached.Store(&c)
+	s.peerCachedSrc.Store(src)
 	return c
 }
 
@@ -248,7 +319,7 @@ func peerView(p wire.Principal, c wire.Card) wire.Card {
 	if p.Owner {
 		return c
 	}
-	return card.Project(c, card.TierPrincipal, nil)
+	return withoutFacts(card.Project(c, card.TierPrincipal, nil))
 }
 
 // Run re-probes this machine on the refresh cadence until ctx ends. A failed
@@ -421,6 +492,14 @@ func (s *Server) handleRPC(w http.ResponseWriter, r *http.Request) {
 			result, rpcErr = s.handleSecretMethod(principal, req)
 		} else if s.opt.Home != "" && slices.Contains(transferMethods, req.Method) {
 			result, rpcErr = s.handleTransferMethod(req, principal)
+		} else if isProfileMethod(req.Method) {
+			// The profile methods gate inside, on both faces, and
+			// need no job store.
+			result, rpcErr = s.handleProfileMethod(req, principal)
+		} else if req.Method == methodAgentConfigure {
+			// agent.configure gates inside the same way, then is a job:
+			// it answers method_not_found itself without a store.
+			result, rpcErr = s.handleAgentConfigure(req, principal)
 		} else if s.opt.Jobs != nil {
 			result, rpcErr = s.handleJobMethod(r.Context(), req, principal)
 		} else {

@@ -192,7 +192,7 @@ func TestRPCFromUnknownPrincipalIsRefused(t *testing.T) {
 func TestDescribeReturnsOwnSignedCard(t *testing.T) {
 	ts := newServerWith(t, identity.Chain{})
 	for _, target := range []string{"", "win11-pro"} {
-		_, resp := rpc(t, ts.ctl, "127.0.0.1:1", "reeve.describe", map[string]any{"target": target}, nil)
+		rec, resp := rpc(t, ts.ctl, "127.0.0.1:1", "reeve.describe", map[string]any{"target": target}, nil)
 		if resp.Error != nil {
 			t.Fatalf("target %q: %+v", target, resp.Error)
 		}
@@ -200,8 +200,11 @@ func TestDescribeReturnsOwnSignedCard(t *testing.T) {
 		if err := resultInto(t, resp, &c); err != nil {
 			t.Fatal(err)
 		}
-		if c.NodeID != ts.s.Card().NodeID || c.Trimmed || c.Stale || c.Agents[0].Profile != "gateway" {
-			t.Fatalf("target %q: card %+v", target, c)
+		// The owner's card carries profile, model and endpoint, null for
+		// the vendor's own default: what the daemon applies at spawn, which
+		// is no profile here, whatever the probe's fixture said.
+		if c.NodeID != ts.s.Card().NodeID || c.Trimmed || c.Stale || c.Agents[0].Profile != "" || !strings.Contains(rec.Body.String(), `"profile":null,"model":null,"endpoint":null`) {
+			t.Fatalf("target %q: card %+v body %s", target, c, rec.Body.String())
 		}
 		if err := card.Verify(c, ts.pub); err != nil {
 			t.Fatalf("target %q: owner card does not verify: %v", target, err)

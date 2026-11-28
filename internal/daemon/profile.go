@@ -1,8 +1,12 @@
 package daemon
 
 import (
+	"encoding/json"
 	"errors"
+	"io/fs"
 	"maps"
+	"os"
+	"path/filepath"
 	"slices"
 	"strings"
 
@@ -167,4 +171,45 @@ func noSection(name, agent string) *wire.Error {
 // target does not hold: the name, never a value.
 func needsSecret(name, secret string) *wire.Error {
 	return invalidParam("profile", "profile %s needs secret %s, which is not set on this target", name, secret)
+}
+
+// agentDefault is the machine default (PROTOCOL section 8.6): the profile
+// agent.configure switched this machine to, kept by a later milestone in
+// <data home>/agent_default.json as {"profile": name}. It is read on each
+// use, since the switch is written after a verified call and the daemon
+// does not restart for it. "" when there is none, when there is no data
+// root, or when it cannot be read; that is logged once. The name is all
+// the file holds, so the log carries a name and nothing else.
+func (s *Server) agentDefault() string {
+	if s.opt.Home == "" {
+		return ""
+	}
+	path := filepath.Join(s.dataHome(), agentDefaultFile)
+	// #nosec G304 -- the daemon's own file under the data root.
+	raw, err := os.ReadFile(path)
+	if errors.Is(err, fs.ErrNotExist) {
+		return ""
+	}
+	if err != nil {
+		s.noteOnce("agent default", "the machine default could not be read", "file", path, "err", err.Error())
+		return ""
+	}
+	var d struct {
+		Profile string `json:"profile"`
+	}
+	if err := json.Unmarshal(raw, &d); err != nil {
+		s.noteOnce("agent default", "the machine default does not parse", "file", path)
+		return ""
+	}
+	return d.Profile
+}
+
+// noteOnce logs msg once per key: a condition met on every use (a machine
+// default naming a profile that is gone) is one line in the log, not one
+// per call.
+func (s *Server) noteOnce(key, msg string, args ...any) {
+	if _, loaded := s.notes.LoadOrStore(key, struct{}{}); loaded {
+		return
+	}
+	s.opt.Log.Warn(msg, args...)
 }

@@ -1750,3 +1750,88 @@ func TestDelegateDefaultProfileAppliesWhenItCoversTheAgent(t *testing.T) {
 		t.Fatalf("started codex %d claude %d", fa.started(), fc.started())
 	}
 }
+
+// The machine default (agent_default.json) wins over
+// policy.delegate.defaultProfile when it names a profile on this node that
+// covers the agent, an overlay profile included; an agent it does not
+// cover runs under the file's default. A machine default naming a profile
+// that is gone is one log line, by name, and the file's default holds.
+func TestDelegateDefaultProfilePrefersTheMachineDefault(t *testing.T) {
+	fa := &fakeAdapter{name: "codex", status: agents.Status{Installed: true, Auth: agents.AuthReady}}
+	fc := &fakeAdapter{name: "claude", status: agents.Status{Installed: true, Auth: agents.AuthReady}}
+	ts := newProfileServer(t, identity.Chain{}, profileRules(), fa, func(c *config.Config) {
+		c.AgentProfiles = map[string]config.Profile{"gateway": gatewayProfile(), "claude-only": {Claude: gatewayProfile().Claude}}
+		c.Policy.Delegate.DefaultProfile = "gateway"
+	})
+	ts.s.opt.Agents.Register(fc)
+	log := withSecrets(ts, memSecrets{"LLAM_KEY": secretSentinel})
+	planProfile := func(j wire.Job) string {
+		t.Helper()
+		sp, ok, err := ts.s.opt.Jobs.Plan(j.PlanID)
+		if err != nil || !ok || sp.Plan.Delegate == nil {
+			t.Fatalf("stored plan (%v %v)", ok, err)
+		}
+		return sp.Plan.Delegate.Profile
+	}
+	defaultFile := filepath.Join(ts.home, agentDefaultFile)
+	setDefault := func(body string) {
+		t.Helper()
+		if err := os.WriteFile(defaultFile, []byte(body), 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	// Without a machine default the file's applies.
+	j := waitTerminal(t, ts, delegateRPC(t, ts.ctl, map[string]any{"task": "x", "agent": "codex"}).JobID)
+	if planProfile(j) != "gateway" || fa.last().Profile != "gateway" {
+		t.Fatalf("file default: plan %q session %q", planProfile(j), fa.last().Profile)
+	}
+	// A machine default naming an overlay profile: read on each use, so
+	// it applies without a restart, and only to the agent it covers.
+	if _, e := profileSet(t, ts.ctl, map[string]any{"name": "fast", "spec": map[string]any{"codex": map[string]any{"model": "m"}}}); e != nil {
+		t.Fatal(e)
+	}
+	setDefault(`{"profile":"fast"}`)
+	j = waitTerminal(t, ts, delegateRPC(t, ts.ctl, map[string]any{"task": "x", "agent": "codex"}).JobID)
+	if s := fa.last(); planProfile(j) != "fast" || s.Profile != "fast" || strings.Join(s.Args, " ") != "-c model=m" || len(s.Env) != 0 {
+		t.Fatalf("machine default: plan %q session %q args %q env keys %v", planProfile(j), s.Profile, s.Args, envKeys(s.Env))
+	}
+	j = waitTerminal(t, ts, delegateRPC(t, ts.ctl, map[string]any{"task": "x", "agent": "claude"}).JobID)
+	if s := fc.last(); planProfile(j) != "gateway" || s.Profile != "gateway" || s.Env["ANTHROPIC_MODEL"] != "claude-sonnet-5" {
+		t.Fatalf("claude under a codex-only machine default: plan %q session %q env keys %v", planProfile(j), s.Profile, envKeys(s.Env))
+	}
+	// A machine default naming a profile that is gone: the file's default
+	// holds, and the daemon says so once, by name, however many calls come.
+	setDefault(`{"profile":"gone"}`)
+	for i := 0; i < 2; i++ {
+		j = waitTerminal(t, ts, delegateRPC(t, ts.ctl, map[string]any{"task": "x", "agent": "codex"}).JobID)
+		if planProfile(j) != "gateway" || fa.last().Profile != "gateway" {
+			t.Fatalf("missing machine default: plan %q session %q", planProfile(j), fa.last().Profile)
+		}
+	}
+	var lines []string
+	for _, l := range strings.Split(strings.TrimSpace(log.String()), "\n") {
+		if strings.Contains(l, "machine default") {
+			lines = append(lines, l)
+		}
+	}
+	if len(lines) != 1 || !strings.Contains(lines[0], "profile=gone") {
+		t.Fatalf("%d log lines about the machine default: %q", len(lines), lines)
+	}
+	// Five decisions and the one mutation of profile.set.
+	rows := auditRows(t, ts.home)
+	mutations := 0
+	for _, r := range rows {
+		if r.Kind == "policy_mutation" && r.Op == "profile.set" && r.Detail == "profile fast" {
+			mutations++
+		}
+	}
+	if len(rows) != 6 || mutations != 1 {
+		t.Fatalf("audit rows %d, mutations %d", len(rows), mutations)
+	}
+	// A profile the call names still wins over both defaults.
+	j = waitTerminal(t, ts, delegateRPC(t, ts.ctl, map[string]any{"task": "x", "agent": "claude", "profile": "claude-only"}).JobID)
+	if planProfile(j) != "claude-only" {
+		t.Fatalf("named profile: %q", planProfile(j))
+	}
+	assertNoSecretValue(t, ts, j, log)
+}

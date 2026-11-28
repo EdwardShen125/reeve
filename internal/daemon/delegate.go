@@ -239,33 +239,58 @@ func profileUnknown(profile string) *wire.Error {
 	return e
 }
 
-// defaultProfile is policy.delegate.defaultProfile when it names a profile
-// on this node that covers the agent; "" otherwise, and the agent runs
-// with the vendor's own defaults. It is read as the default agent is: the
-// call that names none gets it.
+// defaultProfile is the profile a call that names none gets for the agent:
+// the machine default (agent_default.json) when it names a profile on this
+// node that covers the agent, else policy.delegate.defaultProfile on the
+// same terms; "" otherwise, and the agent runs with the vendor's own
+// defaults. It is read as the default agent is. A machine default naming a
+// profile this node no longer holds is logged once, by name, and the
+// file's default holds. The profiles are the merge of the file and the
+// overlay (ProfileFor).
 func (s *Server) defaultProfile(agent string) string {
+	if name := s.agentDefault(); name != "" {
+		if p, _, ok := s.ProfileFor(name); ok {
+			if profileCovers(p, agent) {
+				return name
+			}
+		} else {
+			s.noteOnce("machine default "+name, "the machine default profile is not on this node; using the file's default", "profile", name)
+		}
+	}
 	name := s.opt.Config.Policy.Delegate.DefaultProfile
 	if name == "" {
 		return ""
 	}
-	p, ok := s.opt.Config.AgentProfiles[name]
+	p, _, ok := s.ProfileFor(name)
 	if !ok || !profileCovers(p, agent) {
 		return ""
 	}
 	return name
 }
 
+// defaultProfileName is the profile a call that names none gets, for an
+// agent it covers: the machine default when it is on this node, else the
+// file's. It is what reeve.profile.list marks as the default.
+func (s *Server) defaultProfileName() string {
+	if name := s.agentDefault(); name != "" {
+		if _, _, ok := s.ProfileFor(name); ok {
+			return name
+		}
+	}
+	return s.opt.Config.Policy.Delegate.DefaultProfile
+}
+
 // delegateProfile compiles the profile the plan names for its agent before
-// the job exists: a name the config does not hold is profile_unknown, and
-// one that does not compile here is invalid_params naming the profile and
-// the secret it lacks (by name). No profile compiles to nothing. The
-// result goes to the job's goroutine and to the adapter's Session, nowhere
-// else: it holds secret values.
+// the job exists: a name neither the file nor the overlay holds is
+// profile_unknown, and one that does not compile here is invalid_params
+// naming the profile and the secret it lacks (by name). No profile
+// compiles to nothing. The result goes to the job's goroutine and to the
+// adapter's Session, nowhere else: it holds secret values.
 func (s *Server) delegateProfile(name, agent string) (compiledProfile, *wire.Error) {
 	if name == "" {
 		return compiledProfile{}, nil
 	}
-	p, ok := s.opt.Config.AgentProfiles[name]
+	p, _, ok := s.ProfileFor(name)
 	if !ok {
 		return compiledProfile{}, profileUnknown(name)
 	}
