@@ -145,3 +145,53 @@ func TestAgentFactsShapePerTier(t *testing.T) {
 		}
 	}
 }
+
+// The auth.required payload (PROTOCOL section 8.7) carries the agent, the
+// URL and the code; the prompt and the expiry are omitted when empty.
+func TestAuthRequiredPayloadKeySet(t *testing.T) {
+	p := AuthRequiredPayload{Agent: "codex", URL: "https://auth.openai.com/codex/device", Code: "ABCD-EFGH", Prompt: "open the URL and enter the code", ExpiresInSec: 900}
+	b, err := json.Marshal(p)
+	if err != nil || string(b) != `{"agent":"codex","url":"https://auth.openai.com/codex/device","code":"ABCD-EFGH","prompt":"open the URL and enter the code","expiresInSec":900}` {
+		t.Fatalf("%s (%v)", b, err)
+	}
+	bare, err := json.Marshal(AuthRequiredPayload{Agent: "codex", URL: "https://x"})
+	if err != nil || string(bare) != `{"agent":"codex","url":"https://x"}` {
+		t.Fatalf("bare: %s (%v)", bare, err)
+	}
+	var back AuthRequiredPayload
+	if err := json.Unmarshal(bare, &back); err != nil || back != (AuthRequiredPayload{Agent: "codex", URL: "https://x"}) {
+		t.Fatalf("round trip: %+v %v", back, err)
+	}
+}
+
+// An install plan's setup, summary and detail are on the wire under their
+// own keys and inside the hash: a plan that names another agent under the
+// same command hashes differently.
+func TestInstallPlanFieldsAreInsideTheHash(t *testing.T) {
+	p := Plan{
+		PlanID: "p-1", Op: "exec", Target: "win11-pro", Exec: &ExecPlan{Cmd: "brew install --cask codex", Cwd: "home://", TimeoutSec: 900, Egress: true},
+		NeedsApproval: true, ApprovalKinds: []string{"install"}, Summary: "install codex", Detail: "Homebrew", Setup: &SetupPlan{Agent: "codex"},
+	}
+	b, err := json.Marshal(p)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, key := range []string{`"setup":{"agent":"codex"}`, `"summary":"install codex"`, `"detail":"Homebrew"`, `"approvalKinds":["install"]`, `"egress":true`} {
+		if !strings.Contains(string(b), key) {
+			t.Fatalf("%s lacks %s", b, key)
+		}
+	}
+	h, err := p.Digest()
+	if err != nil {
+		t.Fatal(err)
+	}
+	other := p
+	other.Setup = &SetupPlan{Agent: "claude"}
+	if h2, _ := other.Digest(); h2 == h {
+		t.Fatal("the agent an install plan sets up is not bound by the hash")
+	}
+	plain := Plan{Op: "exec", Exec: &ExecPlan{Cmd: "true"}}
+	if b, err := json.Marshal(plain); err != nil || strings.Contains(string(b), "setup") || strings.Contains(string(b), "summary") {
+		t.Fatalf("a plan without them carries no key: %s (%v)", b, err)
+	}
+}

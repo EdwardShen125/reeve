@@ -67,6 +67,10 @@ var (
 	_ mcpface.DelegateBackend   = mcpBackend{}
 	_ mcpface.ProfileSetBackend = mcpBackend{}
 	_ mcpface.ConfigureBackend  = mcpBackend{}
+	_ mcpface.DoctorBackend     = mcpBackend{}
+	_ mcpface.SetupBackend      = mcpBackend{}
+	_ mcpface.PlanRunner        = mcpBackend{}
+	_ mcpface.LoginBackend      = mcpBackend{}
 )
 
 // call runs one of the daemon's own job methods for the principal, exactly
@@ -121,7 +125,18 @@ func (b mcpBackend) Exec(ctx context.Context, p wire.Principal, r mcpface.ExecRe
 		return mcpface.ExecResult{}, werr
 	}
 	plan, _ := res.(wire.Plan)
-	res, werr = b.call(ctx, p, "reeve.exec.run", struct {
+	return b.runPlan(ctx, p, plan)
+}
+
+// RunPlan runs a plan another tool prepared (the setup tool's install
+// plan, PROTOCOL section 8.7): reeve.exec.run for the principal, through
+// the dispatcher's own path, answering as Exec does.
+func (b mcpBackend) RunPlan(ctx context.Context, p wire.Principal, _ string, plan wire.Plan) (mcpface.ExecResult, error) {
+	return b.runPlan(ctx, p, plan)
+}
+
+func (b mcpBackend) runPlan(ctx context.Context, p wire.Principal, plan wire.Plan) (mcpface.ExecResult, error) {
+	res, werr := b.call(ctx, p, "reeve.exec.run", struct {
 		PlanID string `json:"planId"`
 	}{plan.PlanID})
 	if werr != nil {
@@ -193,6 +208,69 @@ func (b mcpBackend) AgentConfigure(_ context.Context, p wire.Principal, target, 
 	job, ok := res.(wire.Job)
 	if !ok {
 		return nil, b.s.internal(fmt.Errorf("agent.configure answered %T", res))
+	}
+	return &job, nil
+}
+
+// assist is the setup, doctor and login tools' path (PROTOCOL section
+// 8.7): the RPC handler for the caller, through the dispatcher's own gate.
+func (b mcpBackend) assist(ctx context.Context, p wire.Principal, method string, params any) (any, *wire.Error) {
+	raw, err := json.Marshal(params)
+	if err != nil {
+		return nil, b.s.internal(err)
+	}
+	return b.s.handleAssistMethod(ctx, &wire.Request{Method: method, Params: raw}, p)
+}
+
+// Doctor is the doctor tool's half: this node's findings.
+func (b mcpBackend) Doctor(ctx context.Context, p wire.Principal, target string) ([]mcpface.Finding, error) {
+	res, werr := b.assist(ctx, p, "reeve.doctor", struct {
+		Target string `json:"target"`
+	}{target})
+	if werr != nil {
+		return nil, werr
+	}
+	raw, err := json.Marshal(res)
+	if err != nil {
+		return nil, b.s.internal(err)
+	}
+	var out struct {
+		Findings []mcpface.Finding `json:"findings"`
+	}
+	if err := json.Unmarshal(raw, &out); err != nil {
+		return nil, b.s.internal(err)
+	}
+	return out.Findings, nil
+}
+
+// SetupPrepare is the setup tool's first half: the install plan. AgentLogin
+// is agent_login's half: the login job.
+func (b mcpBackend) SetupPrepare(ctx context.Context, p wire.Principal, target, agent string) (*wire.Plan, error) {
+	res, werr := b.assist(ctx, p, "reeve.setup.prepare", struct {
+		Target string `json:"target"`
+		Agent  string `json:"agent"`
+	}{target, agent})
+	if werr != nil {
+		return nil, werr
+	}
+	plan, ok := res.(wire.Plan)
+	if !ok {
+		return nil, b.s.internal(fmt.Errorf("setup.prepare answered %T", res))
+	}
+	return &plan, nil
+}
+
+func (b mcpBackend) AgentLogin(ctx context.Context, p wire.Principal, target, agent string) (*wire.Job, error) {
+	res, werr := b.assist(ctx, p, "reeve.agent.login", struct {
+		Target string `json:"target"`
+		Agent  string `json:"agent"`
+	}{target, agent})
+	if werr != nil {
+		return nil, werr
+	}
+	job, ok := res.(wire.Job)
+	if !ok {
+		return nil, b.s.internal(fmt.Errorf("agent.login answered %T", res))
 	}
 	return &job, nil
 }

@@ -167,7 +167,8 @@ func TestHelloReturnsPrincipalMethodsAndCapabilities(t *testing.T) {
 	}
 	// serverInfo.methods is the RPC surface; capabilities is the hello
 	// vocabulary: the MCP face, which every daemon serves since M3.
-	if !slices.Equal(out.ServerInfo.Methods, testMethods) {
+	// doctor needs no store: every daemon advertises it (PROTOCOL 8.7).
+	if !slices.Equal(out.ServerInfo.Methods, append(slices.Clone(testMethods), methodDoctor)) {
 		t.Errorf("serverInfo.methods %v", out.ServerInfo.Methods)
 	}
 	if !slices.Equal(out.Capabilities, []string{"mcp.face"}) {

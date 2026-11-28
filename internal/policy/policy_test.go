@@ -419,3 +419,33 @@ func TestADenialIsAPolicyDeniedErrorNamingTheRule(t *testing.T) {
 		t.Fatal("an allowed decision is an error")
 	}
 }
+
+// An install plan (PROTOCOL section 8.7) is an exec plan that already names
+// the install kind: gate 2 reads its command, cwd and egress under the
+// exec rules like any other's, never the kinds it carries, so the policy
+// adds command and egress as it would for an exec and never lowers or
+// raises what the daemon decided about install.
+func TestAnInstallPlanPassesGate2UnderTheExecRules(t *testing.T) {
+	install := func(cmd string) wire.Plan {
+		p := execPlan(cmd, "home://")
+		p.Exec.Egress = true
+		p.NeedsApproval, p.ApprovalKinds = true, []string{KindInstall}
+		p.Setup = &wire.SetupPlan{Agent: "codex"}
+		return p
+	}
+	e := New(Rules{Repos: []string{"home://src/*"}, Egress: "allow", ExecApproval: "on-risk"})
+	mustDeny(t, e.Evaluate(owner, install("brew install --cask codex")), "repos.allow")
+	mustDeny(t, e.Evaluate(paired, install("brew install --cask codex")), "repos.allow")
+	e3 := New(Rules{Repos: []string{"home://"}, Egress: "deny", ExecApproval: "on-risk"})
+	mustDeny(t, e3.Evaluate(owner, install("brew install --cask codex")), "egress")
+	allowed := New(Rules{Repos: []string{"home://"}, Egress: "ask", ExecApproval: "always"})
+	d := allowed.Evaluate(owner, install("brew install --cask codex"))
+	mustAllow(t, d)
+	if strings.Join(d.ApprovalKinds, ",") != "command,egress" {
+		t.Fatalf("the policy asks for what the exec rules say, install aside: %v", d.ApprovalKinds)
+	}
+	pre := New(Rules{Repos: []string{"home://"}, CommandsAllow: []string{"brew install --cask *"}, Egress: "allow", ExecApproval: "on-risk"})
+	if d := pre.Evaluate(owner, install("brew install --cask codex")); !d.Allowed || d.NeedsApproval || len(d.ApprovalKinds) != 0 {
+		t.Fatalf("a pre-approved command with egress allowed asks for nothing: %+v", d)
+	}
+}

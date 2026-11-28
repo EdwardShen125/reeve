@@ -427,6 +427,9 @@ func (s *Server) runJob(ctx context.Context, rr *run, j wire.Job, plan wire.Plan
 	defer close(rr.done)
 	defer s.runs.remove(j.JobID)
 	defer rr.cancel()
+	// Once the terminal record is written, an install plan's agent is
+	// probed again (PROTOCOL section 8.7), before done closes.
+	defer s.afterRun(plan)
 	// Before a human is asked and before anything starts, the plan goes
 	// through the policy again against its resolved directory.
 	d, derr := s.recheck(principal, plan)
@@ -671,6 +674,9 @@ func approvalRequest(kind string, plan wire.Plan) wire.ApprovalRequest {
 	switch kind {
 	case policy.KindEgress:
 		req.Title, req.Description = "Network access", "The plan needs egress for: "+cmd
+	case policy.KindInstall:
+		// An install names the agent and the command (PROTOCOL section 8.7).
+		req.Title, req.Description = plan.Summary+": "+cmd, plan.Detail
 	default:
 		req.Title, req.Description = cmd, "Run this command in "+cwd
 	}

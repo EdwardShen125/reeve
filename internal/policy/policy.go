@@ -24,6 +24,10 @@ import (
 const (
 	KindCommand = "command"
 	KindEgress  = "egress"
+	// KindInstall is the approval an agent install always needs
+	// (PROTOCOL section 8.7), whatever the policy says of the command:
+	// the daemon adds it to the kinds the policy asks for.
+	KindInstall = "install"
 )
 
 // Surfaces a pairing can grant (PROTOCOL section 8.8): what a node may call.

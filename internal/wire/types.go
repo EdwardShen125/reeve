@@ -393,6 +393,34 @@ type Plan struct {
 	NeedsApproval bool          `json:"needsApproval"`
 	ApprovalKinds []string      `json:"approvalKinds,omitempty"`
 	TimeoutSec    int           `json:"timeoutSec,omitempty"`
+	// Summary and Detail are the plan in a human's words (PROTOCOL section
+	// 8.7): an install plan names the agent and the platform, and the
+	// installers considered. They are signed content, inside the hash.
+	Summary string `json:"summary,omitempty"`
+	Detail  string `json:"detail,omitempty"`
+	// Setup marks an exec plan as an agent install (section 8.7): the
+	// agent the installer sets up, which the daemon re-probes once the job
+	// ends. Nil on every other plan.
+	Setup *SetupPlan `json:"setup,omitempty"`
+}
+
+// SetupPlan is the install an exec plan carries beyond its command: the
+// agent, as a delegate plan spells it.
+type SetupPlan struct {
+	Agent string `json:"agent"`
+}
+
+// AuthRequiredPayload is the payload of auth.required (PROTOCOL section
+// 8.7): a vendor login the human completes from any device. The URL and
+// the one-time code are what the vendor's CLI printed; Prompt says what to
+// do with them; ExpiresInSec is how long the code is good for, 0 when the
+// CLI did not say.
+type AuthRequiredPayload struct {
+	Agent        string `json:"agent"`
+	URL          string `json:"url"`
+	Code         string `json:"code,omitempty"`
+	Prompt       string `json:"prompt,omitempty"`
+	ExpiresInSec int    `json:"expiresInSec,omitempty"`
 }
 
 // Digest is the hash an approval binds to: the plan without planId and hash.

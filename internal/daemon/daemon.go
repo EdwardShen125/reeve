@@ -160,6 +160,9 @@ func New(opt Options) *Server {
 		// "pairing" is advertised as a capability with them.
 		opt.Methods = withMethods(opt.Methods, execMethods...)
 		opt.Methods = withMethods(opt.Methods, pairMethods...)
+		// setup.prepare and agent.login are jobs over the store (PROTOCOL
+		// section 8.7); doctor needs none and is always answered.
+		opt.Methods = withMethods(opt.Methods, methodSetupPrepare, methodAgentLogin)
 		// Delegate is answered by an agent; with none registered there is
 		// nothing to hand a task to, and hello does not offer it. A profile
 		// is applied to an agent the same way, so the profile methods go
@@ -193,6 +196,9 @@ func New(opt Options) *Server {
 	if opt.Jobs != nil {
 		opt.Capabilities = withMethods(opt.Capabilities, pairingCapability)
 	}
+	// doctor turns the card and the config into findings (PROTOCOL section
+	// 8.7): every daemon answers it.
+	opt.Methods = withMethods(opt.Methods, methodDoctor)
 	// The transfer methods go with the data root their store lives under.
 	if opt.Home != "" {
 		opt.Methods = withMethods(opt.Methods, transferMethods...)
@@ -500,6 +506,11 @@ func (s *Server) handleRPC(w http.ResponseWriter, r *http.Request) {
 			// agent.configure gates inside the same way, then is a job:
 			// it answers method_not_found itself without a store.
 			result, rpcErr = s.handleAgentConfigure(req, principal)
+		} else if isAssistMethod(req.Method) {
+			// doctor, setup.prepare and agent.login (PROTOCOL section 8.7)
+			// gate inside; doctor needs no store, the other two answer
+			// method_not_found themselves without one.
+			result, rpcErr = s.handleAssistMethod(r.Context(), req, principal)
 		} else if s.opt.Jobs != nil {
 			result, rpcErr = s.handleJobMethod(r.Context(), req, principal)
 		} else {
