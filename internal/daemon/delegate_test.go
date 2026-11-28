@@ -2,6 +2,7 @@ package daemon
 
 import (
 	"context"
+	"crypto/rand"
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
@@ -25,6 +26,7 @@ import (
 	"github.com/EdwardShen125/reeve/internal/jobs"
 	"github.com/EdwardShen125/reeve/internal/mcpface"
 	"github.com/EdwardShen125/reeve/internal/policy"
+	"github.com/EdwardShen125/reeve/internal/transfer"
 	"github.com/EdwardShen125/reeve/internal/wire"
 )
 
@@ -696,8 +698,9 @@ func TestDelegateRefusals(t *testing.T) {
 		{name: "repo outside repos.allow", code: "policy_denied", rule: "repos.allow", params: map[string]any{"task": "x", "agent": "fake", "repo": "home://private"}},
 		{name: "unknown agent", code: "invalid_params", detail: "agent", has: "not installed", params: map[string]any{"task": "x", "agent": "ghost"}},
 		{name: "profile", code: "invalid_params", reason: "profile_unknown", detail: "profile", params: map[string]any{"task": "x", "agent": "fake", "profile": "gateway"}},
-		{name: "sync wip", code: "invalid_params", detail: "sync", has: "bundle", params: map[string]any{"task": "x", "agent": "fake", "sync": "wip"}},
-		{name: "sync head", code: "invalid_params", detail: "sync", has: "bundle", params: map[string]any{"task": "x", "agent": "fake", "sync": "head"}},
+		{name: "sync wip without a bundle", code: "invalid_params", detail: "bundleTx", has: "needs bundleTx", params: map[string]any{"task": "x", "agent": "fake", "sync": "wip"}},
+		{name: "sync head without a bundle", code: "invalid_params", detail: "bundleTx", has: "needs bundleTx", params: map[string]any{"task": "x", "agent": "fake", "sync": "head"}},
+		{name: "sync other", code: "invalid_params", detail: "sync", has: "none, wip or head", params: map[string]any{"task": "x", "agent": "fake", "sync": "later"}},
 	}
 	for _, c := range cases {
 		e := delegateFail(t, ts.ctl, c.params)
@@ -737,9 +740,11 @@ func TestDelegateRefusals(t *testing.T) {
 		}
 	}
 	// The unknown agent passed the policy (it is listed) and was refused
-	// at the registry, and the profile and sync refusals come after the
-	// policy and the agent: each left its allowed decision on the chain.
-	if strings.Join(denied, ",") != "delegate.allow,repos.allow" || strings.Join(allowed, ",") != "agent ghost,agent fake,agent fake,agent fake" {
+	// at the registry, and the profile refusal comes after the policy and
+	// the agent; the sync refusals come before the policy (the plan names
+	// the bundle), so they leave no decision. Each of the others left its
+	// allowed decision on the chain.
+	if strings.Join(denied, ",") != "delegate.allow,repos.allow" || strings.Join(allowed, ",") != "agent ghost,agent fake" {
 		t.Fatalf("denied %v allowed %v", denied, allowed)
 	}
 	// A paired principal without the delegate surface gets the surface
@@ -948,5 +953,458 @@ func TestDelegateArtifactsAreReachableThroughResourcesAndPull(t *testing.T) {
 	}
 	if pull.TxID == "" || len(pull.Manifest.Files) != 1 || pull.Manifest.Files[0].Path != changesPatch || pull.Manifest.Files[0].SHA256 != j.Artifacts[0].SHA256 || len(pull.URLs) != 1 {
 		t.Fatalf("pull %+v", pull)
+	}
+}
+
+// The bundled sync (PROTOCOL section 8.3): the repository travels as a
+// git bundle in a push the orchestrator landed on this daemon, and the
+// job's worktree is the bundle cloned under the data root, at the commit
+// the agent's work is diffed against.
+
+// xferView is a delegate server as the transfer test helpers see it.
+func xferView(ts execSrv) xferSrv {
+	return xferSrv{s: ts.s, h: ts.h, ctl: ts.ctl, home: ts.home}
+}
+
+// fileBody is one file of a push: its manifest path and its bytes.
+type fileBody struct {
+	name string
+	body []byte
+}
+
+// pushedFile is a push opened on the daemon: its id and manifest hash.
+type pushedFile struct {
+	tx, hash string
+}
+
+// xferCall is an RPC over the face the caller has: the owner's control
+// face, or the network face as the paired principal.
+func xferCall(t *testing.T, ts execSrv, paired bool, method string, params any) map[string]any {
+	t.Helper()
+	x := xferView(ts)
+	var out map[string]any
+	var e *wire.Error
+	if paired {
+		out, e = pairedRPC(t, x, method, params)
+	} else {
+		out, e = ownerRPC(t, x, method, params)
+	}
+	if e != nil {
+		t.Fatalf("%s: %+v", method, e)
+	}
+	return out
+}
+
+// beginPush opens a push through reeve.transfer.manifest, as the owner or
+// as the paired principal, and uploads nothing: the push is receiving.
+func beginPush(t *testing.T, ts execSrv, paired bool, files ...fileBody) pushedFile {
+	t.Helper()
+	m := transfer.Manifest{ChunkSize: transfer.ChunkSize}
+	for _, f := range files {
+		m.Files = append(m.Files, wire.ManifestFile{Path: f.name, Size: int64(len(f.body)), SHA256: digestOfBytes(f.body), Mode: 0o644})
+		m.TotalBytes += int64(len(f.body))
+	}
+	out := xferCall(t, ts, paired, "reeve.transfer.manifest", map[string]any{"manifest": m})
+	return pushedFile{tx: out["txId"].(string), hash: out["manifestHash"].(string)}
+}
+
+// pushFiles is beginPush with every chunk uploaded and the push finalized
+// under home://inbox/<tx>, through the real transfer RPCs.
+func pushFiles(t *testing.T, ts execSrv, paired bool, files ...fileBody) pushedFile {
+	t.Helper()
+	p := uploadPush(t, ts, paired, files...)
+	xferCall(t, ts, paired, "reeve.transfer.finalize", map[string]any{"txId": p.tx, "manifestHash": p.hash})
+	return p
+}
+
+// uploadPush is pushFiles without the finalize: every chunk is in the
+// store, the push is committed, and nothing is on disk at Staged yet.
+func uploadPush(t *testing.T, ts execSrv, paired bool, files ...fileBody) pushedFile {
+	t.Helper()
+	p := beginPush(t, ts, paired, files...)
+	x := xferView(ts)
+	face := x.ctl
+	if paired {
+		face = x.h
+	}
+	stream := []byte{}
+	for _, f := range files {
+		stream = append(stream, f.body...)
+	}
+	for n := range transfer.ChunkCount(int64(len(stream))) {
+		part := stream[n*transfer.ChunkSize : min((n+1)*transfer.ChunkSize, len(stream))]
+		if rec := putChunkOn(face, p.tx, n, part, sha(part)); rec.Code != http.StatusOK {
+			t.Fatalf("put chunk %d: %d %s", n, rec.Code, rec.Body.String())
+		}
+	}
+	return p
+}
+
+// wipCommit adds a second commit on branch wip in dir, with wip.txt, and
+// answers its id; main stays checked out, so HEAD is the first commit.
+func wipCommit(t *testing.T, dir string) string {
+	t.Helper()
+	testGit(t, dir, "checkout", "-q", "-b", "wip")
+	if err := os.WriteFile(filepath.Join(dir, "wip.txt"), []byte("work in progress\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	testGit(t, dir, "add", "-A")
+	testGit(t, dir, "-c", "user.name=t", "-c", "user.email=t@example.com", "-c", "commit.gpgsign=false", "commit", "-q", "-m", "wip")
+	wip := strings.TrimSpace(testGit(t, dir, "rev-parse", "HEAD"))
+	testGit(t, dir, "checkout", "-q", "main")
+	return wip
+}
+
+// gitBundle builds a bundle of the repository at dir with its HEAD and
+// the wip branch, as the originating side does, and answers its bytes.
+func gitBundle(t *testing.T, dir string) []byte {
+	t.Helper()
+	p := filepath.Join(t.TempDir(), "repo.bundle")
+	testGit(t, dir, "bundle", "create", p, "HEAD", "refs/heads/wip")
+	b, err := os.ReadFile(p)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return b
+}
+
+// logLines is the job's log.line payloads that contain s.
+func logLines(evs []wire.Event, s string) []string {
+	var out []string
+	for _, e := range evs {
+		if e.Kind == wire.EvLogLine && strings.Contains(string(e.Payload), s) {
+			out = append(out, string(e.Payload))
+		}
+	}
+	return out
+}
+
+// worktreeFailed waits for the job and checks it failed in syncing with
+// reason worktree and nothing at the worktree path.
+func worktreeFailed(t *testing.T, ts execSrv, j wire.Job, wt string) []wire.Event {
+	t.Helper()
+	if j = waitTerminal(t, ts, j.JobID); j.State != wire.JobFailed {
+		t.Fatalf("%s %+v", j.State, j.Result)
+	}
+	evs := events(t, ts, j.JobID)
+	if ps := decodePhase(t, terminalPhase(t, evs)); ps.Phase != wire.JobFailed || ps.Reason != reasonWorktree {
+		t.Fatalf("terminal phase %+v", ps)
+	}
+	if _, err := os.Stat(wt); !os.IsNotExist(err) {
+		t.Fatalf("the worktree %s was left behind (%v)", wt, err)
+	}
+	return evs
+}
+
+// sync wip end to end: a repository with a WIP commit is bundled and
+// pushed through the real transfer RPCs; the job's worktree is the bundle
+// at the WIP commit, the agent's change comes back as changes.patch and
+// as reeve's commit on top of it, and the stored plan references the
+// push's manifest instead of the repository.
+func TestDelegateSyncWIPEndToEnd(t *testing.T) {
+	fa := &fakeAdapter{name: "fake", status: agents.Status{Installed: true, Auth: agents.AuthReady}}
+	var wipContent string
+	fa.script = func(ctx context.Context, s agents.Session, sink agents.Sink) (agents.Result, error) {
+		// A file only the WIP commit has: the worktree is its tree.
+		b, err := os.ReadFile(filepath.Join(s.Worktree, "wip.txt"))
+		if err != nil {
+			return agents.Result{}, err
+		}
+		wipContent = string(b)
+		if b, err = os.ReadFile(filepath.Join(s.Worktree, "README.md")); err != nil || string(b) != "base\n" {
+			return agents.Result{}, fmt.Errorf("README.md %q %v", b, err)
+		}
+		if err := os.WriteFile(filepath.Join(s.Worktree, "hello.txt"), []byte("hello\n"), 0o600); err != nil {
+			return agents.Result{}, err
+		}
+		return agents.Result{Message: "done"}, nil
+	}
+	ts := newDelegateServer(t, identity.Chain{}, delegateRules(), fa, nil)
+	dir := filepath.Join(ts.home, "src", "api")
+	initRepo(t, dir)
+	wip := wipCommit(t, dir)
+	push := pushFiles(t, ts, false, fileBody{"repo.bundle", gitBundle(t, dir)})
+	if _, err := os.Stat(filepath.Join(ts.home, "inbox", push.tx, "repo.bundle")); err != nil {
+		t.Fatalf("the push did not land: %v", err)
+	}
+	j := delegateRPC(t, ts.ctl, map[string]any{"task": "add a file", "agent": "fake", "repo": "home://src/api", "sync": "wip", "bundleTx": push.tx, "baseCommit": wip})
+	if j.State != wire.JobWorking || j.Phase != phaseSyncing {
+		t.Fatalf("job as answered %+v", j)
+	}
+	j = waitTerminal(t, ts, j.JobID)
+	if j.State != wire.JobCompleted {
+		t.Fatalf("%s %+v", j.State, j.Result)
+	}
+	if wipContent != "work in progress\n" {
+		t.Fatalf("the worktree's wip.txt %q", wipContent)
+	}
+	if j.Result == nil || j.Result.BaseCommit != wip || j.Result.HeadCommit == "" || j.Result.HeadCommit == wip {
+		t.Fatalf("result %+v (wip %s)", j.Result, wip)
+	}
+	// The worktree is named after the repository and the job, under the
+	// data root, and its HEAD is reeve's commit on top of the WIP commit.
+	s := fa.last()
+	wt := filepath.Join(realPath(t, ts.home), "worktrees", "api-"+j.JobID)
+	if filepath.Clean(s.Worktree) != filepath.Clean(wt) {
+		t.Fatalf("worktree %s, wanted %s", s.Worktree, wt)
+	}
+	if out := strings.TrimSpace(testGit(t, wt, "rev-parse", "HEAD")); out != j.Result.HeadCommit {
+		t.Fatalf("worktree HEAD %s, job head %s", out, j.Result.HeadCommit)
+	}
+	if out := strings.TrimSpace(testGit(t, wt, "log", "-1", "--format=%P")); out != wip {
+		t.Fatalf("the commit's parent is %s, not the WIP commit %s", out, wip)
+	}
+	if out := strings.TrimSpace(testGit(t, wt, "diff", "--name-only", wip, "HEAD")); out != "hello.txt" {
+		t.Fatalf("the diff against the base names %q", out)
+	}
+	patch, err := os.ReadFile(filepath.Join(ts.home, "artifacts", j.JobID, changesPatch))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(string(patch), "diff --git a/hello.txt") || !strings.Contains(string(patch), "+hello") || strings.Contains(string(patch), "wip.txt") {
+		t.Fatalf("patch %s", patch)
+	}
+	if ps := decodePhase(t, terminalPhase(t, events(t, ts, j.JobID))); ps.Phase != wire.JobCompleted || ps.Summary.Result == nil || ps.Summary.Result.BaseCommit != wip {
+		t.Fatalf("terminal phase %+v", ps)
+	}
+	// The stored plan: the sync as asked, no repository, the push's manifest.
+	sp, ok, err := ts.s.opt.Jobs.Plan(j.PlanID)
+	if err != nil || !ok {
+		t.Fatalf("stored plan: %v %v", ok, err)
+	}
+	if sp.Plan.Delegate == nil || sp.Plan.Delegate.Sync != "wip" || sp.Plan.Delegate.Repo != "" || sp.Plan.Delegate.Task != "add a file" {
+		t.Fatalf("stored plan %+v", sp.Plan.Delegate)
+	}
+	if len(sp.Plan.Transfers) != 1 || sp.Plan.Transfers[0].ManifestHash != push.hash || sp.Plan.Transfers[0].Direction != wire.OpTransferPush {
+		t.Fatalf("stored plan transfers %+v (hash %s)", sp.Plan.Transfers, push.hash)
+	}
+	var decisions []audit.Row
+	for _, row := range auditRows(t, ts.home) {
+		if row.Kind == "decision" {
+			decisions = append(decisions, row)
+		}
+	}
+	if len(decisions) != 1 || decisions[0].Op != wire.OpDelegate || decisions[0].Outcome != "allowed" || !strings.Contains(decisions[0].Detail, "bundle "+push.tx) || strings.Contains(decisions[0].Detail, "add a file") {
+		t.Fatalf("decision rows %+v", decisions)
+	}
+}
+
+// sync head: the base is the bundle's HEAD; a baseCommit that is not it
+// fails in syncing with both named, and nothing of the clone stays.
+func TestDelegateSyncHeadFromABundle(t *testing.T) {
+	fa := &fakeAdapter{name: "fake", status: agents.Status{Installed: true, Auth: agents.AuthReady}}
+	var sawWIP bool
+	fa.script = func(ctx context.Context, s agents.Session, sink agents.Sink) (agents.Result, error) {
+		if _, err := os.Stat(filepath.Join(s.Worktree, "wip.txt")); err == nil {
+			sawWIP = true
+		}
+		if err := os.WriteFile(filepath.Join(s.Worktree, "hello.txt"), []byte("hello\n"), 0o600); err != nil {
+			return agents.Result{}, err
+		}
+		return agents.Result{Message: "done"}, nil
+	}
+	ts := newDelegateServer(t, identity.Chain{}, delegateRules(), fa, nil)
+	dir := filepath.Join(ts.home, "src", "api")
+	head := initRepo(t, dir)
+	wip := wipCommit(t, dir)
+	push := pushFiles(t, ts, false, fileBody{"repo.bundle", gitBundle(t, dir)})
+	j := waitTerminal(t, ts, delegateRPC(t, ts.ctl, map[string]any{"task": "x", "agent": "fake", "repo": "home://src/api", "sync": "head", "bundleTx": push.tx, "baseCommit": head}).JobID)
+	if j.State != wire.JobCompleted || sawWIP {
+		t.Fatalf("%s %+v (wip.txt in the worktree: %v)", j.State, j.Result, sawWIP)
+	}
+	if j.Result == nil || j.Result.BaseCommit != head || j.Result.HeadCommit == head {
+		t.Fatalf("result %+v (head %s)", j.Result, head)
+	}
+	if out := strings.TrimSpace(testGit(t, fa.last().Worktree, "log", "-1", "--format=%P")); out != head {
+		t.Fatalf("the commit's parent is %s, not the HEAD %s", out, head)
+	}
+	// The WIP commit is in the bundle but is not its HEAD.
+	j = delegateRPC(t, ts.ctl, map[string]any{"task": "x", "agent": "fake", "repo": "home://src/api", "sync": "head", "bundleTx": push.tx, "baseCommit": wip})
+	wt := filepath.Join(realPath(t, ts.home), "worktrees", "api-"+j.JobID)
+	evs := worktreeFailed(t, ts, j, wt)
+	if lines := logLines(evs, head); len(lines) != 1 || !strings.Contains(lines[0], wip) {
+		t.Fatalf("log lines %v", logLines(evs, "HEAD"))
+	}
+	if fa.started() != 1 {
+		t.Fatalf("the agent started %d times", fa.started())
+	}
+	// A WIP commit the bundle does not carry fails the same way.
+	missing := strings.Repeat("0123456789abcdef", 3)[:40]
+	j = delegateRPC(t, ts.ctl, map[string]any{"task": "x", "agent": "fake", "repo": "home://src/api", "sync": "wip", "bundleTx": push.tx, "baseCommit": missing})
+	wt = filepath.Join(realPath(t, ts.home), "worktrees", "api-"+j.JobID)
+	evs = worktreeFailed(t, ts, j, wt)
+	if lines := logLines(evs, missing); len(lines) != 1 {
+		t.Fatalf("log lines %v", logLines(evs, "commit"))
+	}
+	// A corrupt bundle: git's stderr is the log line, and no worktree.
+	junk := make([]byte, 4096)
+	if _, err := rand.Read(junk); err != nil {
+		t.Fatal(err)
+	}
+	bad := pushFiles(t, ts, false, fileBody{"repo.bundle", junk})
+	j = delegateRPC(t, ts.ctl, map[string]any{"task": "x", "agent": "fake", "repo": "home://src/api", "sync": "wip", "bundleTx": bad.tx, "baseCommit": wip})
+	wt = filepath.Join(realPath(t, ts.home), "worktrees", "api-"+j.JobID)
+	evs = worktreeFailed(t, ts, j, wt)
+	if lines := logLines(evs, "'"+filepath.Join(realPath(t, ts.home), "inbox", bad.tx, "repo.bundle")+"'"); len(lines) != 1 || !strings.Contains(lines[0], "bundle verify") {
+		t.Fatalf("no log line carries git's stderr: %v", logLines(evs, "bundle"))
+	}
+	if fa.started() != 1 {
+		t.Fatalf("the agent started %d times", fa.started())
+	}
+	if entries, _ := os.ReadDir(filepath.Join(ts.home, "worktrees")); len(entries) != 1 {
+		t.Fatalf("worktrees left behind: %v", entries)
+	}
+}
+
+// Every refusal of a bundled sync before a job exists, the principal's
+// own push, and a repository outside repos.allow that travels as a bundle.
+func TestDelegateBundleRefusals(t *testing.T) {
+	fa := &fakeAdapter{name: "fake", status: agents.Status{Installed: true, Auth: agents.AuthReady}}
+	ts := newDelegateServer(t, identity.Chain{}, delegateRules(), fa, nil)
+	dir := filepath.Join(ts.home, "src", "api")
+	head := initRepo(t, dir)
+	wip := wipCommit(t, dir)
+	bundle := gitBundle(t, dir)
+	good := pushFiles(t, ts, false, fileBody{"repo.bundle", bundle})
+	two := pushFiles(t, ts, false, fileBody{"repo.bundle", bundle}, fileBody{"README.md", []byte("base\n")})
+	begun := beginPush(t, ts, false, fileBody{"repo.bundle", bundle})
+	st := xferCall(t, ts, false, "reeve.transfer.status", map[string]any{"txId": begun.tx})
+	if st["state"] != transfer.StateReceiving {
+		t.Fatalf("a push that only began is %v", st["state"])
+	}
+	// Committed: every chunk is stored and verified, as a finalize that
+	// died before landing them leaves the record; nothing is at Staged.
+	committed := uploadPush(t, ts, false, fileBody{"repo.bundle", bundle})
+	if _, e := ts.s.transfers().Commit(committed.tx); e != nil {
+		t.Fatalf("commit: %v", e)
+	}
+	st = xferCall(t, ts, false, "reeve.transfer.status", map[string]any{"txId": committed.tx})
+	if st["state"] != transfer.StateCommitted {
+		t.Fatalf("an uploaded push is %v, want committed", st["state"])
+	}
+	cases := []struct {
+		name, detail, has string
+		params            map[string]any
+	}{
+		{name: "wip without bundleTx", detail: "bundleTx", has: `sync "wip" needs bundleTx`, params: map[string]any{"task": "x", "agent": "fake", "sync": "wip", "baseCommit": wip}},
+		{name: "bundleTx with sync none", detail: "bundleTx", has: "arrives only with sync wip or head", params: map[string]any{"task": "x", "agent": "fake", "sync": "none", "bundleTx": good.tx}},
+		{name: "bundleTx with no sync", detail: "bundleTx", has: "arrives only with sync wip or head", params: map[string]any{"task": "x", "agent": "fake", "bundleTx": good.tx}},
+		{name: "baseCommit with sync none", detail: "baseCommit", has: "arrives only with sync wip or head", params: map[string]any{"task": "x", "agent": "fake", "baseCommit": wip}},
+		{name: "baseCommit missing", detail: "baseCommit", has: "needs baseCommit", params: map[string]any{"task": "x", "agent": "fake", "sync": "wip", "bundleTx": good.tx}},
+		{name: "baseCommit not hex", detail: "baseCommit", has: "not a commit id", params: map[string]any{"task": "x", "agent": "fake", "sync": "wip", "bundleTx": good.tx, "baseCommit": "zz" + wip[2:]}},
+		{name: "baseCommit uppercase", detail: "baseCommit", has: "not a commit id", params: map[string]any{"task": "x", "agent": "fake", "sync": "wip", "bundleTx": good.tx, "baseCommit": strings.ToUpper(wip)}},
+		{name: "baseCommit short", detail: "baseCommit", has: "not a commit id", params: map[string]any{"task": "x", "agent": "fake", "sync": "wip", "bundleTx": good.tx, "baseCommit": wip[:39]}},
+		{name: "unknown bundleTx", detail: "bundleTx", has: `no push "t-ffffff"`, params: map[string]any{"task": "x", "agent": "fake", "sync": "wip", "bundleTx": "t-ffffff", "baseCommit": wip}},
+		{name: "bundleTx not a transfer id", detail: "bundleTx", has: "is not a transfer id", params: map[string]any{"task": "x", "agent": "fake", "sync": "wip", "bundleTx": "../inbox", "baseCommit": wip}},
+		{name: "bundleTx with a path", detail: "bundleTx", has: "is not a transfer id", params: map[string]any{"task": "x", "agent": "fake", "sync": "wip", "bundleTx": good.tx + "/../x", "baseCommit": wip}},
+		{name: "push not landed", detail: "bundleTx", has: "is receiving, not landed", params: map[string]any{"task": "x", "agent": "fake", "sync": "wip", "bundleTx": begun.tx, "baseCommit": wip}},
+		{name: "push committed, not finalized", detail: "bundleTx", has: "is committed, not landed: finalize lands a push", params: map[string]any{"task": "x", "agent": "fake", "sync": "wip", "bundleTx": committed.tx, "baseCommit": wip}},
+		{name: "push with two files", detail: "bundleTx", has: "carries 2 files, want one bundle", params: map[string]any{"task": "x", "agent": "fake", "sync": "head", "bundleTx": two.tx, "baseCommit": head}},
+	}
+	for _, c := range cases {
+		e := delegateFail(t, ts.ctl, c.params)
+		if e == nil {
+			t.Fatalf("%s: answered a job", c.name)
+		}
+		if e.Code != wire.CodeInvalidParams || e.Data.Reason != "invalid_params" || e.Data.Detail != c.detail || !strings.Contains(e.Message, c.has) {
+			t.Fatalf("%s: %+v", c.name, e)
+		}
+	}
+	if js, _ := ts.s.opt.Jobs.Jobs(""); len(js) != 0 {
+		t.Fatalf("jobs %v", js)
+	}
+	if fa.started() != 0 {
+		t.Fatal("an agent started for a refused job")
+	}
+
+	// A paired principal with the delegate and transfer surfaces may use
+	// only its own pushes: the owner's is the policy's denial.
+	res := surfaceResolver{subject: "pair:ed19:aaaa", surfaces: []string{policy.SurfaceDelegate, policy.SurfaceTransfer}}
+	paired := newDelegateServer(t, res, delegateRules(), fa, nil)
+	pdir := filepath.Join(paired.home, "src", "api")
+	initRepo(t, pdir)
+	wip2 := wipCommit(t, pdir)
+	bundle = gitBundle(t, pdir)
+	owners := pushFiles(t, paired, false, fileBody{"repo.bundle", bundle})
+	e := delegateFail(t, paired.h, map[string]any{"task": "x", "agent": "fake", "sync": "wip", "bundleTx": owners.tx, "baseCommit": wip2})
+	if e == nil || e.Code != wire.CodePolicyDenied || e.Data.Reason != "policy_denied" || e.Data.Rule != bundleRule || !strings.Contains(e.Message, "another principal") {
+		t.Fatalf("the owner's push as a paired principal: %+v", e)
+	}
+	if js, _ := paired.s.opt.Jobs.Jobs(""); len(js) != 0 {
+		t.Fatalf("jobs %v", js)
+	}
+	// Its own push: the job runs, with the plan as the owner's would be.
+	own := pushFiles(t, paired, true, fileBody{"repo.bundle", bundle})
+	j := delegateRPC(t, paired.h, map[string]any{"task": "x", "agent": "fake", "sync": "wip", "bundleTx": own.tx, "baseCommit": wip2})
+	if j = waitTerminal(t, paired, j.JobID); j.State != wire.JobCompleted || j.Principal != "pair:ed19:aaaa" {
+		t.Fatalf("own push: %s principal %q %+v", j.State, j.Principal, j.Result)
+	}
+	if j.Result == nil || j.Result.BaseCommit != wip2 {
+		t.Fatalf("own push: %+v", j.Result)
+	}
+	sp, ok, err := paired.s.opt.Jobs.Plan(j.PlanID)
+	if err != nil || !ok || len(sp.Plan.Transfers) != 1 || sp.Plan.Transfers[0].ManifestHash != own.hash || sp.Plan.Delegate.Repo != "" {
+		t.Fatalf("stored plan %+v (%v %v)", sp.Plan, ok, err)
+	}
+
+	// A repository outside repos.allow is not refused when it travels as
+	// a bundle: the plan has no repository to check.
+	j = delegateRPC(t, ts.ctl, map[string]any{"task": "x", "agent": "fake", "repo": "home://private/api", "sync": "wip", "bundleTx": good.tx, "baseCommit": wip})
+	if j = waitTerminal(t, ts, j.JobID); j.State != wire.JobCompleted || j.Result == nil || j.Result.BaseCommit != wip {
+		t.Fatalf("a bundled repository outside repos.allow: %s %+v", j.State, j.Result)
+	}
+	sp, ok, err = ts.s.opt.Jobs.Plan(j.PlanID)
+	if err != nil || !ok || sp.Plan.Delegate.Repo != "" || len(sp.Plan.Transfers) != 1 || sp.Plan.Transfers[0].ManifestHash != good.hash || sp.Plan.Transfers[0].Direction != wire.OpTransferPush {
+		t.Fatalf("stored plan %+v (%v %v)", sp.Plan, ok, err)
+	}
+	if filepath.Base(fa.last().Worktree) != "api-"+j.JobID {
+		t.Fatalf("worktree %s", fa.last().Worktree)
+	}
+	// With no bundle, the same repository is still denied.
+	e = delegateFail(t, ts.ctl, map[string]any{"task": "x", "agent": "fake", "repo": "home://private/api"})
+	if e == nil || e.Code != wire.CodePolicyDenied || e.Data.Rule != "repos.allow" {
+		t.Fatalf("repo outside repos.allow without a bundle: %+v", e)
+	}
+}
+
+// The worktree of a bundled sync is named after the repository as the
+// caller spelled it, or "repo" when nothing usable is left of it; and the
+// daemon's own GIT_DIR does not leak into the clone.
+func TestDelegateBundleWorktreeName(t *testing.T) {
+	fa := &fakeAdapter{name: "fake", status: agents.Status{Installed: true, Auth: agents.AuthReady}}
+	fa.script = func(ctx context.Context, s agents.Session, sink agents.Sink) (agents.Result, error) {
+		if err := os.WriteFile(filepath.Join(s.Worktree, "hello.txt"), []byte("hello\n"), 0o600); err != nil {
+			return agents.Result{}, err
+		}
+		return agents.Result{Message: "done"}, nil
+	}
+	ts := newDelegateServer(t, identity.Chain{}, delegateRules(), fa, nil)
+	dir := filepath.Join(ts.home, "src", "My Repo (v2)")
+	initRepo(t, dir)
+	wip := wipCommit(t, dir)
+	push := pushFiles(t, ts, false, fileBody{"repo.bundle", gitBundle(t, dir)})
+	for repo, want := range map[string]string{"home://src/api": "api", "/": "repo", "": "repo", "home://src/..": "repo", "home://src/My Repo (v2)/": "MyRepov2"} {
+		j := waitTerminal(t, ts, delegateRPC(t, ts.ctl, map[string]any{"task": "x", "agent": "fake", "repo": repo, "sync": "wip", "bundleTx": push.tx, "baseCommit": wip}).JobID)
+		if j.State != wire.JobCompleted {
+			t.Fatalf("repo %q: %s %+v", repo, j.State, j.Result)
+		}
+		if base := filepath.Base(fa.last().Worktree); base != want+"-"+j.JobID {
+			t.Fatalf("repo %q: worktree %s, wanted %s", repo, base, want+"-"+j.JobID)
+		}
+	}
+	// The daemon started inside a git work tree: its GIT_DIR, GIT_WORK_TREE
+	// and GIT_INDEX_FILE say nothing about the job's worktree.
+	t.Setenv("GIT_DIR", filepath.Join(dir, ".git"))
+	t.Setenv("GIT_WORK_TREE", dir)
+	t.Setenv("GIT_INDEX_FILE", filepath.Join(dir, ".git", "index"))
+	j := waitTerminal(t, ts, delegateRPC(t, ts.ctl, map[string]any{"task": "x", "agent": "fake", "repo": "home://src/api", "sync": "wip", "bundleTx": push.tx, "baseCommit": wip}).JobID)
+	if j.State != wire.JobCompleted || j.Result == nil || j.Result.BaseCommit != wip || j.Result.HeadCommit == wip {
+		t.Fatalf("with GIT_DIR set: %s %+v (wip %s)", j.State, j.Result, wip)
+	}
+	if b, err := os.ReadFile(filepath.Join(fa.last().Worktree, "wip.txt")); err != nil || string(b) != "work in progress\n" {
+		t.Fatalf("wip.txt %q %v", b, err)
+	}
+	if b, err := os.ReadFile(filepath.Join(ts.home, "artifacts", j.JobID, changesPatch)); err != nil || !strings.Contains(string(b), "hello.txt") {
+		t.Fatalf("patch %q %v", b, err)
 	}
 }

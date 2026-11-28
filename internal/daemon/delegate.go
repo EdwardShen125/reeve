@@ -12,6 +12,7 @@ import (
 	"io/fs"
 	"os"
 	osexec "os/exec"
+	"path"
 	"path/filepath"
 	"strconv"
 	"strings"
@@ -28,11 +29,12 @@ import (
 // A delegate job (PROTOCOL section 8.2) hands a task to the agent installed
 // on this node. reeve.delegate runs the gates and answers a job already
 // working in its syncing phase; a goroutine then drives it through syncing
-// (a worktree: the repository on this node at its HEAD, or an empty
-// directory), running (the adapter, with a Sink over the job's events and
-// approvals) and finalizing (changes.patch, the declared outputs, the
-// commit, usage.report and the summary). This slice syncs nothing: a
-// repository travels as a bundle with a later milestone.
+// (a worktree: a scratch directory, the repository on this node at its
+// HEAD, or the bundle of a push the orchestrator landed on this daemon
+// before calling, cloned and put at the commit the work is diffed against
+// — section 8.3), running (the adapter, with a Sink over the job's events
+// and approvals) and finalizing (changes.patch, the declared outputs, the
+// commit, usage.report and the summary).
 
 // The phases inside working; Job.Phase carries them (wire: phases are not
 // states).
@@ -71,9 +73,25 @@ const (
 	changesPatch = "changes.patch"
 	commitAuthor = "reeve"
 	commitEmail  = "reeve@localhost"
-
-	syncBundleLater = "a repository travels as a bundle (HEAD plus a WIP commit), which arrives with a later milestone; sync accepts \"none\" only on this target"
 )
+
+// The sync modes (PROTOCOL section 8.2): none is the repository as this
+// node has it, or a scratch directory; wip and head travel as a bundle,
+// HEAD plus the dirty tree as a WIP commit, materialized as a worktree
+// under the data root (section 8.3). baseCommit is the WIP commit for
+// wip and the repository's HEAD for head.
+const (
+	syncNone = "none"
+	syncWIP  = "wip"
+	syncHead = "head"
+)
+
+// bundleRule is the rule a push of another principal is refused under.
+const bundleRule = "bundle_tx"
+
+// worktreeNameMax bounds the repository's part of a worktree's name: the
+// spelling is the caller's, so nothing keeps it short.
+const worktreeNameMax = 64
 
 // defaultDelegateCeiling bounds an adapter run when neither timeoutSec nor
 // durations.maxSec names a bound: an agent waiting on a prompt nothing can
@@ -82,7 +100,9 @@ var defaultDelegateCeiling = time.Hour
 
 // delegateParams is reeve.delegate's params as PROTOCOL section 7 spells
 // them: the same keys as mcpface.DelegateRequest, so the face's request
-// decodes straight into it.
+// decodes straight into it, plus bundleTx and baseCommit, which the proxy
+// sends with sync wip or head: the push of one git bundle it landed on
+// this daemon, and the commit the agent's work is diffed against.
 type delegateParams struct {
 	Target     string `json:"target"`
 	Task       string `json:"task"`
@@ -92,6 +112,8 @@ type delegateParams struct {
 	Sync       string `json:"sync,omitempty"`
 	SessionID  string `json:"sessionId,omitempty"`
 	TimeoutSec int    `json:"timeoutSec,omitempty"`
+	BundleTx   string `json:"bundleTx,omitempty"`
+	BaseCommit string `json:"baseCommit,omitempty"`
 }
 
 // delegate is reeve.delegate: the params, the policy, the agent, then the
@@ -123,24 +145,33 @@ func (s *Server) delegate(ctx context.Context, principal wire.Principal, p deleg
 	if agent == "" {
 		agent = s.opt.Config.Policy.Delegate.Default
 	}
+	// The sync: none, or a bundle the caller pushed to this daemon. The
+	// plan records what was asked; the policy reads it as asked. A bundled
+	// repository is not on this node: the agent works in a worktree under
+	// the data root and the repository travels as a transfer, so the plan
+	// references the push's manifest and names no repository, which needs
+	// no repos.allow rule.
+	bundle, werr := s.bundledSync(principal, p)
+	if werr != nil {
+		return wire.Job{}, werr
+	}
 	jobID := newID("j")
-	// The plan records what was asked; the policy reads it as asked (no
-	// repository is a scratch worktree, which needs no repos.allow rule).
 	plan := wire.Plan{
 		PlanID: newID("p"), Op: wire.OpDelegate, Target: name, TimeoutSec: p.TimeoutSec,
 		Delegate: &wire.DelegatePlan{Agent: agent, Task: task, Repo: p.Repo, Sync: p.Sync, SessionID: p.SessionID, Profile: p.Profile},
 	}
+	if bundle != nil {
+		plan.Delegate.Repo = ""
+		plan.Transfers = []wire.TransferRef{{ManifestHash: bundle.manifestHash, Direction: wire.OpTransferPush}}
+	}
 	d := s.opt.Policy.Evaluate(principal, plan)
-	s.auditDecision(principal, wire.OpDelegate, delegateAuditDetail(agent, p.Repo), d)
+	s.auditDecision(principal, wire.OpDelegate, delegateAuditDetail(agent, p.Repo, bundle), d)
 	if !d.Allowed {
 		return wire.Job{}, toWireError(d.Err(plan.PlanID))
 	}
 	adapter, st, werr := s.delegateAgent(ctx, agent)
 	if werr != nil {
 		return wire.Job{}, werr
-	}
-	if p.Sync != "" && p.Sync != "none" {
-		return wire.Job{}, invalidParam("sync", "sync %q: %s", p.Sync, syncBundleLater)
 	}
 	if p.Profile != "" {
 		return wire.Job{}, profileUnknown(p.Profile)
@@ -174,7 +205,7 @@ func (s *Server) delegate(ctx context.Context, principal wire.Principal, p deleg
 	if adapter == nil {
 		go s.delegateAuthRequired(jctx, rr, j, agent, st)
 	} else {
-		go s.runDelegate(jctx, rr, j, plan, principal, adapter, ceiling)
+		go s.runDelegate(jctx, rr, j, plan, principal, adapter, ceiling, bundle)
 	}
 	j, _, _ = s.opt.Jobs.Job(jobID)
 	return j, nil
@@ -197,12 +228,105 @@ func profileUnknown(profile string) *wire.Error {
 }
 
 // delegateAuditDetail is what a delegate decision's audit row says: the
-// agent and the repository, never the task.
-func delegateAuditDetail(agent, repo string) string {
-	if repo == "" {
-		return "agent " + agent
+// agent, and the repository or the bundle's push; never the task.
+func delegateAuditDetail(agent, repo string, bundle *bundleSync) string {
+	switch {
+	case bundle != nil:
+		return "agent " + agent + " bundle " + bundle.bundleTx
+	case repo != "":
+		return "agent " + agent + " repo " + repo
 	}
-	return "agent " + agent + " repo " + repo
+	return "agent " + agent
+}
+
+// bundleSync is a bundled sync (wip or head) as the job's goroutine needs
+// it beyond the plan: the push of the bundle, the commit the agent's work
+// is diffed against, the push's manifest hash the plan references, and
+// the repository as the caller spelled it, which names the worktree and
+// is never resolved on this machine.
+type bundleSync struct {
+	sync         string
+	repo         string
+	bundleTx     string
+	baseCommit   string
+	manifestHash string
+}
+
+// bundledSync is reeve.delegate's sync, checked before a job exists: none
+// (or nothing), or wip or head, which need bundleTx, a push of exactly
+// one git bundle landed on this daemon by the caller, and baseCommit, the
+// commit the agent's work is diffed against. With none, neither arrives.
+// The push is looked up as the transfer methods look one up: the store's
+// own rule for an id, then the record. A malformed parameter is
+// invalid_params under its name; a push of another principal is the
+// policy's denial, as a paired principal may touch only its own transfers.
+func (s *Server) bundledSync(principal wire.Principal, p delegateParams) (*bundleSync, *wire.Error) {
+	switch p.Sync {
+	case "", syncNone:
+		if p.BundleTx != "" {
+			return nil, invalidParam("bundleTx", "bundleTx %q arrives only with sync wip or head", p.BundleTx)
+		}
+		if p.BaseCommit != "" {
+			return nil, invalidParam("baseCommit", "baseCommit %q arrives only with sync wip or head", p.BaseCommit)
+		}
+		return nil, nil
+	case syncWIP, syncHead:
+	default:
+		return nil, invalidParam("sync", "sync %q: none, wip or head", p.Sync)
+	}
+	if p.BundleTx == "" {
+		return nil, invalidParam("bundleTx", "sync %q needs bundleTx, a pushed git bundle", p.Sync)
+	}
+	if p.BaseCommit == "" {
+		return nil, invalidParam("baseCommit", "sync %q needs baseCommit, the commit the work is diffed against: 40 or 64 lowercase hex digits", p.Sync)
+	}
+	if !isCommitID(p.BaseCommit) {
+		return nil, invalidParam("baseCommit", "baseCommit %q is not a commit id: 40 or 64 lowercase hex digits", p.BaseCommit)
+	}
+	rec, e := s.transfers().Get(p.BundleTx)
+	if e != nil {
+		if e.Data != nil {
+			switch e.Data.Reason {
+			case "transferId":
+				return nil, invalidParam("bundleTx", "bundleTx %q is not a transfer id", p.BundleTx)
+			case "transfer_unknown":
+				return nil, invalidParam("bundleTx", "no push %q", p.BundleTx)
+			}
+		}
+		return nil, e
+	}
+	if rec.Direction != transfer.DirectionPush {
+		return nil, invalidParam("bundleTx", "transfer %q is a %s, not a pushed bundle", p.BundleTx, rec.Direction)
+	}
+	// Only a finalized push is on disk: committed means the chunks are
+	// all in the store, and finalize is what lands them at Staged.
+	if rec.State != transfer.StateFinalized {
+		return nil, invalidParam("bundleTx", "push %q is %s, not landed: finalize lands a push", p.BundleTx, rec.State)
+	}
+	if !principal.Owner && rec.Principal != principal.Subject {
+		e := wire.Errf(wire.CodePolicyDenied, "policy_denied", "push %s belongs to another principal", p.BundleTx)
+		e.Data.Rule, e.Data.Detail = bundleRule, "bundleTx"
+		return nil, e
+	}
+	if len(rec.Manifest.Files) != 1 {
+		return nil, invalidParam("bundleTx", "push %q carries %d files, want one bundle", p.BundleTx, len(rec.Manifest.Files))
+	}
+	return &bundleSync{sync: p.Sync, repo: p.Repo, bundleTx: p.BundleTx, baseCommit: p.BaseCommit, manifestHash: rec.Manifest.ManifestHash}, nil
+}
+
+// isCommitID reports whether s is an object id as git spells it: 40 hex
+// digits (sha1) or 64 (sha256), lowercase.
+func isCommitID(s string) bool {
+	if len(s) != 40 && len(s) != 64 {
+		return false
+	}
+	for i := 0; i < len(s); i++ {
+		if c := s[i]; c >= '0' && c <= '9' || c >= 'a' && c <= 'f' {
+			continue
+		}
+		return false
+	}
+	return true
 }
 
 // delegateAgent answers the adapter a plan names once its Detect ran: an
@@ -234,22 +358,58 @@ func (s *Server) delegateAgent(ctx context.Context, name string) (agents.Adapter
 	return adapter, st, nil
 }
 
-// worktreePath is the job's worktree under the data root (ARCHITECTURE
-// section 6): worktrees/<repo>-<jobId> for a repository, worktrees/<jobId>
-// for a scratch one. The data root is taken through its symlinks so the
-// path the policy checked is the path that gets created.
-func (s *Server) worktreePath(jobID, repo string) string {
+// dataHome is the data root through its symlinks, so the paths built on
+// it are the ones that get created; the root as configured when it cannot
+// be resolved.
+func (s *Server) dataHome() string {
 	home, err := filepath.EvalSymlinks(s.opt.Home)
 	if err != nil {
-		home = s.opt.Home
+		return s.opt.Home
 	}
+	return home
+}
+
+// worktreePath is the job's worktree under the data root (ARCHITECTURE
+// section 6): worktrees/<repo>-<jobId> for a repository, worktrees/<jobId>
+// for a scratch one.
+func (s *Server) worktreePath(jobID, repo string) string {
 	name := jobID
 	if repo != "" {
 		if dir, err := exec.ResolveDir(repo); err == nil {
 			name = filepath.Base(dir) + "-" + jobID
 		}
 	}
-	return filepath.Join(home, "worktrees", name)
+	return filepath.Join(s.dataHome(), "worktrees", name)
+}
+
+// bundleWorktreePath is the worktree of a bundled sync: worktrees/<name>-<jobId>,
+// where name is the repository's as the caller spelled it and the clone
+// creates the directory.
+func (s *Server) bundleWorktreePath(jobID, repo string) string {
+	return filepath.Join(s.dataHome(), "worktrees", worktreeName(repo)+"-"+jobID)
+}
+
+// worktreeName is the directory name of a bundled repository's worktree:
+// the last element of the repository as the caller spelled it, kept in
+// letters, digits, dash, underscore and dot, with no leading dot; "repo"
+// when nothing usable is left. The spelling is never resolved on this
+// machine, so it is a name and nothing more.
+func worktreeName(repo string) string {
+	base := path.Base(strings.TrimRight(strings.ReplaceAll(repo, "\\", "/"), "/"))
+	var b strings.Builder
+	for _, c := range base {
+		if c >= 'a' && c <= 'z' || c >= 'A' && c <= 'Z' || c >= '0' && c <= '9' || c == '-' || c == '_' || c == '.' {
+			b.WriteRune(c)
+		}
+	}
+	name := strings.TrimLeft(b.String(), ".")
+	if len(name) > worktreeNameMax {
+		name = name[:worktreeNameMax]
+	}
+	if name == "" {
+		return "repo"
+	}
+	return name
 }
 
 // delegatePhasePayload is the job.phase payload of a delegate job: the
@@ -306,14 +466,21 @@ func (s *Server) delegateAuthRequired(_ context.Context, rr *run, j wire.Job, ag
 
 // runDelegate is the job's goroutine: syncing, running, finalizing, then
 // the terminal record. It is under the runs registry, so jobs.cancel
-// cancels ctx and approvals.decide wakes the sink.
-func (s *Server) runDelegate(ctx context.Context, rr *run, j wire.Job, plan wire.Plan, principal wire.Principal, adapter agents.Adapter, ceiling time.Duration) {
+// cancels ctx and approvals.decide wakes the sink. bundle is the bundled
+// sync (nil when the repository is on this node, or there is none).
+func (s *Server) runDelegate(ctx context.Context, rr *run, j wire.Job, plan wire.Plan, principal wire.Principal, adapter agents.Adapter, ceiling time.Duration, bundle *bundleSync) {
 	defer close(rr.done)
 	defer s.runs.remove(j.JobID)
 	defer rr.cancel()
 	d := plan.Delegate
 	// Syncing: the worktree.
-	wt, base, err := s.delegateWorktree(ctx, j.JobID, d.Repo)
+	var wt, base string
+	var err error
+	if bundle != nil {
+		wt, base, err = s.delegateBundleWorktree(ctx, j.JobID, *bundle)
+	} else {
+		wt, base, err = s.delegateWorktree(ctx, j.JobID, d.Repo)
+	}
 	if err != nil {
 		s.delegateLog(j.JobID, err.Error())
 		s.finishDelegate(j, delegateOutcome{state: wire.JobFailed, reason: reasonWorktree})
@@ -410,6 +577,117 @@ func (s *Server) delegateWorktree(ctx context.Context, jobID, repo string) (wt, 
 		return "", "", fmt.Errorf("worktree %s: %w", wt, err)
 	}
 	return wt, base, nil
+}
+
+// delegateBundleWorktree is the syncing phase of a bundled sync (PROTOCOL
+// section 8.3): the bundle of the landed push is verified, cloned into
+// the worktree under the data root, and the clone is put at baseCommit:
+// checked out for wip, already the HEAD for head. That commit is the base
+// the finalizing diff is taken against. The worktree must not exist
+// beforehand, and nothing of it stays behind on a failure.
+func (s *Server) delegateBundleWorktree(ctx context.Context, jobID string, b bundleSync) (wt, base string, err error) {
+	bundle, err := s.bundleFile(b.bundleTx)
+	if err != nil {
+		return "", "", err
+	}
+	wt = s.bundleWorktreePath(jobID, b.repo)
+	if _, serr := os.Lstat(wt); serr == nil {
+		return "", "", fmt.Errorf("worktree %s already exists", wt)
+	} else if !errors.Is(serr, os.ErrNotExist) {
+		return "", "", fmt.Errorf("worktree %s: %w", wt, serr)
+	}
+	if err = s.verifyBundle(ctx, bundle); err != nil {
+		return "", "", err
+	}
+	// From here git may have made the directory: a failure removes it.
+	if _, err = runGit(ctx, s.dataHome(), "clone", "--quiet", "--no-hardlinks", bundle, wt); err != nil {
+		s.removeWorktree(jobID, wt)
+		return "", "", fmt.Errorf("worktree %s: %w", wt, err)
+	}
+	if err = bundleBase(ctx, wt, b); err != nil {
+		s.removeWorktree(jobID, wt)
+		return "", "", fmt.Errorf("worktree %s: %w", wt, err)
+	}
+	return wt, b.baseCommit, nil
+}
+
+// removeWorktree deletes a worktree a failed sync left, so no half-made
+// clone stays behind under the data root.
+func (s *Server) removeWorktree(jobID, wt string) {
+	if err := os.RemoveAll(wt); err != nil {
+		s.opt.Log.Warn("delegate worktree", "job", jobID, "err", err.Error())
+	}
+}
+
+// bundleFile is the bundle of a landed push on disk: the record's Staged
+// is the destination as the caller spelled it (home://inbox/<tx> or an
+// absolute path), resolved as a pull resolves its root; the manifest's one
+// path is then resolved under that directory, so a path that leaves it is
+// refused. The file must exist and be regular.
+func (s *Server) bundleFile(tx string) (string, error) {
+	rec, e := s.transfers().Get(tx)
+	if e != nil {
+		return "", fmt.Errorf("push %s: %w", tx, e)
+	}
+	root, err := destTarget(rec.Staged)
+	if err != nil {
+		return "", fmt.Errorf("push %s: %w", tx, err)
+	}
+	real, _, e := resolveUnder(root, rec.Manifest.Files[0].Path)
+	if e != nil {
+		return "", fmt.Errorf("push %s: %s", tx, e.Message)
+	}
+	info, err := os.Stat(real)
+	if err != nil {
+		return "", fmt.Errorf("bundle %s: %w", real, err)
+	}
+	if !info.Mode().IsRegular() {
+		return "", fmt.Errorf("bundle %s is not a regular file", real)
+	}
+	return real, nil
+}
+
+// verifyBundle runs git bundle verify on the bundle. Git needs a
+// repository to verify in (it checks the bundle's prerequisites against
+// one), so an empty one under the data root stands in for the worktree
+// the clone has not made yet. A file that is not a bundle, or one git
+// cannot read, is the error with git's stderr.
+func (s *Server) verifyBundle(ctx context.Context, bundle string) error {
+	tmp, err := os.MkdirTemp(s.dataHome(), "bundle-verify-")
+	if err != nil {
+		return fmt.Errorf("bundle %s: %w", bundle, err)
+	}
+	defer os.RemoveAll(tmp) //nolint:errcheck // an empty repository of a moment
+	if _, err := runGit(ctx, tmp, "init", "--quiet"); err != nil {
+		return fmt.Errorf("bundle %s: %w", bundle, err)
+	}
+	if _, err := runGit(ctx, tmp, "bundle", "verify", bundle); err != nil {
+		return fmt.Errorf("bundle %s: %w", bundle, err)
+	}
+	return nil
+}
+
+// bundleBase makes sure the clone is at the base: for wip, the commit
+// must be in the bundle and is checked out, detached; for head, the
+// bundle's HEAD must be the commit the caller named.
+func bundleBase(ctx context.Context, wt string, b bundleSync) error {
+	if b.sync == syncHead {
+		out, err := runGit(ctx, wt, "rev-parse", "HEAD")
+		if err != nil {
+			return err
+		}
+		if head := strings.TrimSpace(out); head != b.baseCommit {
+			return fmt.Errorf("the bundle's HEAD is %s, not %s", head, b.baseCommit)
+		}
+		return nil
+	}
+	if _, err := runGit(ctx, wt, "cat-file", "-e", b.baseCommit+"^{commit}"); err != nil {
+		return fmt.Errorf("the bundle carries no commit %s: %w", b.baseCommit, err)
+	}
+	if _, err := runGit(ctx, wt, "checkout", "--quiet", "--detach", b.baseCommit); err != nil {
+		return fmt.Errorf("checkout %s: %w", b.baseCommit, err)
+	}
+	return nil
 }
 
 // finalizeDelegate is the finalizing phase (PROTOCOL section 8.5): the
@@ -807,12 +1085,13 @@ func (e *gitError) Error() string {
 }
 
 // runGit runs git with the subcommand args in dir, with the daemon's own
-// environment, and answers stdout. A non-zero exit is a *gitError; a git
+// environment minus the variables that would point git at another
+// repository, and answers stdout. A non-zero exit is a *gitError; a git
 // that cannot run is the error Start gave.
 func runGit(ctx context.Context, dir string, args ...string) (string, error) {
 	// #nosec G204 -- fixed git subcommands over the daemon's own worktree and the repository the policy checked; no shell.
 	cmd := osexec.CommandContext(ctx, "git", args...)
-	cmd.Dir = dir
+	cmd.Dir, cmd.Env = dir, gitEnv()
 	var out, stderr bytes.Buffer
 	cmd.Stdout, cmd.Stderr = &out, &stderr
 	if err := cmd.Run(); err != nil {
@@ -823,6 +1102,26 @@ func runGit(ctx context.Context, dir string, args ...string) (string, error) {
 		return "", fmt.Errorf("git %s: %w", strings.Join(args, " "), err)
 	}
 	return out.String(), nil
+}
+
+// gitEnv is the daemon's environment without GIT_DIR, GIT_WORK_TREE and
+// GIT_INDEX_FILE: a daemon started inside a work tree, or by a hook,
+// inherits them, and they would turn every command on the job's worktree
+// into one on another repository. An empty value counts as set to git, so
+// they are removed rather than blanked.
+func gitEnv() []string {
+	env := os.Environ()
+	out := make([]string, 0, len(env))
+	for _, kv := range env {
+		if k, _, ok := strings.Cut(kv, "="); ok {
+			switch strings.ToUpper(k) {
+			case "GIT_DIR", "GIT_WORK_TREE", "GIT_INDEX_FILE":
+				continue
+			}
+		}
+		out = append(out, kv)
+	}
+	return out
 }
 
 // gitStaged reports whether the index differs from HEAD: --quiet exits 1
