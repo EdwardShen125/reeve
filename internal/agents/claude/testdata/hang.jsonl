@@ -1,0 +1,2 @@
+# The turn never completes; only a cancel ends it.
+{"send":[{"type":"system","subtype":"init","cwd":"/worktree","session_id":"sess-1","tools":["Bash","Edit","Read","Write","WebFetch"],"mcp_servers":[{"name":"reeve","status":"connected","source":"cli"}],"model":"opus","permissionMode":"default","slash_commands":["compact"],"apiKeySource":"none","betas":[],"claude_code_version":"2.1.296","output_style":"default","uuid":"u-init"}],"hang":true}
