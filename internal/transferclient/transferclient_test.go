@@ -72,7 +72,7 @@ func newTarget(t *testing.T) *target {
 		t.Fatal(err)
 	}
 	t.Cleanup(func() { _ = store.Close() })
-	rules := policy.Rules{Repos: []string{"home://jobs/*"}, CommandsAllow: []string{"go *"}, MaxSec: 3600, Egress: "ask", ExecApproval: "on-risk"}
+	rules := policy.Rules{Repos: []string{"home://jobs/*", dataRoot(t, home)}, CommandsAllow: []string{"go *"}, MaxSec: 3600, Egress: "ask", ExecApproval: "on-risk"}
 	s := daemon.New(daemon.Options{
 		Config:  cfg,
 		Key:     key,
@@ -99,6 +99,30 @@ func newTarget(t *testing.T) *target {
 func (x *target) client() *transferclient.Client { return transferclient.New(x.rpc) }
 
 // userHome is $HOME, where home:// paths land.
+// dataRoot spells the data root the way the daemon spells a real path for
+// the policy: home:// under the user's home once the symlinks are
+// resolved, the absolute path otherwise; a root a job's artifacts may be
+// read under.
+func dataRoot(t *testing.T, home string) string {
+	t.Helper()
+	real, err := filepath.EvalSymlinks(home)
+	if err != nil {
+		t.Fatal(err)
+	}
+	userHome, err := os.UserHomeDir()
+	if err != nil {
+		t.Fatal(err)
+	}
+	realHome, err := filepath.EvalSymlinks(userHome)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if rel, err := filepath.Rel(realHome, real); err == nil && rel != ".." && !strings.HasPrefix(rel, ".."+string(filepath.Separator)) {
+		return "home://" + strings.TrimPrefix(filepath.ToSlash(rel), "./") + "/*"
+	}
+	return filepath.ToSlash(real) + "/*"
+}
+
 func userHome(t *testing.T) string {
 	t.Helper()
 	home, err := os.UserHomeDir()
@@ -400,10 +424,11 @@ func TestPushRefusesWhatItCannotSend(t *testing.T) {
 // refused before anything is written.
 func TestPullWritesTheArtifacts(t *testing.T) {
 	x := newTarget(t)
-	home := userHome(t)
-	writeFile(t, filepath.Join(home, "jobs", "j-1", "out", "a.txt"), "alpha", 0o644)
-	writeFile(t, filepath.Join(home, "jobs", "j-1", "out", "deep", "b.bin"), "beta", 0o755)
-	writeFile(t, filepath.Join(home, "jobs", "j-1", "out", "c.log"), "gamma", 0o644)
+	// A job's artifacts live under the data root's artifacts/JOB, where
+	// exec writes them; the client pulls them by job id.
+	writeFile(t, filepath.Join(x.home, "artifacts", "j-1", "out", "a.txt"), "alpha", 0o644)
+	writeFile(t, filepath.Join(x.home, "artifacts", "j-1", "out", "deep", "b.bin"), "beta", 0o755)
+	writeFile(t, filepath.Join(x.home, "artifacts", "j-1", "out", "c.log"), "gamma", 0o644)
 	if err := x.store.PutJob(wire.Job{JobID: "j-1", Op: "exec", State: "succeeded", Principal: "local"}); err != nil {
 		t.Fatal(err)
 	}

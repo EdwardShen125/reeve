@@ -61,17 +61,29 @@ type xferSrv struct {
 var xferRules = policy.Rules{Repos: []string{"home://jobs/*", "artifacts/*"}, CommandsAllow: []string{"go *"}, MaxSec: 3600, Egress: "ask", ExecApproval: "on-risk"}
 
 // xferRulesOver is xferRules plus the data root, under which a job's
-// artifacts lie, which the policy must let a pull read wherever the data
-// root is.
-func xferRulesOver(dataHome string) policy.Rules {
-	// The policy spells a real path as it is after the symlinks, so the
-	// rule names the resolved data root (a temp dir may lie under a link).
+// artifacts lie, spelled the way the daemon spells a real path for the
+// policy (policyCwd): home:// under the user's home once the symlinks are
+// resolved, the absolute path otherwise.
+func xferRulesOver(t *testing.T, dataHome string) policy.Rules {
+	t.Helper()
 	real, err := filepath.EvalSymlinks(dataHome)
 	if err != nil {
-		panic(err)
+		t.Fatal(err)
+	}
+	userHome, err := os.UserHomeDir()
+	if err != nil {
+		t.Fatal(err)
+	}
+	realHome, err := filepath.EvalSymlinks(userHome)
+	if err != nil {
+		t.Fatal(err)
+	}
+	root := filepath.ToSlash(real)
+	if rel, err := filepath.Rel(realHome, real); err == nil && rel != ".." && !strings.HasPrefix(rel, ".."+string(filepath.Separator)) {
+		root = "home://" + strings.TrimPrefix(filepath.ToSlash(rel), "./")
 	}
 	r := xferRules
-	r.Repos = append([]string{filepath.ToSlash(real) + "/*"}, r.Repos...)
+	r.Repos = append([]string{root + "/*"}, r.Repos...)
 	return r
 }
 
@@ -129,7 +141,7 @@ func newXferSrv(t *testing.T, r identity.Resolver, opt func(*config.Config)) xfe
 		Log:      slog.New(slog.NewTextHandler(io.Discard, nil)),
 		Home:     home,
 		Jobs:     store,
-		Policy:   policy.New(xferRulesOver(home)),
+		Policy:   policy.New(xferRulesOver(t, home)),
 		Runner: func(context.Context, wire.ExecPlan, exec.Options) (exec.Result, error) {
 			return exec.Result{ExitCode: 0}, nil
 		},
