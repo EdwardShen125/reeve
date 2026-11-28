@@ -25,11 +25,32 @@ import (
 	"time"
 )
 
+// stubRoot holds the stub binaries the tests put on PATH. It is made once
+// and removed after the run: Windows refuses to unlink an executable whose
+// process has only just ended, so a t.TempDir() cleanup would fail the
+// test that used it.
+var stubRoot string
+
 func TestMain(m *testing.M) {
 	if os.Getenv("REEVE_CODEX_STUB") == "1" {
 		os.Exit(stubMain())
 	}
-	os.Exit(m.Run())
+	root, err := os.MkdirTemp("", "reeve-codex-stub-")
+	if err != nil {
+		fmt.Fprintln(os.Stderr, "stub root:", err)
+		os.Exit(1)
+	}
+	stubRoot = root
+	code := m.Run()
+	// The last stub's image may still be mapped for a moment: retry a
+	// little, and leave the directory rather than fail the run over it.
+	for range 40 {
+		if os.RemoveAll(stubRoot) == nil {
+			break
+		}
+		time.Sleep(250 * time.Millisecond)
+	}
+	os.Exit(code)
 }
 
 // stubRecord is what the stub saw; the test reads it back.

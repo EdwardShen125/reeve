@@ -22,7 +22,10 @@ import (
 // with the stub's switches set, and answers the record's path.
 func stubbed(t *testing.T, fixture string) string {
 	t.Helper()
-	dir := t.TempDir()
+	dir, err := os.MkdirTemp(stubRoot, "path-")
+	if err != nil {
+		t.Fatal(err)
+	}
 	name := "codex"
 	if runtime.GOOS == "windows" {
 		name = ".\\codex.exe"
