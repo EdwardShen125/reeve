@@ -75,6 +75,8 @@ reeve pending list --home ~/reeve                        # id, node id, pending,
 reeve pending approve p-1a2b3c4d5e6 --surface exec,transfer --home ~/reeve   # the owner decides the surfaces; --owner makes the node an owner
 reeve pairings --home ~/reeve                            # the approved node, its surfaces, paired and last seen
 reeve secret set LLAM_KEY --home ~/reeve < ~/.llam.key   # a value a profile names: from stdin, sealed on disk, never printed
+reeve profile set gateway gw.yaml --home ~/reeve         # a profile (model, provider, env) kept by reeve; reeve.yaml is never rewritten
+reeve agent configure gateway --home ~/reeve             # make it the machine default after one verify call per agent
 ```
 
 The waiting `pair request` now prints `paired with <name> (<nodeId>)  surfaces: exec, transfer` and `credential stored in ~/reeve/identity/pairings.json`: the token arrived sealed to the caller's X25519 key, never in the clear. Back on the caller:
@@ -219,7 +221,8 @@ The first deliverable is a demo: an agent running a job on another machine withi
 - [x] M5.0: delegate mode: the Codex adapter (app server over stdio), delegate jobs with approval routing, a worktree per job, `changes.patch` and outputs as artifacts
 - [x] M5.1: the Claude adapter (CLI `stream-json`; permission prompts routed through the `reeve bridge` MCP server, a deny on any failure)
 - [x] M5.2: profiles for one job (`delegate({profile})`: Codex `--config` overrides, Claude environment), the sealed secret store and `reeve secret set NAME`
-- [ ] M5 (next): `agent_configure` (the machine's default profile, verified with rollback), `profile.set`, the OS keychain for pairing tokens
+- [x] M5.3: profiles over RPC (`profile_set`, `reeve profile set`), the machine default switched by a verified `agent_configure` (`reeve agent configure`), gated by `policy.configure`
+- [ ] M5 (next): the OS keychain as the secret store's backend, `reeve secret set` for a remote target
 - [ ] M6 (next): doctor and the `setup` tool on a target (findings with exact fixes, approved installs, login assistance), fleet self-update (signed releases, verified swap, rollback), Windows parity, A2A-compatible task wire
 
 ## License

@@ -325,9 +325,9 @@ Internal: proxy to daemon, daemon to daemon. Orchestrators never see this table;
 | `reeve.lease.acquire / release` | `resource, ttl` | lease |
 | `reeve.doctor` | `target?` | `{findings:[{subject, state, fix?}]}` |
 | `reeve.setup.prepare` | `target, agent` | Plan whose commands are the vendor's official installers verbatim, `approvalKinds:["install"]` |
-| `reeve.profile.list` | `target?` | Profile[] |
-| `reeve.profile.set` | `target, name, spec` | Card |
-| `reeve.agent.configure` | `target, profile, verify?` | Job: `finalizing` runs the verify call; `completed`, or rolled back and `failed` |
+| `reeve.profile.list` | `target?` | `{profiles:[{name, origin: file\|set, default, codex?, claude?}]}`, sorted by name; the sections as declared (names and URLs, never a value) |
+| `reeve.profile.set` | `target, name, spec` | Card (re-signed); `-32602` `spec` for a profile the file's rules refuse |
+| `reeve.agent.configure` | `target, profile, verify?` (verify defaults to true) | Job of kind `configure`: `finalizing` runs the verify call; `completed`, or `failed` with reason `verify` and the vendor's error text, the previous default untouched; under `policy.configure: approval` it waits `auth-required` on a `configure` request first |
 | `reeve.agent.login` | `target, agent` | Job (detached; events carry `auth.required`) |
 | `reeve.secret.set` | landed (M5.2): `name, value`, over the control endpoint, the owner only; M5.3: `target, name` with the value only in the `X-Reeve-Secret` header over TLS | `{name}` (M5.3: `{name, setAt}`) |
 | `reeve.secret.delete` | `name` | `{name}`; the owner only, as above |
@@ -335,6 +335,7 @@ Internal: proxy to daemon, daemon to daemon. Orchestrators never see this table;
 
 Rules:
 
+- `profile.list`, `profile.set` and `agent.configure` pass for the owner, or for a paired principal with the `delegate` surface; then `policy.configure` decides (8.6). A `target` naming another node is `-32602`: route it through the proxy.
 - `reeve.pair.request` and `reeve.pair.poll` stand on their own signature (section 8.8): the daemon dispatches them before any principal is resolved, verifies the signature against the key the request itself carries or was recorded with, and tells a caller that proved nothing only `-32001`. Every other method needs a resolved principal.
 - `pending.list`, `pending.approve`, `pending.deny`, `pairings` and `revoke` are the owner's (the control socket, `owner.nodes`, an approval with `--owner`, `owner.logins`); from anyone else they are `-32002` with rule `surface.exec`, whatever the pairing granted. `approvals.*` are the owner's surface the same way.
 - `exec.*` passes for the owner, or for a paired principal whose `surfaces` include `exec` (otherwise `-32002` with rule `surface.exec`), and the policy's gate 2 decides the same again per plan. `jobs.*` are readable by every paired principal; `jobs.cancel` on another principal's job is `-32002` with rule `job.principal`.
@@ -449,6 +450,8 @@ A profile is a named set of runtime overrides kept by reeve on the target (`agen
 
 Three scopes: `delegate({profile})` applies to one job; `agent.configure({target, profile, verify:true})` changes the machine default and is a policy mutation (approval per `policy.configure`, audit row, card updated); the orchestrator loops over targets for a fleet change. `profile.set` upserts a profile from the orchestrator.
 
+Where the two live (M5.3): a profile set over RPC is kept in `<home>/profiles.json` and shadows a profile of the same name in `reeve.yaml`, which reeve never rewrites; the machine default is `<home>/agent_default.json` (`profile`, `setBy`, `setAt`), read at every use, and wins over `policy.delegate.defaultProfile` for the agents the profile covers. The gate for both is the owner, or a paired principal with the `delegate` surface, then `policy.configure`: `owner` refuses a non-owner (`-32002` `configure.owner`); `approval` makes `agent.configure` wait `auth-required` on a `configure` request the owner decides, while `profile.set` is refused (`configure.approval`), a profile being configuration the owner sets on the machine. `verify` is one minimal model call per agent the profile covers ("Reply with exactly: OK", two minutes, every permission request denied, so the call runs no tool) under the compiled profile; the first failure ends the job `failed` with reason `verify` and the vendor's text prefixed with the agent's name, and the default is written only after every call passed, which is the whole of the rollback: the previous default was never replaced. `profile_set` refuses a spec that carries a literal secret before it leaves the proxy (8.6: tool arguments end up in orchestrator transcripts).
+
 ```
 agent_profiles:
   gateway:
@@ -530,7 +533,7 @@ Capability ids are compared by exact string. New ids are added freely; an existi
 
 MCP 2026-07-28 Streamable HTTP on the same endpoint: one `POST /v1/rpc` per request, required `Mcp-Method` and `Mcp-Name` headers, `MCP-Protocol-Version` in the header and `_meta`, no session header. The response to a `tools/call` is either one JSON object or an SSE stream carrying request-scoped notifications and then the final response. On the daemon (M3.1) the `Mcp-Method` header is what routes a `POST /v1/rpc` to the face: the request goes whole to the SDK's stateless Streamable HTTP handler with the principal of the face it arrived on (the owner over the control endpoint, whatever the resolvers said on the network listener); an unresolved caller reaches the tools unresolved and every one of them answers `principal_unknown`. `hello.capabilities` carries `mcp.face` (always) and `pairing` (with a job store).
 
-Fourteen tools are specified. Eight are shipped, with exactly the annotations below and a closed input schema: `describe`, `place`, `exec`, `job_events`, `approve` (M3.1, `internal/mcpface`) and `push`, `pull`, `fetch` (M4.2: `push` and `pull` on the proxy over `internal/transferclient`, the daemon's own face answering `proxy_only` (-32601) for them; `fetch` on both). `delegate` follows with M5, `doctor`, `setup`, `profile_set`, `agent_configure` and `upgrade` with M6. `target` is a node name or node id. `Job`, `Card`, `Event` and `ApprovalRequest` are the objects of section 5.
+Fourteen tools are specified. Eleven are shipped, with exactly the annotations below and a closed input schema: `describe`, `place`, `exec`, `job_events`, `approve` (M3.1, `internal/mcpface`) and `push`, `pull`, `fetch` (M4.2: `push` and `pull` on the proxy over `internal/transferclient`, the daemon's own face answering `proxy_only` (-32601) for them; `fetch` on both), `delegate` (M5.0), `profile_set` and `agent_configure` (M5.3), each listed only when the daemon's `hello` advertises the RPC behind it; `profile_list` is not a tool, the orchestrator reads profiles off the Card. `doctor`, `setup` and `upgrade` follow with M6. `target` is a node name or node id. `Job`, `Card`, `Event` and `ApprovalRequest` are the objects of section 5.
 
 | Tool | Input | Output | Annotations |
 |---|---|---|---|
