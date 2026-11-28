@@ -77,7 +77,7 @@ means reeve relies on something it does not provide.
 |---|---|---|
 | Run something the human never saw | every plan is hashed (`JCS(plan without planId and hash)`); the approval binds to that hash; `run` recomputes and fails with `-32006 approval_mismatch`; the approval request echoes the whole plan (command, cwd, env, stdin) | landed (M2.4) |
 | Approve on the human's behalf | approvals render in the orchestrator's own permission UI; reeve has no page, no channel, no way to say yes | landed as a non-goal; routing in M3 |
-| Skip approvals | `--dangerously-skip-permissions`, bare mode and `--strict-mcp-config` are never used by the adapters; headless Claude runs with the approve bridge | designed (M5) |
+| Skip approvals | `--dangerously-skip-permissions`, bare mode and `--strict-mcp-config` are never used by the adapters, and the Claude adapter refuses them from a profile's args; headless Claude runs with the approve bridge, whose every failure (adapter unreachable, token refused, answer unreadable) is a deny; the run's socket is 0600 under a 0700 directory and its token travels in the bridge's environment, not on a command line | landed (M5.1) |
 | Read secrets through tool arguments | secret values never enter cards, events, logs or tool params; `secret_set` is deliberately not an MCP tool | designed (M5) |
 
 ### D. Hostile task content
