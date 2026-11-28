@@ -105,3 +105,43 @@ func TestTrimmedCardKeySet(t *testing.T) {
 		t.Fatalf("got %s want %s", b, want)
 	}
 }
+
+// profile, model and endpoint follow the tier rule (PROTOCOL section 5): an
+// empty fact is absent unless the record is the owner's shape (WithFacts),
+// where it is null; a value is always present. What was decoded marshals
+// back unchanged, so a card's digest is the same on either tier after a
+// round trip through the wire.
+func TestAgentFactsShapePerTier(t *testing.T) {
+	a := AgentInfo{Name: "codex", Auth: "ok"}
+	if b, err := json.Marshal(a); err != nil || string(b) != `{"name":"codex","auth":"ok"}` {
+		t.Fatalf("principal tier: %s (%v)", b, err)
+	}
+	if b, err := json.Marshal(a.WithFacts()); err != nil || string(b) != `{"name":"codex","auth":"ok","profile":null,"model":null,"endpoint":null}` {
+		t.Fatalf("owner tier, no default: %s (%v)", b, err)
+	}
+	set := AgentInfo{Name: "codex", Auth: "ok", Profile: "gateway", Model: "m"}.WithFacts()
+	if b, err := json.Marshal(set); err != nil || string(b) != `{"name":"codex","auth":"ok","profile":"gateway","model":"m","endpoint":null}` {
+		t.Fatalf("owner tier, values: %s (%v)", b, err)
+	}
+	if b, err := json.Marshal(set.WithoutFacts()); err != nil || string(b) != `{"name":"codex","auth":"ok","profile":"gateway","model":"m"}` {
+		t.Fatalf("principal tier, values dropped: %s (%v)", b, err)
+	}
+	k := Capability{ID: "dev.reeve/cap/agent.codex", Status: "ok", Endpoint: "llm.internal"}.WithFacts()
+	if b, err := json.Marshal(k); err != nil || string(b) != `{"id":"dev.reeve/cap/agent.codex","status":"ok","profile":null,"model":null,"endpoint":"llm.internal"}` {
+		t.Fatalf("capability, owner tier: %s (%v)", b, err)
+	}
+	// A decoded record remembers whether the wire carried the keys.
+	for _, raw := range []string{
+		`{"name":"codex","auth":"ok","profile":null,"model":null,"endpoint":null}`,
+		`{"name":"codex","auth":"ok","profile":null,"model":null,"endpoint":"e"}`,
+		`{"name":"codex","auth":"ok"}`,
+	} {
+		var got AgentInfo
+		if err := json.Unmarshal([]byte(raw), &got); err != nil {
+			t.Fatal(err)
+		}
+		if b, err := json.Marshal(got); err != nil || string(b) != raw {
+			t.Fatalf("round trip %s: %s (%v)", raw, b, err)
+		}
+	}
+}

@@ -526,22 +526,35 @@ var (
 // validateProfiles checks every profile and fills the provider defaults.
 func (c *Config) validateProfiles() error {
 	for name, p := range c.AgentProfiles {
-		if !profileNameRe.MatchString(name) {
-			return fmt.Errorf("config: agent_profiles.%s: a profile name is 1..40 chars of [A-Za-z0-9_.-]", name)
+		if err := ValidateProfile(name, p); err != nil {
+			return err
 		}
-		prefix := "config: agent_profiles." + name
-		if p.Codex == nil && p.Claude == nil {
-			return fmt.Errorf("%s: a profile names codex, claude or both", prefix)
+	}
+	return nil
+}
+
+// ValidateProfile holds one profile to the rules agent_profiles is held to,
+// by name: the name, a section for at least one agent, and every value of
+// the sections (a secret is named and never held; a literal is bounded; a
+// gate of the vendor's own is not switched off). It fills the provider's
+// defaults as loading does. It is what reeve.profile.set holds a profile set
+// over RPC to, so the overlay is judged by the same rules as the file.
+func ValidateProfile(name string, p Profile) error {
+	if !profileNameRe.MatchString(name) {
+		return fmt.Errorf("config: agent_profiles.%s: a profile name is 1..40 chars of [A-Za-z0-9_.-]", name)
+	}
+	prefix := "config: agent_profiles." + name
+	if p.Codex == nil && p.Claude == nil {
+		return fmt.Errorf("%s: a profile names codex, claude or both", prefix)
+	}
+	if p.Codex != nil {
+		if err := p.Codex.validate(prefix + ".codex"); err != nil {
+			return err
 		}
-		if p.Codex != nil {
-			if err := p.Codex.validate(prefix + ".codex"); err != nil {
-				return err
-			}
-		}
-		if p.Claude != nil {
-			if err := p.Claude.validate(prefix + ".claude"); err != nil {
-				return err
-			}
+	}
+	if p.Claude != nil {
+		if err := p.Claude.validate(prefix + ".claude"); err != nil {
+			return err
 		}
 	}
 	return nil

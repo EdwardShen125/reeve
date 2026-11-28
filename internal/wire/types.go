@@ -4,6 +4,7 @@ package wire
 
 import (
 	"encoding/json"
+	"fmt"
 	"time"
 )
 
@@ -91,6 +92,13 @@ type Subject struct {
 }
 
 // Capability is one line of the "what this machine can do" list.
+//
+// profile, model and endpoint follow the tier rule (PROTOCOL section 5): on
+// an owner's card the three keys are present, null for a default; on every
+// other tier they are absent. facts says the keys are on the wire even when
+// empty: the daemon sets it for the owner's card (WithFacts) and
+// UnmarshalJSON sets it when the wire carried any of them, so a decoded
+// card marshals back to exactly what was signed, on either tier.
 type Capability struct {
 	ID       string `json:"id"`
 	Version  string `json:"version,omitempty"`
@@ -100,6 +108,39 @@ type Capability struct {
 	Profile  string `json:"profile,omitempty"`
 	Model    string `json:"model,omitempty"`
 	Endpoint string `json:"endpoint,omitempty"`
+	facts    bool
+}
+
+// WithFacts returns c with profile, model and endpoint present on the wire,
+// null when empty: the owner's shape.
+func (c Capability) WithFacts() Capability { c.facts = true; return c }
+
+// WithoutFacts is the other tiers' shape: an empty fact is absent.
+func (c Capability) WithoutFacts() Capability { c.facts = false; return c }
+
+// MarshalJSON writes the record, the three facts last, as null when facts
+// is set and the value is empty.
+func (c Capability) MarshalJSON() ([]byte, error) {
+	type plain Capability
+	p := plain(c)
+	if !c.facts {
+		return json.Marshal(p)
+	}
+	p.Profile, p.Model, p.Endpoint = "", "", ""
+	return factsJSON(p, c.Profile, c.Model, c.Endpoint)
+}
+
+// UnmarshalJSON reads the record and remembers whether the wire carried the
+// facts, so what was decoded marshals back unchanged.
+func (c *Capability) UnmarshalJSON(raw []byte) error {
+	type plain Capability
+	var p plain
+	if err := json.Unmarshal(raw, &p); err != nil {
+		return err
+	}
+	*c = Capability(p)
+	c.facts = hasAnyKey(raw, "profile", "model", "endpoint")
+	return nil
 }
 
 // GPU is a discrete GPU if the machine has one.
@@ -141,7 +182,9 @@ type CardPolicy struct {
 	TransferMaxBytes int64    `json:"transferMaxBytes"`
 }
 
-// AgentInfo is a coding agent installed on the machine.
+// AgentInfo is a coding agent installed on the machine. profile, model and
+// endpoint follow the tier rule described on Capability: present, null for
+// a default, on an owner's card (WithFacts); absent on every other tier.
 type AgentInfo struct {
 	Name     string `json:"name"`
 	Version  string `json:"version,omitempty"`
@@ -149,6 +192,82 @@ type AgentInfo struct {
 	Profile  string `json:"profile,omitempty"`
 	Model    string `json:"model,omitempty"`
 	Endpoint string `json:"endpoint,omitempty"`
+	facts    bool
+}
+
+// WithFacts returns a with profile, model and endpoint present on the wire,
+// null when empty: the owner's shape.
+func (a AgentInfo) WithFacts() AgentInfo { a.facts = true; return a }
+
+// WithoutFacts is the other tiers' shape: an empty fact is absent.
+func (a AgentInfo) WithoutFacts() AgentInfo { a.facts = false; return a }
+
+// MarshalJSON writes the entry, the three facts last, as null when facts is
+// set and the value is empty.
+func (a AgentInfo) MarshalJSON() ([]byte, error) {
+	type plain AgentInfo
+	p := plain(a)
+	if !a.facts {
+		return json.Marshal(p)
+	}
+	p.Profile, p.Model, p.Endpoint = "", "", ""
+	return factsJSON(p, a.Profile, a.Model, a.Endpoint)
+}
+
+// UnmarshalJSON reads the entry and remembers whether the wire carried the
+// facts, so what was decoded marshals back unchanged.
+func (a *AgentInfo) UnmarshalJSON(raw []byte) error {
+	type plain AgentInfo
+	var p plain
+	if err := json.Unmarshal(raw, &p); err != nil {
+		return err
+	}
+	*a = AgentInfo(p)
+	a.facts = hasAnyKey(raw, "profile", "model", "endpoint")
+	return nil
+}
+
+// factsJSON is the owner's shape of Capability and AgentInfo: record is the
+// value without its methods and without the three facts, which are written
+// after it in order, null when empty, so the owner's card carries the keys
+// whatever their values and a decoded card marshals back to the bytes it
+// was signed over.
+func factsJSON(record any, profile, model, endpoint string) ([]byte, error) {
+	b, err := json.Marshal(record)
+	if err != nil {
+		return nil, err
+	}
+	if len(b) < 2 || b[len(b)-1] != '}' {
+		return nil, fmt.Errorf("wire: facts: not a JSON object: %s", b)
+	}
+	b = b[:len(b)-1]
+	keys := [3]string{"profile", "model", "endpoint"}
+	for i, v := range [3]string{profile, model, endpoint} {
+		fact, err := json.Marshal(v)
+		if err != nil {
+			return nil, err
+		}
+		if v == "" {
+			fact = []byte("null")
+		}
+		b = append(b, `,"`+keys[i]+`":`...)
+		b = append(b, fact...)
+	}
+	return append(b, '}'), nil
+}
+
+// hasAnyKey reports whether the JSON object raw carries any of keys.
+func hasAnyKey(raw []byte, keys ...string) bool {
+	var m map[string]json.RawMessage
+	if err := json.Unmarshal(raw, &m); err != nil {
+		return false
+	}
+	for _, k := range keys {
+		if _, ok := m[k]; ok {
+			return true
+		}
+	}
+	return false
 }
 
 // Signature covers the card without sig and stale: sig = Ed25519(nodeKey,
