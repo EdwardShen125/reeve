@@ -5,6 +5,7 @@ import (
 	"slices"
 
 	"github.com/EdwardShen125/reeve/internal/agents"
+	"github.com/EdwardShen125/reeve/internal/agents/claude"
 	"github.com/EdwardShen125/reeve/internal/agents/codex"
 	"github.com/EdwardShen125/reeve/internal/probe"
 	"github.com/EdwardShen125/reeve/internal/wire"
@@ -14,6 +15,7 @@ import (
 func agentRegistry() *agents.Registry {
 	r := &agents.Registry{}
 	r.Register(&codex.Adapter{})
+	r.Register(&claude.Adapter{})
 	return r
 }
 

@@ -59,8 +59,8 @@ func TestDetectAgentsRefinesTheCardsAgents(t *testing.T) {
 	if got.Agents == nil || len(got.Agents) != 0 {
 		t.Fatalf("no agents: %#v", got.Agents)
 	}
-	// This build's registry names the Codex adapter.
-	if names := agentRegistry().Names(); !slices.Equal(names, []string{"codex"}) {
+	// This build's registry names the Codex and the Claude adapters.
+	if names := agentRegistry().Names(); !slices.Equal(names, []string{"claude", "codex"}) {
 		t.Fatalf("registered %v", names)
 	}
 }
