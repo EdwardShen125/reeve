@@ -211,7 +211,9 @@ The first deliverable is a demo: an agent running a job on another machine withi
 - [x] M3.2: the stdio proxy and `reeve setup`, so an agent reaches the daemon through its own MCP client
 - [x] M3.3: the proxy reaches a paired node
 - [x] Approval routing into the orchestrator's own prompt through `approval_required` + `approve` (M3.1); the MRTR path stays open
-- [ ] M4 (next): transfer: git bundle, chunked tar, fetch hints
+- [x] M4.1: the target's transfer store: hashed manifests, a confirmation over `transfer.confirmBytes` or an excluded secret, content-addressed chunks, whole verification before landing, signed pull URLs (PROTOCOL 8.3)
+- [x] M4.2: the proxy's `push`, `pull` and `fetch`; the target's fetch as a job, egress-approved, sha256-verified, nothing left behind on a failure
+- [ ] M4 (next): a git repository as a bundle (with delegate's repo sync); MCP resources for artifacts without a proxy (PROTOCOL 8.4)
 - [ ] M5 (next): delegate mode: Codex (app server over stdio) and Claude (CLI `stream-json` with an approval bridge, or ACP) adapters, approval routing for those adapters, profiles (switch model or endpoint from the orchestrator, verified with rollback), the OS keychain for pairing tokens
 - [ ] M6 (next): doctor and the `setup` tool on a target (findings with exact fixes, approved installs, login assistance), fleet self-update (signed releases, verified swap, rollback), Windows parity, A2A-compatible task wire
 
