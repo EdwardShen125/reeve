@@ -9,12 +9,16 @@ import (
 	"os"
 	"path/filepath"
 	"reflect"
+	"runtime"
 	"slices"
+	"strconv"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/modelcontextprotocol/go-sdk/mcp"
 
+	"github.com/EdwardShen125/reeve/internal/control"
 	"github.com/EdwardShen125/reeve/internal/identity"
 	"github.com/EdwardShen125/reeve/internal/mcpface"
 	"github.com/EdwardShen125/reeve/internal/rpcclient"
@@ -350,15 +354,20 @@ func TestFetchOnAnotherNodeRunsThere(t *testing.T) {
 	if c := b.clientFor("j-r"); c == b.client {
 		t.Fatal("the remote job was not remembered with its node")
 	}
-	// An unreachable remote is named by its target.
+	// An unreachable remote is named by its target: a socket that is not
+	// there on unix, a pipe that is not there on Windows.
+	unreachable, needle := "unix://"+filepath.Join(t.TempDir(), "none.sock"), "none.sock"
+	if runtime.GOOS == "windows" {
+		unreachable, needle = "pipe:"+control.PipePrefix+"none-"+strconv.FormatInt(time.Now().UnixNano(), 10), "none-"
+	}
 	pairings, _ := identity.ReadPairings(f.home)
-	pairings[peer.NodeID] = identity.Pairing{URL: "unix://" + filepath.Join(t.TempDir(), "none.sock"), Token: "t", Name: peer.Name}
+	pairings[peer.NodeID] = identity.Pairing{URL: unreachable, Token: "t", Name: peer.Name}
 	if err := identity.WritePairings(f.home, pairings); err != nil {
 		t.Fatal(err)
 	}
 	var we *wire.Error
 	_, err = b.Fetch(context.Background(), owner, mcpface.FetchRequest{Target: "mac-studio", URL: "https://example.com/x", Dest: "home://x", SHA256: fetchSHA})
-	if !errors.As(err, &we) || we.Code != wire.CodeTargetUnavailable || we.Data.Reason != "daemon_unreachable" || !strings.Contains(err.Error(), "none.sock") {
+	if !errors.As(err, &we) || we.Code != wire.CodeTargetUnavailable || we.Data.Reason != "daemon_unreachable" || !strings.Contains(err.Error(), needle) {
 		t.Fatalf("an unreachable remote: %v", err)
 	}
 }
