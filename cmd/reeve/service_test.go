@@ -53,7 +53,8 @@ func TestServiceInstallPrintsTheFacts(t *testing.T) {
 	if want := "installed (launchd)\nrunning (pid 4242, since Mon Nov 30 10:00:00 2026)\nunit: /Users/x/Library/LaunchAgents/dev.reeve.serve.plist\n"; out != want {
 		t.Fatalf("output:\n%s\nwant:\n%s", out, want)
 	}
-	if len(*got) != 1 || (*got)[0] != (service.Definition{Binary: thisBinary(t), Home: "/Users/x/reeve-data", Listen: "127.0.0.1:4748"}) {
+	root, _ := filepath.Abs("/Users/x/reeve-data")
+	if len(*got) != 1 || (*got)[0] != (service.Definition{Binary: thisBinary(t), Home: root, Listen: "127.0.0.1:4748"}) {
 		t.Fatalf("definitions: %+v", *got)
 	}
 	// Without --listen the daemon reads its config; without --home the
@@ -146,7 +147,8 @@ func TestServiceStatusLineAndExitCodes(t *testing.T) {
 	if err == nil || !errors.As(err, &xe) || xe.code != 3 || !strings.Contains(err.Error(), "not registered as a service") || out != "not registered\n" {
 		t.Fatalf("not registered: %v\n%s", err, out)
 	}
-	if len(*got) != 1 || (*got)[0].Home != "/h" || (*got)[0].Binary != thisBinary(t) {
+	absH, _ := filepath.Abs("/h")
+	if len(*got) != 1 || (*got)[0].Home != absH || (*got)[0].Binary != thisBinary(t) {
 		t.Fatalf("the status verb's definition: %+v", *got)
 	}
 }

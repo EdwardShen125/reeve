@@ -23,26 +23,28 @@ func TestMain(m *testing.M) { servicetest.Main(m) }
 // cwd differs), a relative data root, an empty one, a listen address that
 // is not host:port.
 func TestDefinitionArgsAndValidation(t *testing.T) {
-	d := Definition{Binary: "/opt/reeve/bin/reeve", Home: "/Users/x/reeve"}
-	if got, want := strings.Join(d.args(), " "), "serve --home /Users/x/reeve"; got != want {
+	tmp := t.TempDir()
+	bin, home := filepath.Join(tmp, "bin", "reeve"), filepath.Join(tmp, "reeve")
+	d := Definition{Binary: bin, Home: home}
+	if got, want := strings.Join(d.args(), " "), "serve --home "+home; got != want {
 		t.Fatalf("args %q, want %q", got, want)
 	}
 	if err := d.validate(); err != nil {
 		t.Fatalf("a good definition: %v", err)
 	}
 	d.Listen = "127.0.0.1:4747"
-	if got, want := strings.Join(d.args(), " "), "serve --home /Users/x/reeve --listen 127.0.0.1:4747"; got != want {
+	if got, want := strings.Join(d.args(), " "), "serve --home "+home+" --listen 127.0.0.1:4747"; got != want {
 		t.Fatalf("args with listen %q, want %q", got, want)
 	}
 	for _, tc := range []struct {
 		def  Definition
 		want string
 	}{
-		{Definition{Home: "/h"}, "no binary"},
-		{Definition{Binary: "reeve", Home: "/h"}, "\"reeve\" is not absolute"},
-		{Definition{Binary: "/bin/reeve"}, "no data root"},
-		{Definition{Binary: "/bin/reeve", Home: "reeve"}, "\"reeve\" is not absolute"},
-		{Definition{Binary: "/bin/reeve", Home: "/h", Listen: "4747"}, "is not host:port"},
+		{Definition{Home: home}, "no binary"},
+		{Definition{Binary: "reeve", Home: home}, "\"reeve\" is not absolute"},
+		{Definition{Binary: bin}, "no data root"},
+		{Definition{Binary: bin, Home: "reeve"}, "\"reeve\" is not absolute"},
+		{Definition{Binary: bin, Home: home, Listen: "4747"}, "is not host:port"},
 	} {
 		err := tc.def.validate()
 		if err == nil || !strings.Contains(err.Error(), tc.want) {
@@ -51,11 +53,11 @@ func TestDefinitionArgsAndValidation(t *testing.T) {
 	}
 	// prepare creates the data root and its run directory, closed to
 	// others, where the unit's log goes.
-	home := filepath.Join(t.TempDir(), "data", "root")
-	if err := (Definition{Binary: "/bin/reeve", Home: home}).prepare(); err != nil {
+	root := filepath.Join(t.TempDir(), "data", "root")
+	if err := (Definition{Binary: bin, Home: root}).prepare(); err != nil {
 		t.Fatal(err)
 	}
-	info, err := os.Stat(filepath.Join(home, "run"))
+	info, err := os.Stat(filepath.Join(root, "run"))
 	if err != nil || !info.IsDir() {
 		t.Fatalf("run directory: %v %v", info, err)
 	}

@@ -93,12 +93,14 @@ func Status(_ Definition) (Result, error) {
 }
 
 // taskCommand is the task's /TR value: the command the scheduler runs as
-// the user's command line reads it, the binary by absolute path in double
-// quotes and each argument quoted when it needs it.
+// the user's command line reads it, the binary and the data root by
+// absolute path in double quotes (a path with a space in it is otherwise
+// cut in two) and the listen address quoted when it needs it.
 func taskCommand(d Definition) string {
-	words := []string{`"` + strings.ReplaceAll(d.Binary, `"`, `\"`) + `"`}
-	for _, w := range d.args() {
-		words = append(words, quoteWord(w))
+	quoted := func(w string) string { return `"` + strings.ReplaceAll(w, `"`, `\"`) + `"` }
+	words := []string{quoted(d.Binary), "serve", "--home", quoted(d.Home)}
+	if d.Listen != "" {
+		words = append(words, "--listen", quoteWord(d.Listen))
 	}
 	return strings.Join(words, " ")
 }

@@ -20,7 +20,6 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
-	"strconv"
 	"strings"
 	"time"
 )
@@ -247,25 +246,4 @@ func awaitRunning(status func() (Result, error)) (Result, error) {
 		}
 		time.Sleep(startEvery)
 	}
-}
-
-// field reads `key = value` lines of a manager's text at the depth of one
-// tab: launchctl's print indents nested records deeper, and their state
-// is not the agent's.
-func field(text, key string) string {
-	for _, line := range strings.Split(text, "\n") {
-		if rest, ok := strings.CutPrefix(line, "\t"+key+" = "); ok && !strings.HasPrefix(rest, "\t") {
-			return strings.TrimSpace(rest)
-		}
-	}
-	return ""
-}
-
-// numberField is field as an int, 0 when absent or not a number.
-func numberField(text, key string) int {
-	n, err := strconv.Atoi(field(text, key))
-	if err != nil {
-		return 0
-	}
-	return n
 }

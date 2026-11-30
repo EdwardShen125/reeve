@@ -71,10 +71,10 @@ binary the archive holds is put in place.
 Environment: REEVE_VERSION and REEVE_INSTALL_DIR stand for the two parameters;
 REEVE_MANIFEST_URL is the manifest's url when it is not the GitHub release's
 (a LAN mirror of a dist, for instance); REEVE_RELEASE_KEY replaces the
-pinned key (a key rotation, or a test). While the repository is private the
-release answers 404 to an anonymous download, and the files come through gh
+pinned key (a key rotation, or a test). When GitHub answers 404 to a download
+(a private release), the files come through gh
 instead: `gh auth login` first.
-"@
+'@
 
 if ($Help) {
     [Console]::Out.WriteLine($Usage)

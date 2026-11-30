@@ -34,6 +34,9 @@ func linuxFixture(t *testing.T) (string, Definition, *servicetest.Stubs) {
 	userHome := t.TempDir()
 	t.Setenv("HOME", userHome)
 	t.Setenv("XDG_RUNTIME_DIR", "/run/user/1000")
+	// A runner may export XDG_CONFIG_HOME (GitHub's ubuntu-latest does): the
+	// unit must go under the fixture's home, not the runner's.
+	t.Setenv("XDG_CONFIG_HOME", "")
 	stubs := servicetest.Put(t, "systemctl")
 	return userHome, Definition{Binary: "/opt/reeve/bin/reeve", Home: filepath.Join(userHome, "reeve-data")}, stubs
 }
@@ -172,7 +175,7 @@ func TestInstallNamesTheWayOutWhenSystemdIsMissingOrFails(t *testing.T) {
 	}
 	wantCalls(t, stubs)
 	// daemon-reload fails.
-	userHome, def, stubs = linuxFixture(t)
+	_, def, stubs = linuxFixture(t)
 	stubs.Answer(1, "", busMissing, "--user", "daemon-reload")
 	_, err = Install(def)
 	if err == nil || !strings.Contains(err.Error(), "systemctl --user daemon-reload failed: Failed to connect to bus: No medium found") || !strings.Contains(err.Error(), "run it by hand: "+byHandLine) {
@@ -185,7 +188,7 @@ func TestInstallNamesTheWayOutWhenSystemdIsMissingOrFails(t *testing.T) {
 		t.Fatalf("the record says %q after a failed daemon-reload, want none", m)
 	}
 	// enable fails.
-	userHome, def, stubs = linuxFixture(t)
+	_, def, stubs = linuxFixture(t)
 	stubs.Answer(0, "", "", "--user", "daemon-reload")
 	stubs.Answer(1, "", noUnit, "--user", "enable")
 	_, err = Install(def)
