@@ -17,7 +17,7 @@ set -eu
 if (set -o pipefail 2>/dev/null); then set -o pipefail; fi
 
 REEVE_REPO="EdwardShen125/reeve"
-REEVE_RELEASE_BASE="https://github.com/$REEVE_REPO/releases/download"
+REEVE_RELEASES="https://github.com/$REEVE_REPO/releases"
 # The release key's line (the second line of the .pub file): the key every
 # release's manifest is signed under and every binary pins. REEVE_RELEASE_KEY
 # replaces it for a key rotation, or for a test; nothing else should.
@@ -100,9 +100,9 @@ case "$INSTALL_DIR" in
 esac
 [ -n "$MANIFEST_URL" ] || {
 	if [ -n "$TAG" ]; then
-		MANIFEST_URL="$REEVE_RELEASE_BASE/$TAG/manifest.json"
+		MANIFEST_URL="$REEVE_RELEASES/download/$TAG/manifest.json"
 	else
-		MANIFEST_URL="$REEVE_RELEASE_BASE/latest/download/manifest.json"
+		MANIFEST_URL="$REEVE_RELEASES/latest/download/manifest.json"
 	fi
 }
 
