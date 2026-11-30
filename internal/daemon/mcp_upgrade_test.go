@@ -128,9 +128,12 @@ func TestMCPUpgradeAnswersApprovalRequiredThenRestartsAsTheNewBinary(t *testing.
 
 	// Approve, as the owner does: the job runs to restarting.
 	decideUpgrade(t, ts, er.JobID, er.Request.RequestID, "allow-once")
+	// The window covers download, verification, extraction and the new
+	// binary's `version` run, which a loaded machine needs more than ten
+	// seconds for; it is slow only when the stop never comes.
 	select {
 	case <-ts.stop:
-	case <-time.After(10 * time.Second):
+	case <-time.After(30 * time.Second):
 		t.Fatalf("the daemon was not asked to stop; job %+v result %+v", storedJob(t, ts, er.JobID), storedJob(t, ts, er.JobID).Result)
 	}
 	j := storedJob(t, ts, er.JobID)

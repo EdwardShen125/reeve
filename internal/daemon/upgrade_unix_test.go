@@ -30,11 +30,12 @@ import (
 	"github.com/EdwardShen125/reeve/internal/wire"
 )
 
-// waitHandoff polls until cond holds, for ten seconds (the new process
-// has to start, open the store and run its self-check).
+// waitHandoff polls until cond holds, for thirty seconds (the new process
+// has to start, open the store and run its self-check; a loaded machine
+// needs more than ten for it, and the wait is slow only when it never holds).
 func waitHandoff(t *testing.T, what string, cond func() bool) {
 	t.Helper()
-	deadline := time.Now().Add(10 * time.Second)
+	deadline := time.Now().Add(30 * time.Second)
 	for !cond() {
 		if time.Now().After(deadline) {
 			t.Fatalf("timed out waiting for %s", what)
@@ -167,10 +168,13 @@ func TestUpgradeRunHandsOverToTheNewBinary(t *testing.T) {
 			}
 			waitHandoff(t, "the approval request", func() bool { return storedJob(t, ts, j.JobID).State == wire.JobAuthRequired })
 			decideUpgrade(t, ts, j.JobID, pendingUpgradeRequest(t, ts, j.JobID).RequestID, "allow-once")
-			// The old daemon: the swap, the spawn, the stop.
+			// The old daemon: the swap, the spawn, the stop. The window
+			// covers download, verification, extraction and the new binary's
+			// `version` run, which a loaded machine needs more than ten
+			// seconds for; it is slow only when the stop never comes.
 			select {
 			case <-ts.stop:
-			case <-time.After(10 * time.Second):
+			case <-time.After(30 * time.Second):
 				t.Fatalf("the daemon was not asked to stop; job %+v", storedJob(t, ts, j.JobID))
 			}
 			j = storedJob(t, ts, j.JobID)

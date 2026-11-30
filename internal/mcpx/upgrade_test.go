@@ -348,10 +348,11 @@ func newRealUpgradeDaemon(t *testing.T, res identity.Resolver, manifestURL, key 
 }
 
 // waitPhase polls the job until its phase is the one wanted, or it is
-// terminal, for ten seconds.
+// terminal, for thirty seconds (the download, the verification, the
+// extraction and the self-check take more than ten on a loaded machine).
 func waitPhase(t *testing.T, d *realUpgradeDaemon, jobID, phase string) wire.Job {
 	t.Helper()
-	deadline := time.Now().Add(10 * time.Second)
+	deadline := time.Now().Add(30 * time.Second)
 	for {
 		j, ok, err := d.store.Job(jobID)
 		if err != nil || !ok {

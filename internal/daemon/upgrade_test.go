@@ -243,10 +243,12 @@ func upgradePhases(t *testing.T, ts *upgradeSrv, jobID string) []upgradePhasePay
 	return out
 }
 
-// waitJob polls the job until it is terminal.
+// waitJob polls until the job is terminal, for thirty seconds: an upgrade
+// downloads, verifies, extracts and runs the new binary's self-check, which
+// a loaded machine needs more than ten seconds for; slow only when stuck.
 func waitJob(t *testing.T, ts *upgradeSrv, jobID string) wire.Job {
 	t.Helper()
-	deadline := time.Now().Add(10 * time.Second)
+	deadline := time.Now().Add(30 * time.Second)
 	for {
 		j := storedJob(t, ts, jobID)
 		if terminal(j.State) {
@@ -619,9 +621,13 @@ func TestUpgradeRunSwapsAndHandsOver(t *testing.T) {
 		j = storedJob(t, ts, j.JobID)
 	}
 	decideUpgrade(t, ts, j.JobID, pendingUpgradeRequest(t, ts, j.JobID).RequestID, "allow-once")
+	// The window covers the download, the verification, the extraction and
+	// the new binary's own `version` run: a loaded machine (load 40 once)
+	// needs more than ten seconds for it, and the wait is only slow when
+	// the stop never comes.
 	select {
 	case <-ts.stop:
-	case <-time.After(10 * time.Second):
+	case <-time.After(30 * time.Second):
 		t.Fatalf("the daemon was not asked to stop; job %+v result %+v", storedJob(t, ts, j.JobID), storedJob(t, ts, j.JobID).Result)
 	}
 	// While the node sits in restarting (the stop asked for, the daemon
