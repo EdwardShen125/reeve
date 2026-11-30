@@ -89,7 +89,8 @@ func TestDefinitionArgsAndValidation(t *testing.T) {
 	if err != nil || string(b) != "second, longer" {
 		t.Fatalf("the unit after a second write: %q %v", b, err)
 	}
-	if info, _ := os.Stat(unit); info.Mode().Perm() != 0o644 {
+	// (On Windows a writable file reads back as 0666 whatever was asked.)
+	if info, _ := os.Stat(unit); runtime.GOOS != "windows" && info.Mode().Perm() != 0o644 {
 		t.Fatalf("mode %o", info.Mode().Perm())
 	}
 	if entries, _ := os.ReadDir(filepath.Dir(unit)); len(entries) != 1 {
