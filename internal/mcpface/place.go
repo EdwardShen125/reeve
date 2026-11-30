@@ -94,6 +94,16 @@ func evalCondition(cond wire.Condition, c wire.Card) (bool, error) {
 		s, isString := v.(string)
 		ws, _ := want.(string)
 		return isString && strings.Contains(s, ws), nil
+	case "ne":
+		if cond.Field == "leases" {
+			// Free of the resource: the value is not one of the names
+			// the card holds. A plain ne over a list would be always
+			// true (a list never equals a string), which is the one
+			// answer a placement must not get wrong.
+			items, _ := v.([]any)
+			return !slices.ContainsFunc(items, func(item any) bool { return equalValues(item, want) }), nil
+		}
+		return !present || !equalValues(v, want), nil
 	case "in":
 		items, ok := want.([]any)
 		if !ok {
@@ -107,8 +117,6 @@ func evalCondition(cond wire.Condition, c wire.Card) (bool, error) {
 		return false, nil
 	case "eq":
 		return present && equalValues(v, want), nil
-	case "ne":
-		return !present || !equalValues(v, want), nil
 	}
 	// Order comparisons: semver when both sides parse as semver, numbers
 	// when both are numbers, strings otherwise; anything else does not match.
@@ -195,6 +203,15 @@ func cardField(c wire.Card, field string) (any, bool) {
 			delegates = append(delegates, d)
 		}
 		return delegates, true
+	case "leases":
+		// The resource names the card holds (PROTOCOL section 10), as
+		// the card states them; present when there is any, so exists
+		// means "holds a lease". ne is "free of" (evalCondition).
+		names := make([]any, 0, len(c.Leases))
+		for _, l := range c.Leases {
+			names = append(names, l.Resource)
+		}
+		return names, len(names) > 0
 	}
 	if rest, ok := strings.CutPrefix(field, "toolchains."); ok {
 		v, ok := c.Toolchains[rest]

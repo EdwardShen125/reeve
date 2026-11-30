@@ -19,6 +19,10 @@ const (
 	// CodeIdempotencyInflight: the same Idempotency-Key's request is still
 	// running (PROTOCOL section 4); the caller retries with the same key.
 	CodeIdempotencyInflight = -32012
+	// CodeLeaseBusy: the resource is leased to another principal until
+	// the expiry the message names (PROTOCOL section 10); the holder
+	// re-acquires to extend, anyone else waits.
+	CodeLeaseBusy = -32013
 
 	CodeParseError     = -32700
 	CodeInvalidRequest = -32600

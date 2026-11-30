@@ -3,8 +3,9 @@
 // re-probes itself on the TTL cadence, publishes the well-known document and,
 // over the control endpoint only, runs exec plans as jobs (reeve.exec.*,
 // reeve.jobs.*, reeve.approvals.*) behind the policy gates, records every
-// decision in the audit chain, and holds the node's secrets (reeve.secret.*,
-// the owner's, unadvertised). Everything else arrives with its milestone.
+// decision in the audit chain, holds the node's secrets (reeve.secret.*,
+// the owner's, unadvertised) and its leases (reeve.lease.*, advisory, for any
+// resolved principal, on the card). Everything else arrives with its milestone.
 package daemon
 
 import (
@@ -195,6 +196,8 @@ func New(opt Options) *Server {
 		// The self-update methods go with the store too (PROTOCOL
 		// section 8.9): prepare keeps a plan, run a job.
 		opt.Methods = withMethods(opt.Methods, upgradeMethods...)
+		// So do the leases (PROTOCOL section 10): the store keeps them.
+		opt.Methods = withMethods(opt.Methods, leaseMethods...)
 		// Delegate is answered by an agent; with none registered there is
 		// nothing to hand a task to, and hello does not offer it. A profile
 		// is applied to an agent the same way, so the profile methods go
@@ -274,16 +277,21 @@ func NewHTTPServer(h http.Handler) *http.Server {
 // once, here, when a key is present. It is also where an unsigned card stops
 // describing the probe and starts describing this daemon: policy.exec is
 // true exactly when a job store and a runner are wired in, whatever the
-// probe said, set before the signature covers it; and where the agents say
+// probe said, set before the signature covers it; where the agents say
 // what the daemon applies at spawn (projectFacts), likewise before the
-// signature. A signed card that cannot be re-signed is served as it came;
-// editing it would void its signature.
+// signature; and where the node's live leases go on (liveLeases, from the
+// store), so a probe's card never drops them and an expired one leaves on
+// the probe that follows it. A signed card that cannot be re-signed is
+// served as it came; editing it would void its signature.
 func (s *Server) SetCard(c wire.Card) {
 	if c.Sig == nil {
 		c.Policy.Exec = s.opt.Jobs != nil && s.opt.Runner != nil
 	}
 	if c.Sig == nil || s.opt.Key != nil {
 		s.projectFacts(&c)
+		if s.opt.Jobs != nil {
+			c.Leases = s.liveLeases(c.Leases)
+		}
 	}
 	if s.opt.Key != nil {
 		signed, err := card.Sign(c, s.opt.Key)
@@ -576,6 +584,11 @@ func (s *Server) handleRPC(w http.ResponseWriter, r *http.Request) {
 			// gate inside: the exec surface for the first two, the owner
 			// on the control endpoint for rollback.
 			result, rpcErr = s.handleUpgradeMethod(r.Context(), req, principal)
+		} else if isLeaseMethod(req.Method) {
+			// lease.acquire and release (PROTOCOL section 10) for any
+			// resolved principal; they answer method_not_found
+			// themselves without a store.
+			result, rpcErr = s.handleLeaseMethod(req, principal)
 		} else if s.opt.Jobs != nil {
 			result, rpcErr = s.handleJobMethod(r.Context(), req, principal)
 		} else {

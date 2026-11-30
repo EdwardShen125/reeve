@@ -108,7 +108,7 @@ Content-Type: application/json
 |---|---|---|
 | -32000 | `unsupported_version` | major version not supported |
 | -32001 | `principal_unknown` | no network identity and no approved pairing |
-| -32002 | `policy_denied` | any of the four gates refused |
+| -32002 | `policy_denied` | any of the four gates refused; a lease release by a principal that is neither the holder nor the owner (rule `lease.holder`) |
 | -32003 | `target_unavailable` | offline, overloaded, or the target is a different node than this one |
 | -32004 | `stale_card` | placement relied on an expired card and policy forbids that |
 | -32005 | `approval_timeout` | no decision within the window; job ends `rejected` |
@@ -123,7 +123,8 @@ Content-Type: application/json
 | -32600 | `invalid_request` | not a JSON object, `jsonrpc` is not `"2.0"`, `method` or `id` missing (notifications are not accepted), `id` is not a string or a number |
 | -32601 | `method_not_found` | unknown method; on an optional method it means unsupported |
 | -32012 | `idempotency_inflight` | the same `Idempotency-Key`'s request is still running; retry with the same key |
-| -32602 | `invalid_params` | params do not decode, a `reeve.place` filter that does not decode or a negative `limit`, a key is duplicated anywhere in the body (section 5), `reeve.fleet` with `depth` above 1, `idempotency_key_required`, `idempotency_key_invalid`, `idempotency_conflict` (section 4), `reeve.secret.set` with a `value` in params or an `X-Reeve-Secret` header that is absent, duplicated or not `b64:` base64url |
+| -32013 | `lease_busy` | `lease.acquire` on a resource another principal holds live; the message names the resource and the expiry, never the holder |
+| -32602 | `invalid_params` | params do not decode, a `reeve.place` filter that does not decode or a negative `limit`, a key is duplicated anywhere in the body (section 5), `reeve.fleet` with `depth` above 1, `reeve.lease.acquire` with `resource` or `ttl` outside section 15's bounds, `idempotency_key_required`, `idempotency_key_invalid`, `idempotency_conflict` (section 4), `reeve.secret.set` with a `value` in params or an `X-Reeve-Secret` header that is absent, duplicated or not `b64:` base64url |
 | -32602 | `name`, `value` | `reeve.secret.set` with a name that is not 1..120 chars of `[A-Za-z0-9_.-]`, or a value the store refuses (empty, NUL, over 64 KiB) |
 | -32603 | `internal_error` | an unexpected server fault |
 
@@ -187,6 +188,7 @@ Non-integer numbers appear only in a card's `load` and a job's `usage`; they are
 - Agent entries (`agent.*` capabilities and their `agents[]` projection) carry `profile` (the active reeve profile, `null` for the vendor's own default), `model` (the model the profile declares) and `endpoint` (the host of a custom base URL, `null` for the vendor's). A `null` value means the vendor's own default and appears only on an owner's card; on every other tier the three keys are absent. They describe what the daemon applies at spawn, not what the vendor's files say; the vendor's files are never edited (section 8.6).
 - `presence.state` in `active | idle | locked | unknown`. `link.kind` in `lan | direct | relayed | unknown`.
 - `load.memUsed` is omitted while the daemon has not measured it; it is never written as `0`. `policy.exec` is `false` and `policy.delegate` is `[]` until the daemon can run them: a card states what the daemon does, not what is installed.
+- `leases[]` is optional and absent while the node holds none, so a card signed before leases hashes the same: `[{resource, expiresAt}]`, what the node holds and until when, never who. It is on the owner's card and on a paired principal's, never on the trimmed stranger card. The daemon puts its live leases on the card before every signature, re-signs at once on an acquire or a release, and an expired lease leaves on the probe that follows it (at most a refresh interval, visible by its own `expiresAt`).
 - A card older than `expiresAt` is served with `stale:true`; placement treats `auth`, `presence` and `link` on a stale card as unknown and says so in `reason`.
 - A trimmed card (`trimmed:true`, no signature) is the projection for a principal with neither a pairing nor a recognized network identity: `schema`, `nodeId`, `name`, `os`, `presence.state` collapsed to `busy | unavailable` (`active` is busy, everything else unavailable), nothing else. A paired principal that is not the owner gets the full card re-signed without `profile`, `model` and `endpoint`, so the tiers cannot be relabelled. A paired principal or a recognized network identity gets the full signed card; `profile`, `model` and `endpoint` are present only for an owner principal (section 8.8). Serving an unsigned projection is not standard practice; it rests on transport trust. Signed per-principal projections are an open question (section 18). A trimmed card never carries `profile`, `model` or `endpoint`: an endpoint host can be an internal address.
 
@@ -202,6 +204,7 @@ Non-integer numbers appear only in a card's `load` and a job's `usage`; they are
 - `field` is a card path. Capability fields are addressed as `capabilities.<id>.version` and `capabilities.<id>.status`; `{"field":"capabilities","op":"contains","value":"dev.reeve/cap/agent.codex"}` tests presence.
 - `op` in `eq ne gt ge lt le in contains exists`. `ge` and `lt` compare as semver when both sides parse as semver, otherwise by type.
 - An empty filter matches nothing; `{"all":[]}` with no `any` matches every card.
+- `leases` is the resource names the card holds: `contains` (and `eq`) matches a card that holds that one, `ne` a card free of it, `exists` a card holding any lease; the order ops and `in` do not match.
 - The CLI accepts `os=windows && dotnet>=9 && !human_active` as sugar and compiles it to this object. The DSL never appears on the wire.
 
 ### Plan
@@ -325,7 +328,8 @@ Internal: proxy to daemon, daemon to daemon. Orchestrators never see this table;
 | `reeve.upgrade.prepare` | `target, version?` | Plan with `upgrade{version, asset{os, arch, name, url, sha256, size}, manifestHash, binary}`, `needsApproval:true`, `approvalKinds:["upgrade"]` (plus what the policy adds); `-32602` for `version` not the manifest's, `-32011` for a manifest that does not verify, no asset for this platform, or no release key pinned |
 | `reeve.upgrade.run` | `planId` | Job: `downloading`, `verifying`, `swapping`, `restarting`, then `completed` once the new binary answers `hello` with the version; any failure `failed` with `upgrade_failed` and the previous binary keeps running |
 | `reeve.upgrade.rollback` | `target` | `{binary, previous, restarting}`; the owner on the control endpoint only, `-32601` for anyone else; `-32011` when there is no `reeve.prev` |
-| `reeve.lease.acquire / release` | `resource, ttl` | lease |
+| `reeve.lease.acquire` | `resource, ttlSec` | `{resource, expiresAt}`: the caller holds the resource until `expiresAt` (RFC 3339 UTC to the second, now + `ttlSec` rounded up); the holder re-acquires to extend from now; another principal's live lease is `-32013` naming the resource and the expiry, never the holder |
+| `reeve.lease.release` | `resource` | `{resource}`; the holder's release, and the owner's of anyone's; anyone else on a live lease is `-32002` with rule `lease.holder`; a free resource is idempotent |
 | `reeve.doctor` | `target?` | `{findings:[{subject, state, fix?}]}`: `agent.<name>` `missing` or `auth-expired`, `profile.<name>` `endpoint-unreachable` or `secret-missing`, `network.tls` `plaintext`, `policy.repos.allow` `empty` (no root allowed, so every exec plan is refused), sorted by subject; dials only, no model call |
 | `reeve.setup.prepare` | `target, agent` | Plan (op `exec`) whose command is the vendor's installer for the platform, verbatim: `home://`, 900 s, `egress:true`, `needsApproval:true` and `approvalKinds:["install"]` whatever the policy says; run through `reeve.exec.run`; the card is re-probed when the job ends |
 | `reeve.profile.list` | `target?` | `{profiles:[{name, origin: file\|set, default, codex?, claude?}]}`, sorted by name; the sections as declared (names and URLs, never a value) |
@@ -342,8 +346,9 @@ Rules:
 - `reeve.pair.request` and `reeve.pair.poll` stand on their own signature (section 8.8): the daemon dispatches them before any principal is resolved, verifies the signature against the key the request itself carries or was recorded with, and tells a caller that proved nothing only `-32001`. Every other method needs a resolved principal.
 - `pending.list`, `pending.approve`, `pending.deny`, `pairings` and `revoke` are the owner's (the control socket, `owner.nodes`, an approval with `--owner`, `owner.logins`); from anyone else they are `-32002` with rule `surface.exec`, whatever the pairing granted. `approvals.*` are the owner's surface the same way.
 - `exec.*` passes for the owner, or for a paired principal whose `surfaces` include `exec` (otherwise `-32002` with rule `surface.exec`), and the policy's gate 2 decides the same again per plan. `jobs.*` are readable by every paired principal; `jobs.cancel` on another principal's job is `-32002` with rule `job.principal`.
+- `lease.acquire` and `lease.release` pass for any resolved principal, the owner or a paired peer (section 10), the holder being the caller's subject; the owner may release any lease. Both are answered only by a daemon with a job store (`-32601` otherwise), neither is an idempotent method (section 4 stays the four), each changes the card at once (section 5), and an acquire, a release and a refused release are audited with kind `lease`; a busy acquire changes nothing and is not. No CLI verb and no MCP tool reach them.
 - A peer daemon (a principal that is not the owner) MAY call `describe`, `fleet`, `place`, `transfer.*`, `lease.*`. `delegate` from a peer without the `delegate` surface, and `exec.*` from one without `exec`, are `-32002` with rule `surface.exec`.
-- `place` passes for every resolved principal, as `fleet` does, and is the proxy's `place` tool's one RPC (section 12): the proxy does not evaluate client-side.
+- `place` passes for every resolved principal, as `fleet` does, and is the proxy's `place` tool's one RPC (section 12): the proxy does not evaluate client-side. The tool's `field` description names `leases` with its ops (section 5).
 - `jobs.events` answers at once when the job is terminal, whether or not `waitMs` has elapsed: nothing more will arrive. While the job runs, it waits for an event or `waitMs`.
 - `approvals.decide` validates the outcome before anything else: an option that was not offered is `-32010` even on a request that was decided already, and a decided request cannot be decided twice (`-32602`).
 - `exec.run` re-evaluates the policy against the symlink-resolved `cwd` before the process starts, under the rules in force now: a rule that changed since `prepare`, or a directory whose `..` or symlinks leave the allowed root, ends the job `rejected` with `policy_denied` and the rule.
@@ -523,7 +528,7 @@ data: {"seq":18,"kind":"dev.reeve/evt/approval.requested",...}
 
 - Peers find each other through a static list, mDNS `_reeve._tcp`, or overlay peer enumeration. Each daemon pulls each peer's `GET /v1/card` (what `reeve.fleet` with `depth:1` returns) and caches it under the peer's address, never under the `nodeId` the card claims. A pulled card is cached only if it is a trimmed card (no signature, `trimmed:true`) or its signature verifies against a key pinned by pairing (section 8.8); a signed card with no pinned key, an unsigned full card, a malformed `nodeId`, and a card claiming this node's own id or name are rejected, not cached. Strings from a peer lose their control characters at the cache boundary, before they reach a cache, a response or a terminal. Refresh runs at once at start, then every TTL/3, and every 2 seconds while any peer is failing; a peer that stops answering keeps its last card, served with `stale:true` once it expires.
 - Fleet merging never recurses more than one hop; loops are impossible because `depth` is capped.
-- Leases (`lease.acquire{resource:"gpu:0", ttl}`) are advisory and per node; placement honors them as a filter term.
+- Leases are advisory and per node: `lease.acquire{resource:"gpu:0", ttlSec}` keeps the resource in the node's state.db until the expiry, judged on read and deleted on the next touch; a ttl is one second to a day; the holder re-acquires to extend, another principal is told `lease_busy`, the owner releases any; placement honors them as the `leases` filter term (section 5).
 
 ## 11. Naming and extension
 
@@ -629,6 +634,7 @@ All three map to `approval.requested{kind: command | file-write | egress, option
 | job and event retention | 7 days | yes |
 | idempotency key retention | 24 h from the reservation, swept at the next reserve | no |
 | upgrade limits | manifest 64 KiB; archive 256 MiB; 30 s for the manifest, 30 min for the archive, 10 s for the version check, 15 min for the job; 30 s for the new daemon to take the address | no |
+| lease bounds | resource 1..120 chars of `[A-Za-z0-9_.:/-]`; `ttlSec` 1..86400; the expiry rounded up to the next second | no |
 | fleet depth | 1 | no |
 
 ## 16. Conformance
@@ -650,6 +656,7 @@ A server MUST:
 - record `principal` and `onBehalfOf` on the job and on every audit row;
 - carry the job summary on the terminal `job.phase` event and return the job from `job_events` once terminal;
 - treat `profile.set`, `agent.configure` and `setup` as policy mutations: approval per `policy.configure`, an audit row, never without a principal;
+- answer a busy or refused lease with the resource and the expiry and never the holder, and keep `leases` off a card that holds none;
 - never write the vendor's configuration files, and never let a secret value reach a card, an event, a log line, an audit row or idempotency storage;
 - roll a profile back when its verify call fails and keep the previous profile on the card;
 - verify an RFC 9421 signature with a fresh nonce and a matching `Content-Digest` on every request from a paired principal, and treat a reused nonce as `principal_unknown`;

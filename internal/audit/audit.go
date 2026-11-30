@@ -37,7 +37,8 @@ type Row struct {
 	NodeID     string        `json:"nodeId"`
 	Principal  string        `json:"principal"`
 	OnBehalfOf *wire.Subject `json:"onBehalfOf,omitempty"`
-	// Kind is what happened: decision, policy_mutation, approval, pairing.
+	// Kind is what happened: decision, policy_mutation, approval, pairing,
+	// lease (an acquire or release, PROTOCOL section 10).
 	Kind string `json:"kind"`
 	Op   string `json:"op,omitempty"`
 	// Target names the node a decision was about, when it is not this one.
@@ -45,11 +46,12 @@ type Row struct {
 	JobID   string `json:"jobId,omitempty"`
 	TraceID string `json:"traceId,omitempty"`
 	// Outcome depends on Kind. Outside approvals it is allowed | denied |
-	// approved | rejected | revoked | failed. An approval row is written
-	// when the request is made (requested) and when it is resolved: then it
-	// is the option kind the human picked (allow_once | allow_always |
-	// reject_once | reject_always) or cancelled | timeout when no option was
-	// chosen.
+	// approved | rejected | revoked | failed; a pairing row is approved |
+	// denied | revoked, a lease row acquired | released | denied. An
+	// approval row is written when the request is made (requested) and
+	// when it is resolved: then it is the option kind the human picked
+	// (allow_once | allow_always | reject_once | reject_always) or
+	// cancelled | timeout when no option was chosen.
 	Outcome string `json:"outcome"`
 	// Rule is the policy rule that decided a decision, when one did. On an
 	// approval row it is not a rule but the approval kind: command or egress.

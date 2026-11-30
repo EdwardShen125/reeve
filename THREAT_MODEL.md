@@ -70,6 +70,7 @@ means reeve relies on something it does not provide.
 | Edit the plan after approval | `exec.run` recomputes `sha256(JCS(plan without planId and hash))` over the stored plan and refuses with `-32006`; the approval requirement itself is inside the hash | landed (M2.4) |
 | Outlive a cancel | the child runs in its own process group (unix) or job object with kill-on-close (Windows); a timeout or cancel kills the tree | landed (M2.4; the unix tree kill is tested, the Windows job object runs in CI's exec step on a real Windows runner, its kill path has no Windows test yet) |
 | Relay a card as if verified | a pulled signature is verified against the key pinned by pairing and dropped when no key is pinned | landed (drop), M2 (pinned keys) |
+| Hold every resource | leases are advisory and per node: a paired peer may hold a resource for a day at most and steer placement away from it while it does, and never learns who holds it (a busy answer names the resource and the expiry); the owner releases any lease; every acquire, release and refused release is an audit row of kind `lease` | landed |
 | Keep access after being removed | `reeve.revoke` deletes the pairing: its token and its key stop together from the next request, and the audit chain records the revocation | landed (M2.5) |
 
 ### C. Prompt-injected orchestrator

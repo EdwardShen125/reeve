@@ -248,6 +248,35 @@ func TestPlaceIsOneCallToReevePlace(t *testing.T) {
 	}
 }
 
+// The proxy evaluates nothing itself: a filter on `leases` (PROTOCOL
+// section 10) reaches the daemon over reeve.place as it was sent, and the
+// daemon's placement comes back unchanged.
+func TestPlacePassesALeasesFilterToTheDaemon(t *testing.T) {
+	want := mcpface.PlaceResult{Targets: []mcpface.Placement{
+		{Card: wire.Card{Schema: wire.CardSchema, NodeID: "ed19:0c0d", Name: "free", Load: wire.Load{CPU1m: 0.1}}, Reason: "cpu1m 0.10, mem unknown; presence "},
+	}}
+	f := startFakeDaemon(t, func(method string, _ map[string]any) (any, *wire.Error) {
+		if method != "reeve.place" {
+			return nil, wire.Errf(wire.CodeMethodNotFound, "method_not_found", "method %q", method)
+		}
+		return want, nil
+	})
+	filter := wire.Filter{All: []wire.Condition{{Field: "leases", Op: "ne", Value: json.RawMessage(`"gpu:0"`)}}}
+	got, err := f.backend(t).Place(context.Background(), owner, filter, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if raw, _ := json.Marshal(mcpface.PlaceResult{Targets: got}); string(raw) != mustJSON(t, want) {
+		t.Fatalf("targets %s, want %s", raw, mustJSON(t, want))
+	}
+	if want := []string{"reeve.place"}; !slices.Equal(f.methods(), want) {
+		t.Fatalf("calls %v, want %v", f.methods(), want)
+	}
+	if p := f.last("reeve.place").Params; !reflect.DeepEqual(p, wireShape(t, map[string]any{"filter": filter})) {
+		t.Fatalf("place params %v", p)
+	}
+}
+
 // wireShape is v as the fake daemon decoded it from the wire (numbers as
 // float64, a nil list as null), so a typed want compares equal to the
 // recorded params.

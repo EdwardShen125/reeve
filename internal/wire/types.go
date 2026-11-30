@@ -300,9 +300,23 @@ type Card struct {
 	Policy       CardPolicy        `json:"policy"`
 	ProbedAt     time.Time         `json:"probedAt"`
 	ExpiresAt    time.Time         `json:"expiresAt"`
-	Stale        bool              `json:"stale"`
-	Trimmed      bool              `json:"trimmed"`
-	Sig          *Signature        `json:"sig"`
+	// Leases are the resources this node holds for a principal until
+	// each one's expiresAt (PROTOCOL section 10): what and until when,
+	// never who. Absent when none, so every card signed before leases
+	// keeps its digest. Placements read them as the filter field
+	// `leases`; a change re-signs the card at once.
+	Leases  []Lease    `json:"leases,omitempty"`
+	Stale   bool       `json:"stale"`
+	Trimmed bool       `json:"trimmed"`
+	Sig     *Signature `json:"sig"`
+}
+
+// Lease is one resource (gpu:0, display) held until ExpiresAt, RFC 3339
+// UTC to the second. Advisory and per node; the holder's identity is
+// never on the card.
+type Lease struct {
+	Resource  string    `json:"resource"`
+	ExpiresAt time.Time `json:"expiresAt"`
 }
 
 // Digest is the hash a signature covers: the card without its sig and with

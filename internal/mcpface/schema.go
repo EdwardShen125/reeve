@@ -37,12 +37,15 @@ func arrayProperty(description, items string) map[string]any {
 
 // filterSchema is the PROTOCOL section 5 Filter: allOf over all, anyOf over
 // any, each condition a card path compared with one of the operators. The
-// condition's value is any JSON, so it is left unconstrained.
+// condition's value is any JSON, so it is left unconstrained. field is a
+// free string because capability paths name an id; its description is the
+// field list, so a new field (leases, PROTOCOL section 10) is documented
+// there with the operators that read it.
 func filterSchema() map[string]any {
 	condition := map[string]any{
 		"type": "object",
 		"properties": map[string]any{
-			"field": stringProperty("a card path: os, arch, name, presence.state, link.kind, load.cpu1m, load.memUsed, capabilities.<id>.version, capabilities.<id>.status, toolchains.<name>"),
+			"field": stringProperty("a card path: os, arch, name, presence.state, link.kind, load.cpu1m, load.memUsed, capabilities.<id>.version, capabilities.<id>.status, toolchains.<name>, leases (the resources the node holds as the card states them: contains = holds this one, ne = free of it, exists = holds any lease)"),
 			"op":    map[string]any{"type": "string", "enum": []any{"eq", "ne", "gt", "ge", "lt", "le", "in", "contains", "exists"}},
 			"value": map[string]any{"description": "a string, a number, a boolean, or an array for in"},
 		},
