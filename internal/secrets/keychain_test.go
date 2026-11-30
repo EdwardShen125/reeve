@@ -54,16 +54,6 @@ func (r *recordedRun) argvs() [][]string {
 	return out
 }
 
-func hexOf(s string) string {
-	const digits = "0123456789abcdef"
-	var b strings.Builder
-	for i := 0; i < len(s); i++ {
-		b.WriteByte(digits[s[i]>>4])
-		b.WriteByte(digits[s[i]&15])
-	}
-	return b.String()
-}
-
 // assertKeychainGone: with the keychain unusable (kc nil when the platform
 // has no tool at all) every operation is an UnavailableError naming the
 // digest, and the store falls back to the files under auto while keychain
