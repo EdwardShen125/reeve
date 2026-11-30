@@ -176,3 +176,39 @@ func TestSecretWithoutADaemon(t *testing.T) {
 		t.Fatalf("set without a daemon: %v", err)
 	}
 }
+
+// openSecrets follows secrets.backend: file seals the value under
+// <home>/secrets with the node's key, so the file-only opener reads what
+// serve's store wrote; auto opens on every platform, falling back to the
+// files where there is no keychain.
+func TestOpenSecretsFollowsTheConfig(t *testing.T) {
+	home := t.TempDir()
+	key, err := identity.EnsureNodeKey(home)
+	if err != nil {
+		t.Fatal(err)
+	}
+	cfg := config.Default()
+	cfg.Secrets.Backend = config.SecretsFile
+	s, err := openSecrets(home, cfg, key)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := s.Set("LLAM_KEY", canary); err != nil {
+		t.Fatal(err)
+	}
+	other, err := daemon.OpenSecrets(home)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got, err := other.Get("LLAM_KEY"); err != nil || got != canary {
+		t.Fatalf("the file-only opener reads %q, %v", got, err)
+	}
+	cfg.Secrets.Backend = config.SecretsAuto
+	if _, err := openSecrets(home, cfg, key); err != nil {
+		t.Fatalf("auto: %v", err)
+	}
+	cfg.Secrets.Backend = "tpm"
+	if _, err := openSecrets(home, cfg, key); err == nil || !strings.Contains(err.Error(), "tpm") {
+		t.Fatalf("a choice the config refuses: %v", err)
+	}
+}

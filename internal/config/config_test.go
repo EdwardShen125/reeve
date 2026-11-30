@@ -41,6 +41,9 @@ func defaultsAre(t *testing.T, c *Config) {
 	if c.Network.Trusted || c.Network.TLS != "auto" || c.Node.Name == "" {
 		t.Errorf("node/network defaults %+v %+v", c.Node, c.Network)
 	}
+	if c.Secrets.Backend != SecretsAuto {
+		t.Errorf("secrets defaults %+v", c.Secrets)
+	}
 }
 
 func TestDefaultListensOnLoopback(t *testing.T) {
@@ -120,7 +123,7 @@ func TestUpgradeManifestURLDefaultsAndIsValidated(t *testing.T) {
 		t.Errorf("unknown key under upgrade: %v", err)
 	}
 	// A Config built by hand with no url gets the default, not a refusal.
-	c = &Config{Listen: "127.0.0.1:4747", Network: Network{TLS: TLSAuto}, Identity: Identity{Tailscale: TailscaleAuto}, Policy: Default().Policy}
+	c = &Config{Listen: "127.0.0.1:4747", Network: Network{TLS: TLSAuto}, Identity: Identity{Tailscale: TailscaleAuto}, Secrets: Secrets{Backend: SecretsAuto}, Policy: Default().Policy}
 	if err := c.defaultsAndValidate(); err != nil || c.Upgrade.ManifestURL != DefaultManifestURL {
 		t.Fatalf("hand-built config: %+v %v", c.Upgrade, err)
 	}
@@ -172,6 +175,45 @@ func TestLoadRejectsNonPositiveApprovalWindow(t *testing.T) {
 	}
 	if c, err := Load(write(t, "policy:\n  approvalWindowSec: 60\n")); err != nil || c.Policy.ApprovalWindowSec != 60 {
 		t.Fatalf("a positive window: %+v %v", c, err)
+	}
+}
+
+// secrets.backend is where the store keeps values (PROTOCOL 8.6): auto by
+// default, and one of auto, keychain, file, with nothing else under the
+// section.
+func TestSecretsBackend(t *testing.T) {
+	for body, want := range map[string]string{
+		"":                                SecretsAuto,
+		"secrets:\n  backend: file\n":     SecretsFile,
+		"secrets:\n  backend: keychain\n": SecretsKeychain,
+		"secrets:\n  backend: auto\n":     SecretsAuto,
+		"secrets: {}\n":                   SecretsAuto,
+	} {
+		c, err := Load(write(t, body))
+		if err != nil {
+			t.Fatalf("%q: %v", body, err)
+		}
+		if c.Secrets.Backend != want {
+			t.Errorf("%q: backend %q, want %q", body, c.Secrets.Backend, want)
+		}
+	}
+	for _, body := range []string{
+		"secrets:\n  backend: keyring\n",
+		"secrets:\n  backend: \"\"\n",
+		"secrets:\n  backend: AUTO\n",
+	} {
+		_, err := Load(write(t, body))
+		if err == nil || !strings.Contains(err.Error(), "secrets.backend") {
+			t.Errorf("accepted %q (%v)", body, err)
+		}
+	}
+	// Nothing else lives under the section.
+	if _, err := Load(write(t, "secrets:\n  vault: x\n")); err == nil || !strings.Contains(err.Error(), "vault") {
+		t.Fatalf("an unknown key under secrets: %v", err)
+	}
+	_, err := Load(write(t, "secrets:\n  backend: keyring\n"))
+	if err == nil || !strings.Contains(err.Error(), "secrets.backend: \"keyring\" is not one of auto, keychain, file") {
+		t.Fatalf("the refusal text: %v", err)
 	}
 }
 

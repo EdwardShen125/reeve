@@ -66,6 +66,10 @@ const (
 	TailscaleAuto = "auto"
 	TailscaleOn   = "on"
 	TailscaleOff  = "off"
+
+	SecretsAuto     = "auto"
+	SecretsKeychain = "keychain"
+	SecretsFile     = "file"
 )
 
 // Config is reeve.yaml.
@@ -78,6 +82,7 @@ type Config struct {
 	Listen        string             `yaml:"listen"`
 	Network       Network            `yaml:"network"`
 	Identity      Identity           `yaml:"identity"`
+	Secrets       Secrets            `yaml:"secrets"`
 	Discovery     Discovery          `yaml:"discovery"`
 	Owner         Owner              `yaml:"owner"`
 	Policy        Policy             `yaml:"policy"`
@@ -230,6 +235,15 @@ type MTLS struct {
 	CA string `yaml:"ca"`
 }
 
+// Secrets is the secret store's placement (PROTOCOL section 8.6).
+type Secrets struct {
+	// Backend is where values live: auto (the default) keeps them in the
+	// platform's OS keychain where there is one and seals them under
+	// <home>/secrets elsewhere; keychain is the OS keychain only (serve
+	// refuses to start without one); file is the sealed files alone.
+	Backend string `yaml:"backend"`
+}
+
 // Discovery lists where to find other nodes.
 type Discovery struct {
 	Static         []string `yaml:"static"`
@@ -349,6 +363,7 @@ func Default() *Config {
 		Listen:    "127.0.0.1:4747",
 		Network:   Network{TLS: TLSAuto},
 		Identity:  Identity{Tailscale: TailscaleAuto},
+		Secrets:   Secrets{Backend: SecretsAuto},
 		Discovery: Discovery{MDNS: true},
 		Policy: Policy{
 			Presence:          PresenceRefuse,
@@ -480,6 +495,9 @@ func (c *Config) Validate() error {
 		}
 	}
 	if err := one("identity.tailscale", c.Identity.Tailscale, TailscaleAuto, TailscaleOn, TailscaleOff); err != nil {
+		return err
+	}
+	if err := one("secrets.backend", c.Secrets.Backend, SecretsAuto, SecretsKeychain, SecretsFile); err != nil {
 		return err
 	}
 	p := c.Policy

@@ -10,6 +10,7 @@ import (
 	"net"
 	"net/http"
 	"os"
+	"path/filepath"
 	"runtime"
 	"slices"
 	"strings"
@@ -25,6 +26,7 @@ import (
 	"github.com/EdwardShen125/reeve/internal/identity"
 	"github.com/EdwardShen125/reeve/internal/jobs"
 	"github.com/EdwardShen125/reeve/internal/policy"
+	"github.com/EdwardShen125/reeve/internal/secrets"
 )
 
 // methods are the RPC methods this daemon answers besides the job methods
@@ -75,12 +77,16 @@ func newServeCmd() *cobra.Command {
 			if err != nil {
 				return err
 			}
-			// The secrets a profile names are sealed under the node's
-			// encryption key (8.6); a store that cannot open is a startup
+			// The secrets a profile names live in the OS keychain where the
+			// platform has one, sealed under the node's encryption key
+			// elsewhere (8.6); a store that cannot open is a startup
 			// error, not a daemon that quietly holds no secrets.
-			secretsStore, err := daemon.OpenSecrets(root)
+			secretsStore, err := openSecrets(root, cfg, key)
 			if err != nil {
 				return err
+			}
+			if b, ok := secretsStore.(interface{ Backend() secrets.Backend }); ok {
+				log.Info("secrets", "backend", string(b.Backend()), "choice", cfg.Secrets.Backend)
 			}
 			// The profiles set over RPC (8.6); a corrupt overlay is a
 			// startup error naming the file.
@@ -236,6 +242,24 @@ func newServeCmd() *cobra.Command {
 	cmd.Flags().StringVar(&listen, "listen", "", "listen address (default from reeve.yaml, 127.0.0.1:4747)")
 	cmd.Flags().StringVar(&logLevel, "log-level", "info", "debug | info | warn | error")
 	return cmd
+}
+
+// openSecrets opens the node's secret store the way PROTOCOL 8.6 says:
+// under <home>/secrets, keyed by HKDF of the node's X25519 enc key
+// (identity/enc.key, created on first use), so a sealed file is unreadable
+// without the identity directory beside it; new values go to the
+// platform's OS keychain when secrets.backend is auto or keychain and the
+// platform has one, each item bound to this node's id. keychain without a
+// keychain on this machine is a startup error naming the key; auto and
+// file never are.
+func openSecrets(root string, cfg *config.Config, key ed25519.PrivateKey) (secrets.Store, error) {
+	priv, _, err := identity.EnsureEncKey(root)
+	if err != nil {
+		return nil, err
+	}
+	return secrets.OpenWith(filepath.Join(root, "secrets"), secrets.DeriveKey(priv), secrets.Options{
+		Backend: secrets.Backend(cfg.Secrets.Backend), NodeID: identity.NodeID(key.Public()),
+	})
 }
 
 // listenControl opens the control endpoint; a daemon a self-update started
