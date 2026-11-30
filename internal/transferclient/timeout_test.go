@@ -2,6 +2,7 @@ package transferclient_test
 
 import (
 	"context"
+	"io"
 	"net/http"
 	"os"
 	"strings"
@@ -88,8 +89,18 @@ func TestASlowUploadEndsAsTimeout(t *testing.T) {
 		}
 		return nil, wire.Errf(wire.CodeMethodNotFound, "method_not_found", "%s", method)
 	}
-	f.get = func(w http.ResponseWriter, _ *http.Request) {
-		time.Sleep(2 * time.Second)
+	// The target never takes the chunk: it waits until the client gives up,
+	// and would answer only after a ceiling far above the test's, so a
+	// loaded machine cannot mistake the one for the other.
+	f.get = func(w http.ResponseWriter, r *http.Request) {
+		// Drained, so the server watches the connection and the request's
+		// context ends when the client gives up.
+		_, _ = io.Copy(io.Discard, r.Body)
+		select {
+		case <-time.After(10 * time.Second):
+		case <-r.Context().Done():
+			return
+		}
 		w.WriteHeader(http.StatusOK)
 		_, _ = w.Write([]byte(`{"received":[0]}`))
 	}
@@ -97,7 +108,7 @@ func TestASlowUploadEndsAsTimeout(t *testing.T) {
 	c.BodyTimeout = func(int64) time.Duration { return 150 * time.Millisecond }
 	start := time.Now()
 	_, err := c.Push(context.Background(), src, nil, "", "")
-	if took := time.Since(start); took > time.Second {
+	if took := time.Since(start); took > 2*time.Second {
 		t.Fatalf("a 150 ms allowance took %v", took)
 	}
 	if code, why := reason(err); code != wire.CodeTransferFailed || why != "timeout" {
