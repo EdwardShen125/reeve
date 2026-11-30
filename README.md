@@ -8,7 +8,7 @@ Reeve is the device layer for AI agents on machines you own, on any network that
 
 Quick links: [Install](#install) · [Two machines in ten commands](#two-machines-in-ten-commands) · [Verbs](#verbs) · [Tools](#tools) · [Security](#security) · [Why not X](#why-not-x) · [Publishing a release](#publishing-a-release) · [Roadmap](#roadmap) · [DESIGN.md](DESIGN.md) · [PROTOCOL.md](PROTOCOL.md) · [ARCHITECTURE.md](ARCHITECTURE.md) · [THREAT_MODEL.md](THREAT_MODEL.md)
 
-Pre-release, private until 1.0. Everything below is in the binary at `HEAD`; the roadmap lists what is not.
+Pre-release. Everything below is in the binary at `HEAD`; the roadmap lists what is not.
 
 ## Install
 
@@ -25,12 +25,6 @@ powershell -NoProfile -ExecutionPolicy Bypass -Command "iex (iwr -UseBasicParsin
 ```
 
 The script verifies the manifest's minisign signature against the release key pinned in it when `minisign` is installed (otherwise it checks the archive's sha256 against the manifest and says so), installs the one binary to `~/.reeve/bin` (`%LOCALAPPDATA%\reeve\bin` on Windows), prints the `PATH` line when the directory is not on `PATH`, and the next steps: `reeve doctor`, `reeve service install`, `reeve setup`. `REEVE_VERSION=v0.9.0` installs a version instead of the latest; `REEVE_INSTALL_DIR` chooses the directory. Homebrew and Scoop once the taps are public: `brew install --cask EdwardShen125/homebrew-tap/reeve`; `scoop bucket add reeve https://github.com/EdwardShen125/scoop-bucket && scoop install reeve`.
-
-While the repository is private GitHub answers 404 to an anonymous download, so the scripts take the release's files through `gh` (`gh auth login` first), and the script itself comes the same way. The same 404 stops `reeve upgrade` and `doctor`'s release check on a node: point `upgrade.manifestURL` at a mirror the node can read (a LAN host in `network.trusted`, or https) until the repository is public.
-
-```sh
-gh release download --repo EdwardShen125/reeve --pattern install.sh --output - | sh
-```
 
 Or from source:
 
@@ -205,7 +199,7 @@ A remote-exec daemon is a botnet primitive, so the defaults are the product:
 - **The audit log is hash-chained.** `reeve audit verify` fails on any edited, removed or reordered row, and the row is written before the job's end is.
 - **Updates are signed.** Release manifests carry a key pinned in the binary; assets are hash-verified; the previous binary is kept for rollback.
 
-[THREAT_MODEL.md](THREAT_MODEL.md) lists each attack with what stops it and what is residual today. Report a vulnerability privately, not in an issue: the repository's Security tab once it is public, until then a direct message to the owner.
+[THREAT_MODEL.md](THREAT_MODEL.md) lists each attack with what stops it and what is residual today. Report a vulnerability privately through the repository's Security tab (Report a vulnerability), never in an issue; [SECURITY.md](.github/SECURITY.md) says what a report should carry.
 
 ## Why not X
 
