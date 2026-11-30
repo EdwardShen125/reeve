@@ -104,3 +104,10 @@ jobs:
       - run: goreleaser build --snapshot --single-target
         env:
           REEVE_RELEASE_KEY: "" # a snapshot pins no release key (8.9)
+      # The release configuration as `make release` runs its first step: six
+      # targets, archives, checksums, the Homebrew cask and the Scoop manifest
+      # in dist. A snapshot publishes and validates nothing and needs no token;
+      # the two install scripts are exercised by go test on every leg.
+      - run: goreleaser release --snapshot --clean --skip=publish
+        env:
+          REEVE_RELEASE_KEY: ""

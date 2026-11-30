@@ -1,6 +1,13 @@
 # GoReleaser v2. Checks: `goreleaser check`; a local build of one target:
-# `goreleaser build --snapshot --single-target`. Publishing is off until the
-# self-update milestone (M6) needs signed releases; the repository is private.
+# `goreleaser build --snapshot --single-target`. The release is `make release`
+# on a tag, four steps: `goreleaser release --clean` (the six targets, archives
+# and checksums; the Homebrew cask and the Scoop manifest pushed),
+# `reeve release-manifest` over the archives, `minisign -S` of the manifest,
+# then `gh release create` with the archives, the manifest, its signature and
+# both install scripts. A snapshot publishes nothing and pins no release key
+# (REEVE_RELEASE_KEY empty). The token is never in this file: goreleaser reads
+# GITHUB_TOKEN (or --token), and the two publishers are the only steps here
+# that need it.
 version: 2
 
 project_name: reeve
@@ -42,8 +49,43 @@ checksum:
 snapshot:
   version_template: "{{ incpatch .Version }}-next"
 
+# The GitHub release is `make release`'s last step, `gh release create` from
+# the dist after the manifest is signed: goreleaser's OSS edition (v2.20)
+# has no `publish` command (that is Pro), and `goreleaser release` cannot
+# upload a file made from the archives it is still building. The Homebrew
+# cask and the Scoop manifest are pushed by the build step (the two pipes
+# do not depend on this block) and point at the release `gh` creates seconds
+# later, with the archives, checksums.txt, manifest.json, its signature and
+# both install scripts.
 release:
   disable: true
 
+# Release notes are written by hand in the README's release section.
 changelog:
   disable: true
+
+# Homebrew: `brew install --cask EdwardShen125/reeve/reeve` once the tap is
+# public. A cask, not a formula: goreleaser v2 deprecates `brews` (and
+# `goreleaser check` fails on it), and a prebuilt binary is what a cask's
+# `binary` stanza is for; casks carry no test block.
+homebrew_casks:
+  - repository:
+      owner: EdwardShen125
+      name: homebrew-tap
+    homepage: https://github.com/EdwardShen125/reeve
+    description: Your coding agent can use your other computers
+    license: MIT
+    directory: Casks
+    binaries:
+      - reeve
+
+# Scoop: `scoop bucket add reeve https://github.com/EdwardShen125/scoop-bucket`
+# and `scoop install reeve`. The manifest goes in the bucket's root (no
+# directory: `scoop bucket list` shows nothing from a subdirectory).
+scoops:
+  - repository:
+      owner: EdwardShen125
+      name: scoop-bucket
+    homepage: https://github.com/EdwardShen125/reeve
+    description: Your coding agent can use your other computers
+    license: MIT
