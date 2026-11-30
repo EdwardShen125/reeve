@@ -111,11 +111,17 @@ func (b mcpBackend) Describe(_ context.Context, p wire.Principal, target string,
 	return c, nil
 }
 
-// Place evaluates the Filter over this node and the cached fleet, in the
-// caller's tier, with the face's evaluator: the order and the reasons are
-// the proxy's too, since it runs the same function over reeve.fleet.
+// Place is reeve.place's answer (placement): the Filter over this node and
+// the cached fleet, in the caller's tier, through the one implementation the
+// RPC serves. The proxy's place tool reaches the same over reeve.place, so
+// every face gives the same order and the same reasons; a negative limit
+// is invalid_params here as it is there.
 func (b mcpBackend) Place(_ context.Context, p wire.Principal, filter wire.Filter, limit int) ([]mcpface.Placement, error) {
-	return mcpface.Evaluate(b.s.fleet(p), filter, limit)
+	res, werr := b.s.placement(p, filter, limit)
+	if werr != nil {
+		return nil, werr
+	}
+	return res.Targets, nil
 }
 
 // Exec is prepare and run in one call (PROTOCOL section 8.1). A plan the

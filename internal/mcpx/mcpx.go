@@ -159,7 +159,14 @@ func (b *Backend) call(ctx context.Context, method string, params, out any) erro
 }
 
 func (b *Backend) callOn(ctx context.Context, c *rpcclient.Client, method string, params, out any) error {
-	err := c.Call(ctx, method, params, out)
+	return b.mapErr(c, method, c.Call(ctx, method, params, out))
+}
+
+// mapErr is the error policy of every call, the typed verbs of rpcclient
+// included: a daemon's *wire.Error comes back as it is; nothing answering
+// the local daemon is named as the home without a daemon; anything else is
+// an internal_error whose cause goes to the log only.
+func (b *Backend) mapErr(c *rpcclient.Client, method string, err error) error {
 	if err == nil {
 		return nil
 	}
@@ -265,16 +272,18 @@ func (b *Backend) Describe(ctx context.Context, _ wire.Principal, target string,
 	return c, nil
 }
 
-// Place evaluates the Filter over reeve.fleet with the face's evaluator:
-// the same order and the same reasons the daemon's own face gives.
+// Place is reeve.place on the local daemon (PROTOCOL section 7): one round
+// trip, and the daemon's own evaluator over the fleet view it answers this
+// caller, so the proxy's place tool and the daemon's own face give the same
+// order and the same reasons. The daemon and the proxy ship in one binary,
+// so no fallback to a client-side reeve.fleet + Evaluate is kept for an
+// older daemon: one without reeve.place answers method_not_found.
 func (b *Backend) Place(ctx context.Context, _ wire.Principal, filter wire.Filter, limit int) ([]mcpface.Placement, error) {
-	var fleet []wire.Card
-	if err := b.call(ctx, "reeve.fleet", struct {
-		Depth int `json:"depth"`
-	}{1}, &fleet); err != nil {
-		return nil, err
+	targets, err := b.client.Place(ctx, filter, limit)
+	if err != nil {
+		return nil, b.mapErr(b.client, "reeve.place", err)
 	}
-	return mcpface.Evaluate(fleet, filter, limit)
+	return targets, nil
 }
 
 // Exec is prepare and run in one call (PROTOCOL section 8.1): on this node

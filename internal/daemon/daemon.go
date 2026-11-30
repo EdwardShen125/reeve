@@ -1,5 +1,5 @@
 // Package daemon is the node's long-running process. It answers reeve.hello,
-// reeve.describe and reeve.fleet, serves the card in the caller's tier,
+// reeve.describe, reeve.fleet and reeve.place, serves the card in the caller's tier,
 // re-probes itself on the TTL cadence, publishes the well-known document and,
 // over the control endpoint only, runs exec plans as jobs (reeve.exec.*,
 // reeve.jobs.*, reeve.approvals.*) behind the policy gates, records every
@@ -228,8 +228,12 @@ func New(opt Options) *Server {
 	if opt.Jobs != nil {
 		opt.Capabilities = withMethods(opt.Capabilities, pairingCapability)
 	}
-	// doctor turns the card and the config into findings (PROTOCOL section
-	// 8.7): every daemon answers it.
+	// reeve.place is answered by every daemon too (PROTOCOL section 7), as
+	// fleet is: the fleet view in the caller's tier through the one
+	// evaluator, which the proxy's place tool reaches over this RPC.
+	opt.Methods = withMethods(opt.Methods, methodPlace)
+	// doctor turns the card and the config into findings (PROTOCOL
+	// section 8.7): every daemon answers it.
 	opt.Methods = withMethods(opt.Methods, methodDoctor)
 	// The transfer methods go with the data root their store lives under.
 	if opt.Home != "" {
@@ -541,6 +545,10 @@ func (s *Server) handleRPC(w http.ResponseWriter, r *http.Request) {
 		if rpcErr == nil {
 			result = s.fleet(principal)
 		}
+	case methodPlace:
+		// reeve.place (PROTOCOL section 7): the fleet view the caller has
+		// through the shared evaluator, as the daemon's own face does it.
+		result, rpcErr = s.place(req, principal)
 	default:
 		// The secret methods are gated inside: the owner on the control
 		// endpoint or nobody, and never advertised.

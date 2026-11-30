@@ -194,34 +194,83 @@ func TestDescribeThisNodeAndFleetCards(t *testing.T) {
 	}
 }
 
-// Place evaluates the Filter over reeve.fleet; an invalid filter is the
-// evaluator's invalid_params.
-func TestPlaceEvaluatesTheFleet(t *testing.T) {
+// Place is reeve.place on the local daemon, one call: the filter and the
+// limit as given (a zero limit is not sent), the daemon's targets as they
+// came, and its error unchanged. No fleet is fetched and nothing is
+// evaluated here.
+func TestPlaceIsOneCallToReevePlace(t *testing.T) {
+	want := mcpface.PlaceResult{Targets: []mcpface.Placement{
+		{Card: wire.Card{Schema: wire.CardSchema, NodeID: "ed19:0c0d", Name: "idle", Load: wire.Load{CPU1m: 0.1}}, Reason: "cpu1m 0.10, mem unknown; presence "},
+		{Card: wire.Card{Schema: wire.CardSchema, NodeID: "ed19:0b0c", Name: "busy", Load: wire.Load{CPU1m: 2}}, Reason: "cpu1m 2.00, mem unknown; presence "},
+	}}
 	f := startFakeDaemon(t, func(method string, _ map[string]any) (any, *wire.Error) {
-		if method == "reeve.fleet" {
-			return []wire.Card{{Name: "busy", Load: wire.Load{CPU1m: 2}}, {Name: "idle", Load: wire.Load{CPU1m: 0.1}}}, nil
+		if method != "reeve.place" {
+			return nil, wire.Errf(wire.CodeMethodNotFound, "method_not_found", "method %q", method)
 		}
-		return nil, wire.Errf(wire.CodeMethodNotFound, "method_not_found", "method %q", method)
+		return want, nil
 	})
 	b := f.backend(t)
-	got, err := b.Place(context.Background(), owner, wire.Filter{All: []wire.Condition{}}, 1)
-	if err != nil || len(got) != 1 || got[0].Card.Name != "idle" || got[0].Reason == "" {
-		t.Fatalf("place: %+v %v", got, err)
+	filter := wire.Filter{All: []wire.Condition{{Field: "os", Op: "eq", Value: json.RawMessage(`"macos"`)}}}
+	got, err := b.Place(context.Background(), owner, filter, 2)
+	if err != nil {
+		t.Fatal(err)
 	}
-	_, err = b.Place(context.Background(), owner, wire.Filter{All: []wire.Condition{{Field: "os", Op: "matches"}}}, 0)
-	var we *wire.Error
-	if !errors.As(err, &we) || we.Code != wire.CodeInvalidParams {
-		t.Fatalf("invalid operator: %v", err)
+	if raw, _ := json.Marshal(mcpface.PlaceResult{Targets: got}); string(raw) != mustJSON(t, want) {
+		t.Fatalf("the daemon's targets did not flow through: %s, want %s", raw, mustJSON(t, want))
 	}
-	// A daemon error passes through unchanged.
-	f.handle = func(method string, _ map[string]any) (any, *wire.Error) {
-		return nil, wire.NewError(wire.CodePrincipalUnknown, "principal_unknown", "no identity")
+	if want := []string{"reeve.place"}; !slices.Equal(f.methods(), want) {
+		t.Fatalf("calls %v, want %v", f.methods(), want)
 	}
-	want := wire.NewError(wire.CodeTargetUnavailable, "target_unavailable", "no fleet here")
-	f.handle = func(string, map[string]any) (any, *wire.Error) { return nil, want }
-	if _, err = b.Place(context.Background(), owner, wire.Filter{}, 0); !sameError(err, want) {
+	if p := f.last("reeve.place").Params; !reflect.DeepEqual(p, wireShape(t, map[string]any{"filter": filter, "limit": 2})) {
+		t.Fatalf("place params %v", p)
+	}
+	// A zero limit is the daemon's default and is not sent; an empty
+	// answer is an empty list.
+	f.handle = func(string, map[string]any) (any, *wire.Error) {
+		return mcpface.PlaceResult{Targets: []mcpface.Placement{}}, nil
+	}
+	if got, err = b.Place(context.Background(), owner, wire.Filter{}, 0); err != nil || got == nil || len(got) != 0 {
+		t.Fatalf("an empty placement: %+v %v", got, err)
+	}
+	if p := f.last("reeve.place").Params; !reflect.DeepEqual(p, wireShape(t, map[string]any{"filter": wire.Filter{}})) {
+		t.Fatalf("params with no limit %v", p)
+	}
+	// The daemon's refusal is the daemon's: the fake's invalid_params over
+	// an unknown operator comes back with its code and reason.
+	denied := wire.NewError(wire.CodeInvalidParams, "invalid_params", `filter operator "matches" is not one of eq, ne`)
+	f.handle = func(string, map[string]any) (any, *wire.Error) { return nil, denied }
+	if _, err = b.Place(context.Background(), owner, wire.Filter{}, 0); !sameError(err, denied) {
 		t.Fatalf("the daemon's error did not come back unchanged: %v", err)
 	}
+	// Never a fleet: the proxy evaluates nothing itself.
+	if slices.Contains(f.methods(), "reeve.fleet") {
+		t.Fatalf("place fetched the fleet: %v", f.methods())
+	}
+}
+
+// wireShape is v as the fake daemon decoded it from the wire (numbers as
+// float64, a nil list as null), so a typed want compares equal to the
+// recorded params.
+func wireShape(t *testing.T, v any) map[string]any {
+	t.Helper()
+	raw, err := json.Marshal(v)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var out map[string]any
+	if err := json.Unmarshal(raw, &out); err != nil {
+		t.Fatal(err)
+	}
+	return out
+}
+
+func mustJSON(t *testing.T, v any) string {
+	t.Helper()
+	raw, err := json.Marshal(v)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return string(raw)
 }
 
 // Exec is prepare and run; a pre-approved plan answers the job as run
