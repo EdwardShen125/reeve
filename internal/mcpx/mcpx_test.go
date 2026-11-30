@@ -541,3 +541,26 @@ func TestNoDaemonIsNamed(t *testing.T) {
 func TestBackendImplementsTheFace(t *testing.T) {
 	var _ mcpface.Backend = (*Backend)(nil)
 }
+
+// A job the daemon has not decided on yet stays submitted, and a loaded
+// machine (a Windows runner took seven seconds) can take longer than
+// PauseGrace to take it: Exec keeps waiting and answers the pause, never
+// a submitted job the caller cannot act on.
+func TestAwaitPauseKeepsWaitingForAJobStillSubmitted(t *testing.T) {
+	start := time.Now()
+	f := startFakeDaemon(t, func(method string, params map[string]any) (any, *wire.Error) {
+		if method != "reeve.jobs.get" {
+			return nil, wire.Errf(wire.CodeMethodNotFound, "method_not_found", "method %q not found", method)
+		}
+		state := wire.JobSubmitted
+		if time.Since(start) > PauseGrace+500*time.Millisecond {
+			state = wire.JobAuthRequired
+		}
+		return map[string]any{"jobId": params["jobId"], "state": state, "op": "exec"}, nil
+	})
+	b := f.backend(t)
+	job := b.awaitPause(context.Background(), "j-slow", wire.Job{JobID: "j-slow", State: wire.JobSubmitted})
+	if job.State != wire.JobAuthRequired {
+		t.Fatalf("after %v the job is %q, want the pause: a job still submitted past the grace is awaited", time.Since(start), job.State)
+	}
+}

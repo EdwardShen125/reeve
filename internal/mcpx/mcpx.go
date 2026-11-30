@@ -36,6 +36,11 @@ import (
 // daemon's own backend.
 const PauseGrace = 5 * time.Second
 
+// submittedGrace is how long Exec keeps waiting for a job that is still
+// submitted past PauseGrace: nothing has been decided about it yet, so
+// answering would describe a job the caller cannot act on.
+const submittedGrace = 60 * time.Second
+
 // pausePoll is how often Exec asks for the job while it waits.
 const pausePoll = 20 * time.Millisecond
 
@@ -342,11 +347,15 @@ func (b *Backend) runPlan(ctx context.Context, c *rpcclient.Client, plan wire.Pl
 }
 
 // awaitPause reads the job until it is auth-required or terminal (the
-// policy recheck at run can still reject it), for at most PauseGrace; a
-// job that is neither by then, or a caller that went away, answers the job
-// as last read.
+// policy recheck at run can still reject it), for at most PauseGrace. A
+// job still submitted has not been decided yet, and a loaded machine can
+// take longer than the grace to take it (a Windows runner took seven
+// seconds), so it is awaited up to submittedGrace: the answer never says
+// submitted when the pause is a second away. A job in any other state by
+// the grace, or a caller that went away, answers the job as last read.
 func (b *Backend) awaitPause(ctx context.Context, jobID string, last wire.Job) wire.Job {
-	deadline := time.Now().Add(PauseGrace)
+	start := time.Now()
+	deadline := start.Add(PauseGrace)
 	c := b.clientFor(jobID)
 	for {
 		var j wire.Job
@@ -357,7 +366,11 @@ func (b *Backend) awaitPause(ctx context.Context, jobID string, last wire.Job) w
 			return last
 		}
 		last = j
-		if j.State == wire.JobAuthRequired || terminal(j.State) || time.Now().After(deadline) || ctx.Err() != nil {
+		pastGrace := time.Now().After(deadline)
+		if j.State == wire.JobAuthRequired || terminal(j.State) || ctx.Err() != nil {
+			return j
+		}
+		if pastGrace && (j.State != wire.JobSubmitted || time.Now().After(start.Add(submittedGrace))) {
 			return j
 		}
 		time.Sleep(pausePoll)
