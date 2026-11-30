@@ -74,7 +74,8 @@ reeve pair request --to https://192.168.1.20:4747 --surface exec,transfer --home
 reeve pending list --home ~/reeve                        # id, node id, pending, the name the caller gave, the surfaces it asked for
 reeve pending approve p-1a2b3c4d5e6 --surface exec,transfer --home ~/reeve   # the owner decides the surfaces; --owner makes the node an owner
 reeve pairings --home ~/reeve                            # the approved node, its surfaces, paired and last seen
-reeve secret set LLAM_KEY --home ~/reeve < ~/.llam.key   # a value a profile names: from stdin, sealed on disk, never printed
+reeve secret set LLAM_KEY --home ~/reeve < ~/.llam.key   # a value a profile names: from stdin, in the OS keychain, never printed
+reeve secret set LLAM_KEY --target mac-studio < ~/.llam.key   # on a paired node that approved this machine as an owner (--owner, or owner.nodes)
 reeve profile set gateway gw.yaml --home ~/reeve         # a profile (model, provider, env) kept by reeve; reeve.yaml is never rewritten
 reeve agent configure gateway --home ~/reeve             # make it the machine default after one verify call per agent
 ```
@@ -243,7 +244,7 @@ The first deliverable is a demo: an agent running a job on another machine withi
 - [x] M5.1: the Claude adapter (CLI `stream-json`; permission prompts routed through the `reeve bridge` MCP server, a deny on any failure)
 - [x] M5.2: profiles for one job (`delegate({profile})`: Codex `--config` overrides, Claude environment), the sealed secret store and `reeve secret set NAME`
 - [x] M5.3: profiles over RPC (`profile_set`, `reeve profile set`), the machine default switched by a verified `agent_configure` (`reeve agent configure`), gated by `policy.configure`
-- [ ] M5 (next): the OS keychain as the secret store's backend, `reeve secret set` for a remote target
+- [x] M5: the OS keychain as the secret store's backend (macOS, Windows, Linux with a Secret Service), `reeve secret set --target` over the pairing credentials; `reeve.place` served by the daemon
 - [x] M6.1: `doctor` (findings with the exact fix), `setup AGENT` (the vendor's installer, approval always, re-probe), `agent login` (codex's device login as `auth.required`; claude's finding)
 - [x] M6: self-update (PROTOCOL 8.9): a minisign-signed manifest verified against the key pinned in the binary, the archive hashed and its one binary made to print the new version before the swap, `reeve.prev` kept, a restart handoff whose self-check is `hello` over the control socket, rollback when the version differs; `reeve upgrade`, `reeve upgrade --rollback`, the `upgrade` tool
 - [ ] next: Windows parity pass, A2A-compatible task wire
