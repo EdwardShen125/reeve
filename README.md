@@ -12,7 +12,27 @@ Pre-release, private until 1.0. Everything below is in the binary at `HEAD`; the
 
 ## Install
 
-Binaries for linux, darwin and windows, amd64 and arm64, are on the [releases page](https://github.com/EdwardShen125/reeve/releases) with checksums, a signed `manifest.json` and a `reeve` that upgrades itself from them. While the repository is private, `gh release download --repo EdwardShen125/reeve --pattern '*darwin_arm64*'` is the way, or from source:
+Binaries for linux, darwin and windows, amd64 and arm64, are on the [releases page](https://github.com/EdwardShen125/reeve/releases) with checksums, a signed `manifest.json`, and a `reeve` that upgrades itself from them. macOS and Linux, one line:
+
+```sh
+curl -fsSL https://github.com/EdwardShen125/reeve/releases/latest/download/install.sh | sh
+```
+
+Windows, PowerShell 5.1 or newer:
+
+```powershell
+powershell -NoProfile -ExecutionPolicy Bypass -Command "iex (iwr -UseBasicParsing https://github.com/EdwardShen125/reeve/releases/latest/download/install.ps1).Content"
+```
+
+The script verifies the manifest's minisign signature against the release key pinned in it when `minisign` is installed (otherwise it checks the archive's sha256 against the manifest and says so), installs the one binary to `~/.reeve/bin` (`%LOCALAPPDATA%\reeve\bin` on Windows), prints the `PATH` line when the directory is not on `PATH`, and the next steps: `reeve doctor`, `reeve service install`, `reeve setup`. `REEVE_VERSION=v0.9.0` installs a version instead of the latest; `REEVE_INSTALL_DIR` chooses the directory. Homebrew and Scoop once the taps are public: `brew install --cask EdwardShen125/homebrew-tap/reeve`; `scoop bucket add reeve https://github.com/EdwardShen125/scoop-bucket && scoop install reeve`.
+
+While the repository is private GitHub answers 404 to an anonymous download, so the scripts take the release's files through `gh` (`gh auth login` first), and the script itself comes the same way:
+
+```sh
+gh release download --repo EdwardShen125/reeve --pattern install.sh --output - | sh
+```
+
+Or from source:
 
 ```sh
 go install github.com/EdwardShen125/reeve/cmd/reeve@latest
@@ -23,9 +43,10 @@ Five minutes, one machine:
 ```sh
 reeve probe                    # this machine's signed card, as JSON
 reeve serve &                  # the daemon: 127.0.0.1:4747 on the network, ~/reeve/run/control.sock for the owner
+                               # (reeve service install has launchd or systemd keep it running instead)
 reeve hello                    # reeve.hello over the control endpoint: you are the owner there
 reeve list                     # the fleet this daemon sees
-reeve doctor                   # what is wrong here, each finding with the exact fix
+reeve doctor                   # what is wrong here, each finding with the exact fix; a newer release when there is one
 reeve policy explain --cmd "go test ./..." --cwd home://src   # what the policy would do, before anything runs
 reeve exec --cwd home://src -- 'go test ./...'   # through the gates; asks when the policy says so
 reeve jobs                     # on record; `reeve job <id> --events` for the story
@@ -122,7 +143,8 @@ Every verb takes `--home` (the data root; `$REEVE_HOME`, else `~/reeve`); the ta
 | `agent configure <profile> [--target T] [--no-verify] [--wait\|--no-wait]` | the machine's default agent profile, switched after one verify call per agent, rolled back on a failure |
 | `agent login AGENT [--target T]` | codex: the device login's URL and code, then the end; claude: the setup-token finding (its login needs a pasted code) |
 | `setup [AGENT] [--target T] [--dry-run] [--scope user\|project] [--wait\|--no-wait]` | with an AGENT: the vendor's official installer on the target through the gates, approval always, the card re-probed; without: register reeve into the Claude Code and Codex it finds, through `claude mcp add` and `codex mcp add` (`--scope` is Claude Code's; Codex has one scope) |
-| `doctor [--target T]` | the findings, each with the exact fix: an agent missing or logged out, a profile's endpoint not answering, plaintext on a non-loopback listen, a named secret not set, no exec root allowed |
+| `doctor [--target T]` | the findings, each with the exact fix: an agent missing or logged out, a profile's endpoint not answering, plaintext on a non-loopback listen, a named secret not set, no exec root allowed; `reeve outdated` with fix `reeve upgrade` when the signed manifest names a newer release (`upgrade.check`, on by default; a fetch that fails is not a finding) |
+| `service install\|uninstall\|status [--home H] [--listen ADDR]` | register the daemon with the user's service manager (a LaunchAgent on macOS, a systemd user unit on Linux, a logon task on Windows), per user, no administrator: the unit runs the reeve that installed it as `serve --home <H>`; `status` exits 0 running, 1 registered and not running, 3 not registered. Under launchd or systemd a self-update stops for the manager's restart instead of starting the new daemon itself |
 | `upgrade [VERSION] [--target T] [--wait]` | the signed release, verified against the key pinned in the binary, one approval of kind `upgrade`, then the swap and the restart; the stream resumes across the restart |
 | `upgrade --rollback` | put `reeve.prev` back and restart as it; the owner's own machine |
 | `mcp serve` | the MCP face on stdin and stdout, as Claude Code and Codex launch it |
@@ -206,14 +228,20 @@ The release key is a minisign key the owner keeps offline; its key line is pinne
 RWRGFipeO5jWuG3AsCaGSp1t21grrUJHKW+l1REz1lUcufcItYaI19ys
 ```
 
-```
-REEVE_RELEASE_KEY=<the key line> goreleaser release --clean   # on the tag; the binary pins the key
-go run ./cmd/reeve release-manifest --dir dist                # dist/manifest.json over the archives
-minisign -S -m dist/manifest.json -x dist/manifest.json.minisig -t "reeve 1.2.3"   # the version in the tag
-minisign -Vm dist/manifest.json -P <the key line>             # what anyone can check
+A release is one command on a tag, with the private key at `~/.minisign/reeve-release.key` and a GitHub login (`GITHUB_TOKEN`, or `gh auth token`); `REEVE_RELEASE_KEY`, `MINISIG_KEY` and `RELEASE_NOTES` (a notes file; GitHub's notes otherwise) override the defaults:
+
+```sh
+git tag -a v0.9.0 -m 'reeve 0.9.0' && git push origin v0.9.0
+make release
 ```
 
-Upload the archives, `manifest.json` and `manifest.json.minisig` to the same release. The private key never enters the repository or the binary. An archive holds the binary alone; `upgrade` refuses one with anything else beside it.
+It refuses off a tag, on a dirty tree, without the key or without a login, then `goreleaser release --clean` builds the six targets, the archives and `checksums.txt`, and pushes the Homebrew cask and the Scoop manifest; `reeve release-manifest --dir dist` writes `dist/manifest.json` over the archives; `minisign -S` signs it under the release key; `gh release create` publishes the release with the archives, `checksums.txt`, `manifest.json`, `manifest.json.minisig`, `install.sh` and `install.ps1`. What anyone can check:
+
+```
+minisign -Vm manifest.json -P <the key line>
+```
+
+The private key never enters the repository or the binary. An archive holds the binary alone; `upgrade` refuses one with anything else beside it. `make release-snapshot` is the build and an unsigned manifest, nothing published, for testing the install scripts.
 
 ## Contracts
 
