@@ -64,14 +64,19 @@ release:
 changelog:
   disable: true
 
-# Homebrew: `brew install --cask EdwardShen125/reeve/reeve` once the tap is
-# public. A cask, not a formula: goreleaser v2 deprecates `brews` (and
-# `goreleaser check` fails on it), and a prebuilt binary is what a cask's
-# `binary` stanza is for; casks carry no test block.
+# Homebrew: `brew install --cask EdwardShen125/homebrew-tap/reeve` once the
+# tap is public. A cask, not a formula: goreleaser v2 deprecates `brews`
+# (and `goreleaser check` fails on it), and a prebuilt binary is what a
+# cask's `binary` stanza is for; casks carry no test block. The URL is
+# spelled out because the release is disabled below: without it goreleaser
+# refuses to derive the download URL ("release is disabled, cannot use
+# default url_template").
 homebrew_casks:
   - repository:
       owner: EdwardShen125
       name: homebrew-tap
+    url:
+      template: "https://github.com/EdwardShen125/reeve/releases/download/{{ .Tag }}/{{ .ArtifactName }}"
     homepage: https://github.com/EdwardShen125/reeve
     description: Your coding agent can use your other computers
     license: MIT
@@ -86,6 +91,7 @@ scoops:
   - repository:
       owner: EdwardShen125
       name: scoop-bucket
+    url_template: "https://github.com/EdwardShen125/reeve/releases/download/{{ .Tag }}/{{ .ArtifactName }}"
     homepage: https://github.com/EdwardShen125/reeve
     description: Your coding agent can use your other computers
     license: MIT
