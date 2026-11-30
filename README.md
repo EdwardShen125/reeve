@@ -26,7 +26,7 @@ powershell -NoProfile -ExecutionPolicy Bypass -Command "iex (iwr -UseBasicParsin
 
 The script verifies the manifest's minisign signature against the release key pinned in it when `minisign` is installed (otherwise it checks the archive's sha256 against the manifest and says so), installs the one binary to `~/.reeve/bin` (`%LOCALAPPDATA%\reeve\bin` on Windows), prints the `PATH` line when the directory is not on `PATH`, and the next steps: `reeve doctor`, `reeve service install`, `reeve setup`. `REEVE_VERSION=v0.9.0` installs a version instead of the latest; `REEVE_INSTALL_DIR` chooses the directory. Homebrew and Scoop once the taps are public: `brew install --cask EdwardShen125/homebrew-tap/reeve`; `scoop bucket add reeve https://github.com/EdwardShen125/scoop-bucket && scoop install reeve`.
 
-While the repository is private GitHub answers 404 to an anonymous download, so the scripts take the release's files through `gh` (`gh auth login` first), and the script itself comes the same way:
+While the repository is private GitHub answers 404 to an anonymous download, so the scripts take the release's files through `gh` (`gh auth login` first), and the script itself comes the same way. The same 404 stops `reeve upgrade` and `doctor`'s release check on a node: point `upgrade.manifestURL` at a mirror the node can read (a LAN host in `network.trusted`, or https) until the repository is public.
 
 ```sh
 gh release download --repo EdwardShen125/reeve --pattern install.sh --output - | sh
