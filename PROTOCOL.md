@@ -517,7 +517,7 @@ data: {"seq":18,"kind":"dev.reeve/evt/approval.requested",...}
 - `id:` is the event `seq`. A client reconnecting with `Last-Event-ID` gets everything after it; without it, from the cursor the caller names. The SSE `event:` field is the kind without its prefix, for readability; the `data.kind` is authoritative.
 - This is reeve's own stream: MCP's Streamable HTTP dropped SSE resumability in 2026-07-28, so nothing durable depends on MCP's stream.
 - The stream closes after the job reaches a terminal state and the last event is sent.
-- Polling is always available through `jobs.events{cursor, waitMs}`; the two return the same events.
+- Polling is always available through `jobs.events{cursor, waitMs}`; the two return the same events. A call the daemon's own restart cuts (a self-update, a rollback) answers `-32603` with reason `daemon_restarting`: the stream was not cut by a fault, and a client resumes with the last event id, as the CLI does across the restart.
 
 ## 10. Peer rules
 

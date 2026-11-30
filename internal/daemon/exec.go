@@ -937,7 +937,17 @@ func (s *Server) jobEvents(ctx context.Context, jobID string, cursor uint64, lim
 		}
 		select {
 		case <-ctx.Done():
-			return nil, wire.NewError(wire.CodeInternalError, "internal_error", "the request was canceled")
+			// The daemon's own stop (a self-update's or a rollback's restart)
+			// cancels the request with the server: the stream was not cut by
+			// a fault, and the answer and the log say so, so a client
+			// resumes with the last event id and an operator reads the
+			// restart for what it is.
+			select {
+			case <-s.Stopped():
+				return nil, wire.NewError(wire.CodeInternalError, "daemon_restarting", "the daemon is restarting (a self-update or a rollback); resume the stream with the last event id")
+			default:
+				return nil, wire.NewError(wire.CodeInternalError, "internal_error", "the request was canceled")
+			}
 		case <-time.After(50 * time.Millisecond):
 		}
 	}

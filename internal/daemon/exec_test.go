@@ -1223,3 +1223,27 @@ func TestHelperProcessDaemon(t *testing.T) {
 	_, _ = io.WriteString(os.Stdout, "helper-line\n")
 	os.Exit(0)
 }
+
+// A long poll the daemon itself ends (a self-update's or a rollback's
+// restart) is named as that, in the answer and so in the rpc log line; a
+// caller that went away stays "the request was canceled".
+func TestJobEventsNamesTheDaemonsOwnStop(t *testing.T) {
+	r := onRisk()
+	r.Repos, r.CommandsAllow, r.ExecApproval = []string{"home://"}, []string{"echo *"}, "always"
+	ts := newExecServer(t, r, &fakeRunner{}, time.Minute)
+	stop := make(chan struct{})
+	ts.s.opt.Stop = stop
+	j := runOK(t, ts, prepareOK(t, ts, map[string]any{"cmd": "echo x", "cwd": "home://", "timeoutSec": 60}).PlanID)
+	j = waitState(t, ts, j.JobID, wire.JobAuthRequired)
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	_, e := ts.s.jobEvents(ctx, j.JobID, j.LastSeq, 0, 5000)
+	if e == nil || e.Code != wire.CodeInternalError || e.Data.Reason != "internal_error" {
+		t.Fatalf("a caller's cancel: %+v, want internal_error / the request was canceled", e)
+	}
+	close(stop)
+	_, e = ts.s.jobEvents(ctx, j.JobID, j.LastSeq, 0, 5000)
+	if e == nil || e.Code != wire.CodeInternalError || e.Data.Reason != "daemon_restarting" {
+		t.Fatalf("the daemon's own stop: %+v, want internal_error / daemon_restarting", e)
+	}
+}
