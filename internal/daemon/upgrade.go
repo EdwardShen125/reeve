@@ -98,6 +98,12 @@ func (h Handoff) String() string {
 func HandoffFromEnv() (h Handoff, ok bool) {
 	v := strings.TrimSpace(os.Getenv(HandoffEnv))
 	_ = os.Unsetenv(HandoffEnv)
+	return parseHandoff(v)
+}
+
+// parseHandoff is the variable's and the marker's spelling: the job id,
+// or that id and ":failed".
+func parseHandoff(v string) (h Handoff, ok bool) {
 	if v == "" {
 		return Handoff{}, false
 	}
@@ -106,6 +112,55 @@ func HandoffFromEnv() (h Handoff, ok bool) {
 		h.JobID, h.Failed = id, true
 	}
 	return h, true
+}
+
+// handoffMarkerName is the file, under <home>/run, that a daemon under a
+// service manager leaves for the process the manager starts in its
+// place: what HandoffEnv would have said.
+const handoffMarkerName = "upgrade-handoff"
+
+func handoffMarkerPath(home string) string {
+	return filepath.Join(home, "run", handoffMarkerName)
+}
+
+// WriteHandoffMarker writes the handoff for the next start, the way
+// Serve writes its state: a temp file renamed into place, so a start
+// reads the whole of it or none.
+func WriteHandoffMarker(home string, h Handoff) error {
+	path := handoffMarkerPath(home)
+	// #nosec G302 -- a directory needs the owner's exec bit; 0700 keeps others out.
+	if err := os.MkdirAll(filepath.Dir(path), 0o700); err != nil {
+		return err
+	}
+	tmp := path + ".tmp"
+	// #nosec G306 -- the owner alone; the marker names a job.
+	if err := os.WriteFile(tmp, []byte(h.String()), 0o600); err != nil {
+		return err
+	}
+	return os.Rename(tmp, path)
+}
+
+// HandoffFromFile reads the marker and removes it, so the start that
+// reads it is the only one to act on it. ok is false when there is none.
+func HandoffFromFile(home string) (h Handoff, ok bool) {
+	b, err := os.ReadFile(handoffMarkerPath(home))
+	if err != nil {
+		return Handoff{}, false
+	}
+	_ = os.Remove(handoffMarkerPath(home))
+	return parseHandoff(strings.TrimSpace(string(b)))
+}
+
+// HandoffAtStart is what a starting daemon is told: the environment
+// first, as a handoff process the previous daemon started is, and the
+// marker otherwise, as the start a service manager makes after one is.
+// Both are gone afterwards.
+func HandoffAtStart(home string) (h Handoff, ok bool) {
+	if h, ok = HandoffFromEnv(); ok {
+		_ = os.Remove(handoffMarkerPath(home))
+		return h, true
+	}
+	return HandoffFromFile(home)
 }
 
 // Spawn is the process a self-update starts: the new binary, or the
@@ -725,6 +780,17 @@ func helloVersion(ctx context.Context, home string) (string, error) {
 // Options.UpgradeSpawn or the platform's start. The new process's output
 // goes to <home>/logs/upgrade.log.
 func (s *Server) spawnUpgrade(bin string, h Handoff) error {
+	if s.managed() {
+		// Under launchd or systemd the manager restarts the binary when
+		// this daemon exits, so the process to complete the handoff is
+		// that one: the marker says which job, nothing is spawned (a
+		// spawned one would race the manager's for the address). The
+		// rollback RPC (no job) needs no marker.
+		if h.JobID == "" {
+			return nil
+		}
+		return WriteHandoffMarker(s.opt.Home, h)
+	}
 	args := []string{"serve", "--home", s.opt.Home}
 	if s.opt.UpgradeListen != "" {
 		args = append(args, "--listen", s.opt.UpgradeListen)
@@ -780,6 +846,14 @@ func (s *Server) upgradeRollback(principal wire.Principal, target string) (wire.
 	}
 	time.AfterFunc(rollbackGrace, s.RequestStop)
 	return wire.UpgradeRollbackResult{Binary: bin, Previous: prev, Restarting: true}, nil
+}
+
+// managed reports whether a service manager restarts this daemon when it
+// exits: launchd (KeepAlive) and systemd (Restart=always) do; a logon
+// task on Windows does not, so there the handoff is a process of this
+// daemon's own, as with no manager at all.
+func (s *Server) managed() bool {
+	return s.opt.ServiceManager == "launchd" || s.opt.ServiceManager == "systemd"
 }
 
 // startDetached is Spawn's default; upgrade_unix.go and upgrade_windows.go.

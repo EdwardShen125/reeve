@@ -27,6 +27,7 @@ import (
 	"github.com/EdwardShen125/reeve/internal/jobs"
 	"github.com/EdwardShen125/reeve/internal/policy"
 	"github.com/EdwardShen125/reeve/internal/secrets"
+	"github.com/EdwardShen125/reeve/internal/service"
 )
 
 // methods are the RPC methods this daemon answers besides the job methods
@@ -53,17 +54,18 @@ func newServeCmd() *cobra.Command {
 		Short: "Run the node daemon on this machine",
 		RunE: func(cmd *cobra.Command, _ []string) error {
 			log := logger(logLevel)
-			// A daemon a self-update started (PROTOCOL section 8.9) is told
-			// so by its environment, which is cleared here so nothing this
-			// process starts inherits it: it keeps the upgrade job open,
-			// and completes it or rolls back once it serves.
-			handoff, handed := daemon.HandoffFromEnv()
-			if handed {
-				log.Info("upgrade", "handoff", handoff.String(), "failed", handoff.Failed)
-			}
 			cfg, root, err := loadConfig(home)
 			if err != nil {
 				return err
+			}
+			// A daemon a self-update started (PROTOCOL section 8.9) is told
+			// so by its environment, or by the marker the previous one left
+			// for the start its service manager makes; both are cleared here
+			// so nothing this process starts inherits them: it keeps the
+			// upgrade job open, and completes it or rolls back once it serves.
+			handoff, handed := daemon.HandoffAtStart(root)
+			if handed {
+				log.Info("upgrade", "handoff", handoff.String(), "failed", handoff.Failed)
 			}
 			if listen != "" {
 				cfg.Listen = listen
@@ -147,6 +149,10 @@ func newServeCmd() *cobra.Command {
 				// The self-update replaces this binary and passes the
 				// listen flag on to the new process (PROTOCOL 8.9).
 				UpgradeListen: listen,
+				// Under launchd or systemd the manager restarts this daemon
+				// when it exits, so a self-update hands over through the
+				// marker to that start instead of a process of its own.
+				ServiceManager: service.Detect(root),
 			})
 			// The control endpoint is the owner's path (DESIGN FR6): the CLI
 			// and the approval bridge reach the daemon here, never over TCP,

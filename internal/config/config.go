@@ -100,7 +100,15 @@ type Upgrade struct {
 	// release to move to, with its .minisig beside it. The default is the
 	// project's latest GitHub release; a test points it at its own server.
 	ManifestURL string `yaml:"manifestURL"`
+	// Check is upgrade.check (PROTOCOL section 8.9): whether `reeve doctor`
+	// resolves that manifest and reports a release newer than the running
+	// one. nil (an older file, a hand-built Config) is true; read it
+	// through CheckEnabled.
+	Check *bool `yaml:"check"`
 }
+
+// CheckEnabled is upgrade.check as a bool: true unless the file says false.
+func (u Upgrade) CheckEnabled() bool { return u.Check == nil || *u.Check }
 
 // DefaultManifestURL is upgrade.manifestURL when the file names none: the
 // manifest published beside every archive of the project's latest release.

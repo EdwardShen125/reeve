@@ -1,0 +1,11 @@
+[Unit]
+Description=reeve device daemon
+
+[Service]
+ExecStart=@BINARY@ serve --home @HOME@ --listen @LISTEN@
+Restart=always
+RestartSec=5
+Environment=PATH=@PATH@
+
+[Install]
+WantedBy=default.target

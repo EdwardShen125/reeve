@@ -2,7 +2,9 @@ package daemon
 
 import (
 	"encoding/json"
+	"net/http"
 	"net/http/httptest"
+	"runtime"
 	"strings"
 	"testing"
 	"time"
@@ -10,6 +12,7 @@ import (
 	"github.com/EdwardShen125/reeve/internal/agents"
 	"github.com/EdwardShen125/reeve/internal/config"
 	"github.com/EdwardShen125/reeve/internal/identity"
+	"github.com/EdwardShen125/reeve/internal/upgrade/upgradetest"
 	"github.com/EdwardShen125/reeve/internal/wire"
 )
 
@@ -178,5 +181,217 @@ func TestDoctorTargetAndGate(t *testing.T) {
 	_, resp = rpc(t, bare.ctl, "", methodDoctor, nil, nil)
 	if resp.Error != nil {
 		t.Fatalf("no store: %+v", resp.Error)
+	}
+}
+
+// releaseServer is a signed release of version for this platform, as
+// upgradetest makes one, with its key pinned on the daemon and its
+// manifest at the daemon's upgrade.manifestURL: everything doctor's
+// release check (PROTOCOL section 8.9) needs to see a newer release.
+func releaseServer(t *testing.T, ts execSrv, version string) *upgradetest.Release {
+	t.Helper()
+	rel := upgradetest.NewRelease(t, version, []upgradetest.Archive{upgradetest.BinaryArchive(t, runtime.GOOS, runtime.GOARCH, []byte("#!/bin/sh\n"))})
+	ts.s.opt.UpgradeKey = rel.Pub
+	ts.s.opt.Config.Upgrade.ManifestURL = rel.URL()
+	return rel
+}
+
+// outdatedFinding is the finding of a newer release: the fix, and the two
+// versions in the fix's text.
+func outdatedFinding(want, current string) Finding {
+	return Finding{Subject: subjectReeve, State: stateOutdated, Fix: "reeve upgrade: reeve " + want + " is available (this node runs " + current + ")"}
+}
+
+// findSubject is the one finding with the subject, or none.
+func findSubject(r DoctorResult, subject string) (Finding, bool) {
+	for _, f := range r.Findings {
+		if f.Subject == subject {
+			return f, true
+		}
+	}
+	return Finding{}, false
+}
+
+// With upgrade.check on (the default), a manifest newer than the daemon's
+// version is one finding, subject reeve, state outdated, the fix `reeve
+// upgrade` with both versions; it is sorted with the rest and is asked of
+// the manifest at upgrade.manifestURL once per doctor call.
+func TestDoctorReportsANewerRelease(t *testing.T) {
+	ts := newAssistServer(t, identity.Chain{}, setupRules("allow", "on-risk"), (&fakeRunner{}).run, time.Minute)
+	rel := releaseServer(t, ts, "1.2.0")
+	ts.s.opt.Version = "1.1.0"
+	r, e := doctor(t, ts, false, nil)
+	if e != nil {
+		t.Fatal(e)
+	}
+	f, ok := findSubject(r, subjectReeve)
+	if !ok || f != outdatedFinding("1.2.0", "1.1.0") {
+		t.Fatalf("outdated finding %+v (all: %+v)", f, r.Findings)
+	}
+	// Sorted with the rest: after the profiles, before nothing else here.
+	if last := r.Findings[len(r.Findings)-1]; last.Subject != subjectReeve {
+		t.Fatalf("the reeve finding is not last: %+v", r.Findings)
+	}
+	// Once per doctor call: the manifest and its signature, nothing else
+	// (the asset's name costs one resolve of its own, counted first).
+	assetName := rel.Asset(t).Name
+	manifest, sig := rel.Hits("/manifest.json"), rel.Hits("/manifest.json.minisig")
+	if manifest != 2 || sig != 2 || rel.Hits("/"+assetName) != 0 {
+		t.Fatalf("hits: manifest %d, signature %d", manifest, sig)
+	}
+	if _, e := doctor(t, ts, false, nil); e != nil {
+		t.Fatal(e)
+	}
+	if rel.Hits("/manifest.json") != manifest+1 || rel.Hits("/"+assetName) != 0 {
+		t.Fatalf("the second doctor call did not ask the manifest once: %d hits", rel.Hits("/manifest.json"))
+	}
+}
+
+// Equal, older, odd, off, unreachable, unsigned or unpinned: no finding and
+// no error. An update server that cannot be reached says nothing about
+// this machine, and a daemon with no release key pinned never asks.
+func TestDoctorIsQuietWithoutANewerRelease(t *testing.T) {
+	no := func(ts execSrv, rel *upgradetest.Release, version string) {
+		t.Helper()
+		ts.s.opt.Version = version
+		r, e := doctor(t, ts, false, nil)
+		if e != nil {
+			t.Fatal(e)
+		}
+		if f, ok := findSubject(r, subjectReeve); ok {
+			t.Fatalf("a finding for %s against %s: %+v", version, rel.Version, f)
+		}
+	}
+	// Equal and older than the daemon.
+	ts := newAssistServer(t, identity.Chain{}, setupRules("allow", "on-risk"), (&fakeRunner{}).run, time.Minute)
+	rel := releaseServer(t, ts, "1.1.0")
+	no(ts, rel, "1.1.0")
+	no(ts, rel, "1.2.0")
+	no(ts, rel, "2.0.0")
+	// Odd: the daemon's version is not semver (a dev build's string).
+	no(ts, rel, "dev")
+	// A pre-release below the running release is not newer either.
+	ts2 := newAssistServer(t, identity.Chain{}, setupRules("allow", "on-risk"), (&fakeRunner{}).run, time.Minute)
+	rel2 := releaseServer(t, ts2, "1.2.0-rc.1")
+	no(ts2, rel2, "1.2.0")
+	// upgrade.check false: nothing is asked.
+	ts3 := newAssistServer(t, identity.Chain{}, setupRules("allow", "on-risk"), (&fakeRunner{}).run, time.Minute)
+	rel3 := releaseServer(t, ts3, "9.0.0")
+	off := false
+	ts3.s.opt.Config.Upgrade.Check = &off
+	ts3.s.opt.Version = "1.0.0"
+	no(ts3, rel3, "1.0.0")
+	if rel3.Hits("/manifest.json") != 0 {
+		t.Fatalf("check off, yet the manifest was asked %d times", rel3.Hits("/manifest.json"))
+	}
+	// No release key pinned: nothing is asked, so a dev build's doctor
+	// never touches the network.
+	ts4 := newAssistServer(t, identity.Chain{}, setupRules("allow", "on-risk"), (&fakeRunner{}).run, time.Minute)
+	rel4 := releaseServer(t, ts4, "9.0.0")
+	ts4.s.opt.UpgradeKey = ""
+	ts4.s.opt.Config.Upgrade.ManifestURL = rel4.URL()
+	no(ts4, rel4, "1.0.0")
+	if rel4.Hits("/manifest.json") != 0 {
+		t.Fatalf("no key, yet the manifest was asked %d times", rel4.Hits("/manifest.json"))
+	}
+	// Another key pinned: the signature does not hold.
+	ts5 := newAssistServer(t, identity.Chain{}, setupRules("allow", "on-risk"), (&fakeRunner{}).run, time.Minute)
+	rel5 := releaseServer(t, ts5, "9.0.0")
+	other := upgradetest.NewRelease(t, "0.0.1", nil)
+	ts5.s.opt.UpgradeKey = other.Pub
+	no(ts5, rel5, "1.0.0")
+	// The server down: a closed port, and a server that answered before
+	// it was closed.
+	ts6 := newAssistServer(t, identity.Chain{}, setupRules("allow", "on-risk"), (&fakeRunner{}).run, time.Minute)
+	rel6 := releaseServer(t, ts6, "9.0.0")
+	rel6.Close()
+	no(ts6, rel6, "1.0.0")
+	ts7 := newAssistServer(t, identity.Chain{}, setupRules("allow", "on-risk"), (&fakeRunner{}).run, time.Minute)
+	releaseServer(t, ts7, "9.0.0")
+	ts7.s.opt.Config.Upgrade.ManifestURL = "http://" + closedPort(t) + "/manifest.json"
+	no(ts7, nil, "1.0.0")
+}
+
+// The release check is bounded by its own timeout, well under doctor's
+// budget: a manifest server that never answers costs doctor that timeout,
+// not the 20 s budget, and is no finding.
+func TestDoctorReleaseCheckIsBounded(t *testing.T) {
+	hit := make(chan struct{}, 1)
+	hang := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		select {
+		case hit <- struct{}{}:
+		default:
+		}
+		<-r.Context().Done() // the client gives up at the timeout
+	}))
+	defer hang.Close()
+	ts := newAssistServer(t, identity.Chain{}, setupRules("allow", "on-risk"), (&fakeRunner{}).run, time.Minute)
+	// The key pinned, then the url pointed at the server that hangs.
+	releaseServer(t, ts, "9.0.0")
+	ts.s.opt.Config.Upgrade.ManifestURL = hang.URL + "/manifest.json"
+	ts.s.opt.Version = "1.0.0"
+	old := releaseCheckTimeout
+	releaseCheckTimeout = 300 * time.Millisecond
+	t.Cleanup(func() { releaseCheckTimeout = old })
+	begin := time.Now()
+	r, e := doctor(t, ts, false, nil)
+	if e != nil {
+		t.Fatal(e)
+	}
+	if elapsed := time.Since(begin); elapsed > 3*time.Second {
+		t.Fatalf("doctor took %v against a %v check", elapsed, releaseCheckTimeout)
+	}
+	select {
+	case <-hit:
+	default:
+		t.Fatal("the hanging server was never asked")
+	}
+	if f, ok := findSubject(r, subjectReeve); ok {
+		t.Fatalf("a finding against a server that never answered: %+v", f)
+	}
+}
+
+// newerVersion is semver precedence: major.minor.patch numerically, a
+// pre-release below the release it precedes, pre-release identifiers left
+// to right (numeric before alphanumeric), build metadata ignored, and
+// anything that is not bare semver on either side is never newer.
+func TestNewerVersionOrdersSemver(t *testing.T) {
+	for _, tc := range []struct {
+		want, current string
+		newer         bool
+	}{
+		{"1.2.0", "1.1.0", true},
+		{"1.1.0", "1.2.0", false},
+		{"1.1.0", "1.1.0", false},
+		{"1.1.1", "1.1.0", true},
+		{"1.10.0", "1.9.0", true},
+		{"2.0.0", "1.99.99", true},
+		{"1.1.0", "1.1.0-rc.1", true},
+		{"1.1.0-rc.1", "1.1.0", false},
+		{"1.1.0-rc.2", "1.1.0-rc.1", true},
+		{"1.1.0-rc.1", "1.1.0-rc.1", false},
+		{"1.1.0-alpha", "1.1.0-rc.1", false},
+		{"1.1.0-rc.1", "1.1.0-alpha", true},
+		{"1.1.0-1", "1.1.0-alpha", false},
+		{"1.1.0-alpha", "1.1.0-1", true},
+		{"1.1.0-alpha", "1.1.0-alpha.1", false},
+		{"1.1.0-alpha.1", "1.1.0-alpha", true},
+		{"1.1.0+build.5", "1.1.0", false},
+		{"1.1.0", "1.1.0+build.5", false},
+		{"1.1.0-rc.1+b1", "1.1.0-rc.1+b2", false},
+		{"1.1.0-rc.1+b1", "1.1.0-rc.0+b2", true},
+		{"v1.2.0", "1.1.0", false},
+		{"1.2", "1.1.0", false},
+		{"1.2.0", "1.1", false},
+		{"1.2.0", "dev", false},
+		{"", "1.1.0", false},
+		{"1.2.0", "", false},
+		{"01.2.0", "1.1.0", false},
+		{"1.2.0-", "1.1.0", false},
+		{"1.2.0-01", "1.1.0", false},
+	} {
+		if got := newerVersion(tc.want, tc.current); got != tc.newer {
+			t.Errorf("newerVersion(%q, %q) = %v, want %v", tc.want, tc.current, got, tc.newer)
+		}
 	}
 }

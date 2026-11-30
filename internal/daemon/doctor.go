@@ -1,13 +1,16 @@
 package daemon
 
 import (
+	"cmp"
 	"context"
 	"crypto/tls"
 	"errors"
+	"fmt"
 	"maps"
 	"net"
 	"net/url"
 	"slices"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -23,12 +26,13 @@ import (
 // into findings, each with the exact fix: an agent missing (the vendor's
 // installer for the platform, and reeve setup), an agent that needs a
 // login (the vendor's login command), a profile whose endpoint does not
-// answer, plaintext on a non-loopback listen, a named secret not set. It
-// reads the registry's Detect for each agent, the profiles (the file's and
-// the overlay's) and the config, and spends no quota: the vendor CLIs it
-// runs are their version and login-status commands, and the network is
-// touched with a TCP (and, for https, TLS) dial only. A model is never
-// called.
+// answer, plaintext on a non-loopback listen, a named secret not set, a
+// newer reeve release published (reeve upgrade, 8.9). It reads the
+// registry's Detect for each agent, the profiles (the file's and the
+// overlay's) and the config, and spends no quota: the vendor CLIs it runs
+// are their version and login-status commands, the network is touched
+// with a TCP (and, for https, TLS) dial only, and the release check fetches
+// the signed manifest alone. A model is never called.
 //
 // The result is sorted by subject, so a client can diff two runs.
 
@@ -48,6 +52,7 @@ const (
 	statePlaintext           = "plaintext"
 	stateSecretMissing       = "secret-missing"
 	stateEmpty               = "empty"
+	stateOutdated            = "outdated"
 
 	// subjectRepos is the exec roots' subject: with none allowed, every
 	// exec plan (an installer's included) is refused.
@@ -56,7 +61,16 @@ const (
 	// subjectNetwork is the network finding's subject; the fix is the key
 	// to set (network.tls: auto).
 	subjectNetwork = "network.tls"
+
+	// subjectReeve is the release finding's subject (PROTOCOL section
+	// 8.9): the reeve this daemon runs, when a newer release is published.
+	subjectReeve = "reeve"
 )
+
+// releaseCheckTimeout bounds doctor's release check: the manifest and its
+// signature are a few KiB, and an update server that does not answer
+// within it is not a finding about this machine. A var for the tests.
+var releaseCheckTimeout = 3 * time.Second
 
 // Finding is one thing wrong on this node and its fix.
 type Finding struct {
@@ -83,10 +97,10 @@ func loginFix(agent string) string {
 }
 
 // doctor is reeve.doctor: the target, then the findings in the order the
-// section names: agents, profile endpoints, the network, secrets; the list
-// is sorted by subject before it is answered. The probes run under their
-// own budget, not the request's: a caller that hangs up must not turn
-// every endpoint into a finding.
+// section names: agents, profile endpoints, the network, secrets, the
+// release; the list is sorted by subject before it is answered. The probes
+// run under their own budget, not the request's: a caller that hangs up
+// must not turn every endpoint into a finding.
 func (s *Server) doctor(ctx context.Context, target string) (DoctorResult, *wire.Error) {
 	if e := s.profileTarget(target); e != nil {
 		return DoctorResult{}, e
@@ -103,6 +117,9 @@ func (s *Server) doctor(ctx context.Context, target string) (DoctorResult, *wire
 		out = append(out, f)
 	}
 	out = append(out, s.secretFindings()...)
+	if f, ok := s.upgradeFinding(ctx); ok {
+		out = append(out, f)
+	}
 	slices.SortFunc(out, func(a, b Finding) int {
 		return strings.Compare(a.Subject+"\x00"+a.State+"\x00"+a.Fix, b.Subject+"\x00"+b.State+"\x00"+b.Fix)
 	})
@@ -351,6 +368,199 @@ func (s *Server) holdsSecret(name string) bool {
 		return true
 	}
 	return true
+}
+
+// upgradeFinding is the outdated finding (PROTOCOL section 8.9): with
+// upgrade.check on, the manifest at upgrade.manifestURL (the default when
+// the file names none) is resolved under the pinned key within
+// releaseCheckTimeout, and a version newer than this daemon's is the
+// finding, with `reeve upgrade` as the fix. Any failure is no finding and
+// no error: an update server that cannot be reached, a signature that
+// does not hold or a build with no release key says nothing about this
+// machine. Nothing is fetched but the manifest and its signature, once
+// per doctor call, and only on the node doctor runs on.
+func (s *Server) upgradeFinding(ctx context.Context) (Finding, bool) {
+	cfg := s.opt.Config
+	if cfg == nil || !cfg.Upgrade.CheckEnabled() {
+		return Finding{}, false
+	}
+	manifestURL := cfg.Upgrade.ManifestURL
+	if manifestURL == "" {
+		manifestURL = config.DefaultManifestURL
+	}
+	ctx, cancel := context.WithTimeout(ctx, releaseCheckTimeout)
+	defer cancel()
+	m, _, _, err := s.upgradeVerifier().Resolve(ctx, manifestURL, "")
+	if err != nil {
+		s.opt.Log.Debug("release check", "err", err.Error())
+		return Finding{}, false
+	}
+	if !newerVersion(m.Version, s.opt.Version) {
+		return Finding{}, false
+	}
+	return Finding{
+		Subject: subjectReeve, State: stateOutdated,
+		Fix: fmt.Sprintf("reeve upgrade: reeve %s is available (this node runs %s)", m.Version, s.opt.Version),
+	}, true
+}
+
+// newerVersion reports whether want is a newer release than current by
+// semver precedence (semver.org, section 11): major, minor and patch
+// numerically; a pre-release below the release with the same numbers;
+// pre-release identifiers left to right, a numeric one before an
+// alphanumeric one, numbers as numbers; build metadata ignored. A side
+// that is not bare semver (a v prefix, two parts, a dev build's string)
+// makes the answer false: an odd version is never newer.
+func newerVersion(want, current string) bool {
+	w, ok := parseSemver(want)
+	if !ok {
+		return false
+	}
+	c, ok := parseSemver(current)
+	if !ok {
+		return false
+	}
+	for i := range w.nums {
+		if w.nums[i] != c.nums[i] {
+			return w.nums[i] > c.nums[i]
+		}
+	}
+	return comparePreRelease(w, c) > 0
+}
+
+// semver is a parsed version: the three numbers and the pre-release
+// identifiers, nil for a release (no pre-release).
+type semver struct {
+	nums [3]int
+	pre  []string
+}
+
+// parseSemver reads bare semver, MAJOR.MINOR.PATCH[-prerelease][+build],
+// as strictly as the manifest does: no v prefix, no leading zeros in a
+// number or a numeric identifier, identifiers of letters, digits and
+// hyphens.
+func parseSemver(s string) (semver, bool) {
+	var v semver
+	if core, build, found := strings.Cut(s, "+"); found {
+		s = core
+		if !splitIdentifiers(build, alphanumericIdentifier) {
+			return v, false
+		}
+	}
+	if core, pre, found := strings.Cut(s, "-"); found {
+		s = core
+		if pre == "" || !splitIdentifiers(pre, preIdentifier) {
+			return v, false
+		}
+		v.pre = strings.Split(pre, ".")
+	}
+	parts := strings.Split(s, ".")
+	if len(parts) != 3 {
+		return v, false
+	}
+	for i, p := range parts {
+		n, ok := number(p)
+		if !ok {
+			return v, false
+		}
+		v.nums[i] = n
+	}
+	return v, true
+}
+
+// splitIdentifiers reports whether s is one or more dot-separated
+// identifiers that each pass ok.
+func splitIdentifiers(s string, ok func(string) bool) bool {
+	for _, id := range strings.Split(s, ".") {
+		if !ok(id) {
+			return false
+		}
+	}
+	return true
+}
+
+// number reads a non-negative integer without leading zeros.
+func number(s string) (int, bool) {
+	if s == "" || (len(s) > 1 && s[0] == '0') {
+		return 0, false
+	}
+	for _, r := range s {
+		if r < '0' || r > '9' {
+			return 0, false
+		}
+	}
+	n, err := strconv.Atoi(s)
+	return n, err == nil
+}
+
+// alphanumericIdentifier is a build identifier or an alphanumeric
+// pre-release identifier: letters, digits and hyphens, at least one.
+func alphanumericIdentifier(s string) bool {
+	if s == "" {
+		return false
+	}
+	for _, r := range s {
+		if !identifierRune(r) {
+			return false
+		}
+	}
+	return true
+}
+
+// identifierRune is a letter, a digit or a hyphen: what a build identifier
+// and an alphanumeric pre-release identifier are made of.
+func identifierRune(r rune) bool {
+	return r >= '0' && r <= '9' || r >= 'A' && r <= 'Z' || r >= 'a' && r <= 'z' || r == '-'
+}
+
+// preIdentifier is a pre-release identifier: digits only (a numeric
+// identifier, without leading zeros), or letters, digits and hyphens.
+func preIdentifier(s string) bool {
+	for _, r := range s {
+		if r < '0' || r > '9' {
+			return alphanumericIdentifier(s)
+		}
+	}
+	_, ok := number(s)
+	return ok
+}
+
+// comparePreRelease orders two versions whose numbers are equal: a
+// release above any pre-release; identifiers left to right; and when every
+// identifier of the shorter is equal to the other's, the longer set is
+// the newer.
+func comparePreRelease(a, b semver) int {
+	switch {
+	case a.pre == nil && b.pre == nil:
+		return 0
+	case a.pre == nil:
+		return 1
+	case b.pre == nil:
+		return -1
+	}
+	for i := 0; i < len(a.pre) && i < len(b.pre); i++ {
+		if c := compareIdentifier(a.pre[i], b.pre[i]); c != 0 {
+			return c
+		}
+	}
+	return cmp.Compare(len(a.pre), len(b.pre))
+}
+
+// compareIdentifier orders two pre-release identifiers: a numeric one
+// below an alphanumeric one, numbers as numbers, alphanumeric in ASCII
+// order.
+func compareIdentifier(x, y string) int {
+	nx, xNum := number(x)
+	ny, yNum := number(y)
+	switch {
+	case xNum && yNum:
+		return cmp.Compare(nx, ny)
+	case xNum:
+		return -1
+	case yNum:
+		return 1
+	}
+	return strings.Compare(x, y)
 }
 
 // assistMethods are the setup, doctor and login methods (PROTOCOL section

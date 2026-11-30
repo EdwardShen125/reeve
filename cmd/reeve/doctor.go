@@ -23,7 +23,8 @@ func newDoctorCmd() *cobra.Command {
 		Use:   "doctor",
 		Short: "Report what is wrong on a node, each finding with its fix",
 		Long: "Report what is wrong on a node (PROTOCOL section 8.7): an agent missing, an auth that expired, a profile\n" +
-			"whose endpoint fails, a network without TLS. One line per finding: subject, state and the exact fix\n" +
+			"whose endpoint fails, a network without TLS, a newer reeve release (when upgrade.check is on).\n" +
+			"One line per finding: subject, state and the exact fix\n" +
 			"(the vendor's install command, the login command, the policy key). Read-only.",
 		Args: cobra.NoArgs,
 		RunE: func(cmd *cobra.Command, _ []string) error {

@@ -129,6 +129,37 @@ func TestUpgradeManifestURLDefaultsAndIsValidated(t *testing.T) {
 	}
 }
 
+// upgrade.check (PROTOCOL section 8.9) says whether doctor looks for a newer
+// release: unset means true, an older file and a zero-value Config read as
+// true, and the file's false is the only way to turn it off. A value that
+// is not a bool is refused by the key's name.
+func TestUpgradeCheckDefaultsTrue(t *testing.T) {
+	if c, err := Load(write(t, "")); err != nil || !c.Upgrade.CheckEnabled() {
+		t.Fatalf("default: %+v %v", c.Upgrade, err)
+	}
+	for body, want := range map[string]bool{
+		"upgrade:\n  check: false\n": false,
+		"upgrade:\n  check: true\n":  true,
+		"upgrade:\n  check: false\n  manifestURL: https://releases.internal/manifest.json\n": false,
+	} {
+		c, err := Load(write(t, body))
+		if err != nil {
+			t.Fatalf("%q: %v", body, err)
+		}
+		if c.Upgrade.CheckEnabled() != want {
+			t.Errorf("%q: CheckEnabled() = %v, want %v", body, c.Upgrade.CheckEnabled(), want)
+		}
+	}
+	// A zero value and the documented default both read as true.
+	if !(Upgrade{}).CheckEnabled() || !Default().Upgrade.CheckEnabled() {
+		t.Fatal("a zero-value upgrade reads as false")
+	}
+	// A non-bool is the strict decoder's refusal: the line and the type.
+	if _, err := Load(write(t, "upgrade:\n  check: maybe\n")); err == nil || !strings.Contains(err.Error(), "line 2") || !strings.Contains(err.Error(), "bool") {
+		t.Errorf("a non-bool check: %v", err)
+	}
+}
+
 // LoadFrom reads the file under a data root the caller names, so a --home
 // flag needs no environment mutation.
 func TestLoadFromUsesTheGivenHome(t *testing.T) {

@@ -1,0 +1,11 @@
+[Unit]
+Description=reeve device daemon
+
+[Service]
+ExecStart="/opt/app bin/reeve" serve --home "/Users/x y/reeve" --listen 127.0.0.1:4747
+Restart=always
+RestartSec=5
+Environment=PATH="/opt/a b/bin:/usr/bin"
+
+[Install]
+WantedBy=default.target

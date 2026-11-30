@@ -114,6 +114,13 @@ type Options struct {
 	UpgradeBinary string
 	UpgradeListen string
 	UpgradeSpawn  func(Spawn) error
+	// ServiceManager is the manager this daemon runs under when it is
+	// one that restarts it when it exits (launchd, systemd), read by
+	// serve from <home>/service.json (internal/service.Record); empty
+	// when none does. Under one, a self-update's handoff goes through
+	// the marker file to the start the manager makes instead of a
+	// process of this daemon's own (upgrade.go, spawnUpgrade).
+	ServiceManager string
 	// Stop is closed when the daemon asks to be stopped (RequestStop):
 	// serve selects on it beside its context, and the restart of a
 	// self-update goes through it. nil is never closed.
