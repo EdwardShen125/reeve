@@ -74,7 +74,8 @@ func TestServiceInstallPrintsTheFacts(t *testing.T) {
 	if _, err = runRoot(t, "service", "install"); err != nil {
 		t.Fatal(err)
 	}
-	if len(*got) != 1 || (*got)[0].Home != "/Users/x/elsewhere" || (*got)[0].Binary != thisBinary(t) {
+	elsewhere, _ := filepath.Abs("/Users/x/elsewhere")
+	if len(*got) != 1 || (*got)[0].Home != elsewhere || (*got)[0].Binary != thisBinary(t) {
 		t.Fatalf("the default home: %+v", *got)
 	}
 	// A manager that started nothing yet: registered, not running, no

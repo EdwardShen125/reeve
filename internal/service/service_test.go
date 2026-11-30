@@ -61,7 +61,9 @@ func TestDefinitionArgsAndValidation(t *testing.T) {
 	if err != nil || !info.IsDir() {
 		t.Fatalf("run directory: %v %v", info, err)
 	}
-	if perm := info.Mode().Perm(); perm != 0o700 {
+	// Windows reports every writable directory as 0777 (Go's Chmod there
+	// only toggles the read-only attribute), so the mode is unix's to check.
+	if perm := info.Mode().Perm(); runtime.GOOS != "windows" && perm != 0o700 {
 		t.Fatalf("run directory mode %o, want 700", perm)
 	}
 	// A file where a directory should be is the error, named.
