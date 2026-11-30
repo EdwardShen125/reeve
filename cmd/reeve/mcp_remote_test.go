@@ -79,7 +79,9 @@ type pairedNode struct {
 	card wire.Card
 }
 
-func startPairedNode(t *testing.T, name, execApproval string) *pairedNode {
+// startPairedNode builds b; customize, when given, touches the daemon's
+// Options before New (a store to reach over TLS), with b's data root.
+func startPairedNode(t *testing.T, name, execApproval string, customize ...func(home string, o *daemon.Options)) *pairedNode {
 	t.Helper()
 	n := &pairedNode{home: remoteHome(t, "reeve-node-")}
 	var err error
@@ -102,7 +104,7 @@ func startPairedNode(t *testing.T, name, execApproval string) *pairedNode {
 	cfg := config.Default()
 	cfg.Node.Name = name
 	cfg.Policy.Pairing.PendingTTL = config.Duration(time.Minute)
-	srv := daemon.New(daemon.Options{
+	opts := daemon.Options{
 		Config:  cfg,
 		Key:     n.key,
 		Card:    card.Build(card.BuildInput{NodeID: identity.NodeID(n.key.Public()), Name: name, Now: time.Now().UTC()}),
@@ -116,7 +118,11 @@ func startPairedNode(t *testing.T, name, execApproval string) *pairedNode {
 			n.runs.Add(1)
 			return exec.Result{ExitCode: 0}, nil
 		},
-	})
+	}
+	for _, c := range customize {
+		c(n.home, &opts)
+	}
+	srv := daemon.New(opts)
 	n.card = srv.Card()
 	// The control endpoint, where the owner approves pairings.
 	ln, err := control.Listen(n.home)

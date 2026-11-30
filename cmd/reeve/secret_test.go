@@ -3,13 +3,16 @@ package main
 import (
 	"bytes"
 	"context"
+	"encoding/json"
 	"errors"
 	"io"
 	"log/slog"
+	"net/http"
 	"os"
 	"runtime"
 	"slices"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -19,6 +22,7 @@ import (
 	"github.com/EdwardShen125/reeve/internal/daemon"
 	"github.com/EdwardShen125/reeve/internal/identity"
 	"github.com/EdwardShen125/reeve/internal/secrets"
+	"github.com/EdwardShen125/reeve/internal/wire"
 )
 
 // startSecretDaemon is startDaemon with the secret store the way serve
@@ -174,6 +178,190 @@ func TestSecretWithoutADaemon(t *testing.T) {
 	_, err := runRootIn(t, "v\n", "secret", "set", "A", "--home", home)
 	if err == nil || !strings.Contains(err.Error(), "no daemon") || strings.Contains(err.Error(), "v\n") {
 		t.Fatalf("set without a daemon: %v", err)
+	}
+}
+
+// rawRequest is one HTTP request as it reached a recorded daemon.
+type rawRequest struct {
+	Method string
+	Path   string
+	Header http.Header
+	Body   string
+}
+
+// recordedDaemon is a daemon on the control socket that keeps every raw
+// request and answers each with what answer says for its method and params.
+type recordedDaemon struct {
+	mu       sync.Mutex
+	requests []rawRequest
+	answer   func(method string, params map[string]any) (any, *wire.Error)
+}
+
+func (d *recordedDaemon) ServeHTTP(w http.ResponseWriter, r *http.Request) {
+	raw, _ := io.ReadAll(r.Body)
+	var req wire.Request
+	_ = json.Unmarshal(raw, &req)
+	var params map[string]any
+	if len(req.Params) > 0 {
+		_ = json.Unmarshal(req.Params, &params)
+	}
+	d.mu.Lock()
+	d.requests = append(d.requests, rawRequest{Method: r.Method, Path: r.URL.Path, Header: r.Header.Clone(), Body: string(raw)})
+	answer := d.answer
+	d.mu.Unlock()
+	result, werr := answer(req.Method, params)
+	w.Header().Set("Content-Type", "application/json")
+	w.Header().Set("Reeve-Protocol-Version", wire.ProtocolVersion)
+	_ = json.NewEncoder(w).Encode(wire.Response{JSONRPC: "2.0", ID: req.ID, Result: result, Error: werr})
+}
+
+func (d *recordedDaemon) all() []rawRequest {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	return append([]rawRequest(nil), d.requests...)
+}
+
+// startRecordedDaemon serves a recorded daemon on a control socket under a
+// short home, answering the secret methods the way the daemon does.
+func startRecordedDaemon(t *testing.T) (*recordedDaemon, string) {
+	t.Helper()
+	home := remoteHome(t, "reeve-rec-")
+	d := &recordedDaemon{answer: func(method string, _ map[string]any) (any, *wire.Error) {
+		switch method {
+		case "reeve.secret.set":
+			return map[string]any{"name": "LLAM_KEY", "setAt": "2026-11-30T04:05:06Z"}, nil
+		case "reeve.secret.delete":
+			return map[string]any{"name": "ZETA"}, nil
+		case "reeve.secret.list":
+			return map[string]any{"names": []string{"LLAM_KEY"}}, nil
+		}
+		return nil, wire.NewError(wire.CodeMethodNotFound, "method_not_found", "method not found")
+	}}
+	ln, err := control.Listen(home)
+	if err != nil {
+		t.Fatal(err)
+	}
+	srv := &http.Server{Handler: d}
+	go func() { _ = srv.Serve(ln) }()
+	t.Cleanup(func() { _ = srv.Close() })
+	return d, home
+}
+
+// Locally, the value is in the X-Reeve-Secret header and nowhere else: the
+// body carries the name alone, no Idempotency-Key travels, and rm and ls
+// send no header at all. The output names the secret, never the value.
+func TestSecretVerbsSendTheHeaderAndNotTheBody(t *testing.T) {
+	d, home := startRecordedDaemon(t)
+	const value = "s3cr3t-token-value-123"
+	out, err := runRootIn(t, value+"\n", "secret", "set", "LLAM_KEY", "--home", home)
+	if err != nil || out != "secret LLAM_KEY set\n" {
+		t.Fatalf("set: %q %v", out, err)
+	}
+	if out, err = runRootIn(t, "", "secret", "rm", "ZETA", "--home", home); err != nil || out != "secret ZETA removed\n" {
+		t.Fatalf("rm: %q %v", out, err)
+	}
+	if out, err = runRootIn(t, "", "secret", "ls", "--home", home); err != nil || out != "LLAM_KEY\n" {
+		t.Fatalf("ls: %q %v", out, err)
+	}
+	reqs := d.all()
+	if len(reqs) != 3 {
+		t.Fatalf("%d requests reached the daemon", len(reqs))
+	}
+	set, rm, ls := reqs[0], reqs[1], reqs[2]
+	if values := set.Header.Values(wire.SecretHeader); len(values) != 1 || values[0] != wire.EncodeSecret(value) {
+		t.Fatalf("set's header: %q", values)
+	}
+	if set.Method != http.MethodPost || set.Path != "/v1/rpc" || set.Header.Get("Content-Type") != "application/json" {
+		t.Fatalf("set's request: %s %s %v", set.Method, set.Path, set.Header)
+	}
+	for _, r := range []rawRequest{set, rm, ls} {
+		if r.Header.Get("Idempotency-Key") != "" || strings.Contains(r.Body, value) || strings.Contains(r.Body, wire.EncodeSecret(value)) {
+			t.Fatalf("%s carries what it must not: %q %q", r.Body, r.Header.Get("Idempotency-Key"), r.Body)
+		}
+	}
+	if set.Body != `{"jsonrpc":"2.0","id":"reeve.secret.set","method":"reeve.secret.set","params":{"name":"LLAM_KEY"}}` {
+		t.Fatalf("set's body: %s", set.Body)
+	}
+	if rm.Body != `{"jsonrpc":"2.0","id":"reeve.secret.delete","method":"reeve.secret.delete","params":{"name":"ZETA"}}` || rm.Header.Get(wire.SecretHeader) != "" {
+		t.Fatalf("rm: %s %q", rm.Body, rm.Header)
+	}
+	if ls.Body != `{"jsonrpc":"2.0","id":"reeve.secret.list","method":"reeve.secret.list","params":{}}` || ls.Header.Get(wire.SecretHeader) != "" {
+		t.Fatalf("ls: %s %q", ls.Body, ls.Header)
+	}
+	// The real daemon over the same socket: the stdin cases still hold
+	// through the header, a multi-line and a padded value included.
+	real, store := startSecretDaemon(t)
+	for _, tc := range []struct{ stdin, want string }{{"first\nsecond\n", "first\nsecond"}, {"  padded  \n", "  padded  "}} {
+		if _, err := runRootIn(t, tc.stdin, "secret", "set", "MULTI", "--home", real); err != nil {
+			t.Fatalf("%q: %v", tc.stdin, err)
+		}
+		if got, err := store.Get("MULTI"); err != nil || got != tc.want {
+			t.Fatalf("stdin %q stored %q, want %q: %v", tc.stdin, got, tc.want, err)
+		}
+	}
+}
+
+// --target is a node this machine paired with, by name or by node id: the
+// verb dials it over TLS with the pairing's token and this machine's key,
+// and the value reaches its store through the header. A node that is not
+// paired says so before anything is dialed; a node that paired this machine
+// without --owner answers method_not_found, and the verb says why.
+func TestSecretTargetDialsThePairedRemote(t *testing.T) {
+	isolateHome(t)
+	var bStore secrets.Store
+	b := startPairedNode(t, "b", "on-risk", func(home string, o *daemon.Options) {
+		var err error
+		if bStore, err = daemon.OpenSecrets(home); err != nil {
+			t.Fatal(err)
+		}
+		o.Secrets = bStore
+	})
+	home := remoteHome(t, "reeve-a-")
+	pairWith(t, home, b, true)
+	const value = "s3cr3t-token-value-123"
+	out, err := runRootIn(t, value+"\n", "secret", "set", "LLAM_KEY", "--target", "b", "--home", home)
+	if err != nil || out != "secret LLAM_KEY set on b\n" {
+		t.Fatalf("set on b: %q %v", out, err)
+	}
+	if got, err := bStore.Get("LLAM_KEY"); err != nil || got != value {
+		t.Fatalf("b's store: %q %v", got, err)
+	}
+	if out, err = runRootIn(t, "", "secret", "ls", "--target", "b", "--home", home); err != nil || out != "LLAM_KEY\n" {
+		t.Fatalf("ls on b: %q %v", out, err)
+	}
+	if out, err = runRootIn(t, "", "secret", "ls", "--target", b.nodeID(), "--home", home); err != nil || out != "LLAM_KEY\n" {
+		t.Fatalf("ls on b by node id: %q %v", out, err)
+	}
+	if out, err = runRootIn(t, "", "secret", "rm", "LLAM_KEY", "--target", "b", "--home", home); err != nil || out != "secret LLAM_KEY removed on b\n" {
+		t.Fatalf("rm on b: %q %v", out, err)
+	}
+	if _, err := bStore.Get("LLAM_KEY"); !errors.Is(err, secrets.ErrNoSuchSecret) {
+		t.Fatalf("b's store after rm: %v", err)
+	}
+	// Not paired: said before anything is dialed, and without the value.
+	_, err = runRootIn(t, value+"\n", "secret", "set", "K", "--target", "nowhere", "--home", home)
+	if err == nil || !strings.Contains(err.Error(), `not paired with "nowhere"`) || strings.Contains(err.Error(), value) {
+		t.Fatalf("an unpaired target: %v", err)
+	}
+	if _, err := bStore.Get("K"); !errors.Is(err, secrets.ErrNoSuchSecret) {
+		t.Fatalf("an unpaired target set a secret: %v", err)
+	}
+	// Paired without --owner: the node answers method_not_found, and the
+	// verb says what to do about it, without the value.
+	other := remoteHome(t, "reeve-c-")
+	pairWith(t, other, b, false)
+	_, err = runRootIn(t, value+"\n", "secret", "set", "K", "--target", "b", "--home", other)
+	if err == nil || !strings.Contains(err.Error(), "not an owner") || !strings.Contains(err.Error(), "--owner") || !strings.Contains(err.Error(), "not found") || strings.Contains(err.Error(), value) {
+		t.Fatalf("a non-owner pairing: %v", err)
+	}
+	if _, err := bStore.Get("K"); !errors.Is(err, secrets.ErrNoSuchSecret) {
+		t.Fatalf("a non-owner set a secret: %v", err)
+	}
+	// This machine's own store was never touched by a --target call.
+	if names, err := daemon.OpenSecrets(home); err == nil {
+		if got, _ := names.Names(); len(got) != 0 {
+			t.Fatalf("the local store holds %v", got)
+		}
 	}
 }
 

@@ -220,12 +220,7 @@ func (c *Client) Call(ctx context.Context, method string, params, out any) error
 // The key is not signed (section 3 fixes the covered components) and the
 // daemon validates it: a malformed one is its -32602 to answer.
 func (c *Client) CallWithKey(ctx context.Context, key, method string, params, out any) error {
-	body, err := json.Marshal(struct {
-		JSONRPC string `json:"jsonrpc"`
-		ID      string `json:"id"`
-		Method  string `json:"method"`
-		Params  any    `json:"params"`
-	}{"2.0", method, method, params})
+	body, err := envelope(method, params)
 	if err != nil {
 		return err
 	}
@@ -236,7 +231,26 @@ func (c *Client) CallWithKey(ctx context.Context, key, method string, params, ou
 			return err
 		}
 	}
-	resp, err := c.do(ctx, http.MethodPost, "/v1/rpc", body, key)
+	return c.call(ctx, nil, key, method, body, out)
+}
+
+// envelope is the JSON-RPC 2.0 request for method, its id the method's own
+// name, as every call here sends it.
+func envelope(method string, params any) ([]byte, error) {
+	return json.Marshal(struct {
+		JSONRPC string `json:"jsonrpc"`
+		ID      string `json:"id"`
+		Method  string `json:"method"`
+		Params  any    `json:"params"`
+	}{"2.0", method, method, params})
+}
+
+// call sends one built envelope, with extra headers set before the request
+// is signed (the signed components stay section 3's four, whatever else
+// travels), and reads the answer the way Call does: a daemon's error
+// answer as the *wire.Error itself, the result decoded into out.
+func (c *Client) call(ctx context.Context, extra http.Header, key, method string, body []byte, out any) error {
+	resp, err := c.do(ctx, http.MethodPost, "/v1/rpc", body, key, extra)
 	if err != nil {
 		return err
 	}
@@ -267,7 +281,7 @@ func (c *Client) CallWithKey(ctx context.Context, key, method string, params, ou
 
 // Get fetches one of the GET endpoints (/v1/card, /.well-known/reeve.json).
 func (c *Client) Get(ctx context.Context, path string, out any) error {
-	resp, err := c.do(ctx, http.MethodGet, path, nil, "")
+	resp, err := c.do(ctx, http.MethodGet, path, nil, "", nil)
 	if err != nil {
 		return err
 	}
@@ -283,6 +297,73 @@ func (c *Client) Get(ctx context.Context, path string, out any) error {
 		return fmt.Errorf("%s: GET %s: %w", c.target, path, err)
 	}
 	return nil
+}
+
+// SecretSetResult is reeve.secret.set's answer (PROTOCOL section 8.6): the
+// name, and when the daemon set it (RFC 3339, UTC, to the second).
+type SecretSetResult struct {
+	Name  string    `json:"name"`
+	SetAt time.Time `json:"setAt"`
+}
+
+// SecretSet is reeve.secret.set: the name in the params, and the value in
+// the X-Reeve-Secret header and nowhere else (wire.EncodeSecret: an HTTP
+// field value carries neither a line break nor its own padding). Never in
+// a body, so nothing a daemon keeps by body (the idempotency records)
+// holds it: the method is not one of section 4's and no Idempotency-Key is
+// sent. The header is not among the signed components (section 3 fixes
+// them): over https, TLS is its integrity. The daemon answers the owner
+// only, -32601 to anyone else: this user over the control endpoint, or a
+// node the daemon approved as an owner (--owner, owner.nodes).
+func (c *Client) SecretSet(ctx context.Context, name, value string) (SecretSetResult, error) {
+	var r SecretSetResult
+	err := c.secretCall(ctx, http.Header{wire.SecretHeader: []string{wire.EncodeSecret(value)}}, "reeve.secret.set", struct {
+		Name string `json:"name"`
+	}{name}, &r)
+	if err != nil {
+		return SecretSetResult{}, err
+	}
+	return r, nil
+}
+
+// SecretDelete is reeve.secret.delete: the answer names the secret
+// removed; a name the store does not hold is the daemon's -32602.
+func (c *Client) SecretDelete(ctx context.Context, name string) (string, error) {
+	var r struct {
+		Name string `json:"name"`
+	}
+	if err := c.secretCall(ctx, nil, "reeve.secret.delete", struct {
+		Name string `json:"name"`
+	}{name}, &r); err != nil {
+		return "", err
+	}
+	return r.Name, nil
+}
+
+// SecretList is reeve.secret.list: the names as the daemon lists them,
+// sorted; an empty store is an empty slice.
+func (c *Client) SecretList(ctx context.Context) ([]string, error) {
+	var r struct {
+		Names []string `json:"names"`
+	}
+	if err := c.secretCall(ctx, nil, "reeve.secret.list", struct{}{}, &r); err != nil {
+		return nil, err
+	}
+	if r.Names == nil {
+		r.Names = []string{}
+	}
+	return r.Names, nil
+}
+
+// secretCall is one secret method call: its envelope, the extra headers
+// the method adds (none but set's), no Idempotency-Key, and the answer
+// decoded into out. Nothing here logs anything.
+func (c *Client) secretCall(ctx context.Context, extra http.Header, method string, params, out any) error {
+	body, err := envelope(method, params)
+	if err != nil {
+		return err
+	}
+	return c.call(ctx, extra, "", method, body, out)
 }
 
 // ProfileEntry is one profile of reeve.profile.list (PROTOCOL section
@@ -452,8 +533,11 @@ func readAnswer(r io.Reader) ([]byte, error) {
 // over the body, a fresh nonce per call) and, when it holds a token,
 // carries it as the bearer. idemKey, when not empty, is the Idempotency-Key
 // of a mutating call (PROTOCOL section 4); it is not among the signed
-// components, which section 3 fixes.
-func (c *Client) do(ctx context.Context, method, path string, body []byte, idemKey string) (*http.Response, error) {
+// components, which section 3 fixes. extra carries the headers one method
+// adds beside those (the X-Reeve-Secret of reeve.secret.set), set as given,
+// so the value count is the caller's; they are not signed either. Nothing
+// here logs a header.
+func (c *Client) do(ctx context.Context, method, path string, body []byte, idemKey string, extra http.Header) (*http.Response, error) {
 	var reader io.Reader
 	if body != nil {
 		reader = bytes.NewReader(body)
@@ -464,6 +548,9 @@ func (c *Client) do(ctx context.Context, method, path string, body []byte, idemK
 	}
 	req.Header.Set("Content-Type", "application/json")
 	req.Header.Set("Reeve-Protocol-Version", wire.ProtocolVersion)
+	for k, vs := range extra {
+		req.Header[k] = vs
+	}
 	if idemKey != "" {
 		req.Header.Set("Idempotency-Key", idemKey)
 	}

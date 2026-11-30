@@ -550,10 +550,12 @@ func (s *Server) handleRPC(w http.ResponseWriter, r *http.Request) {
 		// through the shared evaluator, as the daemon's own face does it.
 		result, rpcErr = s.place(req, principal)
 	default:
-		// The secret methods are gated inside: the owner on the control
-		// endpoint or nobody, and never advertised.
+		// The secret methods are gated inside: the owner (the control
+		// endpoint, or a paired node approved as one) or nobody, and
+		// never advertised. The headers go along: a set's value arrives
+		// in one of them.
 		if isSecretMethod(req.Method) {
-			result, rpcErr = s.handleSecretMethod(principal, req)
+			result, rpcErr = s.handleSecretMethod(principal, req, r.Header)
 		} else if s.opt.Home != "" && slices.Contains(transferMethods, req.Method) {
 			result, rpcErr = s.handleTransferMethod(req, principal)
 		} else if isProfileMethod(req.Method) {
