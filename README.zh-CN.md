@@ -131,24 +131,29 @@ policy:
     allow: ["go test*", "go version"]  # 预先批准；其他命令会问你
 EOF
 
-reeve probe                    # 这台机器签名的卡片，JSON
 reeve serve &                  # 守护进程：网络上 127.0.0.1:4747，所有者走 ~/reeve/run/control.sock
                                # （reeve service install 会让 launchd 或 systemd 替你保活）
-reeve hello                    # 控制端点上的 reeve.hello：你在这是所有者
-reeve list                     # 这个守护进程看到的机群
+reeve setup                    # 把 reeve 注册进它找到的 Claude Code 和 Codex，通过厂商自己的 CLI
 reeve doctor                   # 这里哪里不对，每条带精确修法；有新版本时也告诉你
-reeve policy explain --cmd "go test ./..." --cwd home://src   # allowed、needs approval 或 refused：在任何东西运行之前
-reeve exec --cwd home://src -- 'go test ./...'   # 已预批准，所以直接跑；commands.allow 之外的命令在这里问你
-reeve jobs                     # 都有记录；`reeve job <id> --events` 看全过程
 ```
 
-`home://src` 是你家目录下的一个目录；换成你有的。没有那两行，每个 exec 方案都会以 `repos.allow` 被拒，`doctor` 会这么说；`reeve policy explain` 在任何东西运行之前给出裁决，每个键都在 [PROTOCOL.md](PROTOCOL.md)。
+然后在任何项目里打开 Claude Code 或 Codex，让它在本机的 `home://src` 跑 `go version`。它调用 `exec`；`go version` 是预批准的，作业直接跑，输出回到 agent 的回答里。让它跑 `uname -a`，`exec` 回的是 `approval_required`：agent 把请求摆给你——命令、目录、选项——等你一句话；你说「允许一次」，它调用 `approve`，作业才跑。跑过什么都有记录：`reeve jobs`、`reeve job <id> --events`、`reeve audit verify`。
+
+`home://src` 是你家目录下的一个目录；换成你有的。没有那两行，每个 exec 方案都会以 `repos.allow` 被拒，`doctor` 会这么说；每个键都在 [PROTOCOL.md](PROTOCOL.md)。
+
+身边没有 agent 时，同样的门也可以从终端走——CLI 是兜底，也是所有者的工具：配对、在另一个终端审批、升级：
+
+```sh
+reeve probe                                                    # 这台机器签名的卡片，JSON
+reeve policy explain --cmd "go test ./..." --cwd home://src    # allowed、needs approval 或 refused：在任何东西运行之前
+reeve exec --cwd home://src -- 'go test ./...'                 # 在终端问你；以作业的退出码退出
+```
 
 ## 它长什么样
 
-一台机器，一分钟：卡片、一个预批准 `git` 的策略、一次必须在终端问你的 `exec`，以及之后的审计链。由 [`docs/demo.tape`](docs/demo.tape) 用 [VHS](https://cassidoo.co/vhs) 录制。
+一台机器，一分钟，推荐路径：Mac 上的 Codex 通过 `reeve mcp serve` 调用 reeve 的工具。策略预批准的 `git --version` 直接跑；`sw_vers` 回来的是 `approval_required`，agent 把请求摆给你看并等你，你一句话它才跑。由 [`docs/demo.tape`](docs/demo.tape) 用 [VHS](https://cassidoo.co/vhs) 录制。
 
-![reeve 在一台机器上：reeve probe 打印卡片，reeve serve 启动，reeve policy explain 说 allowed，reeve exec 跑 git --version 不问，reeve exec sw_vers 问 Allow? [y/N]，答 y 后运行，reeve jobs 列出两条，reeve audit verify 说 chain intact](docs/demo.gif)
+![Mac 上的 Codex 经 MCP 使用 reeve：让它跑 git --version，它调用 reeve.exec 并报告 git version 2.54.0；让它跑 sw_vers，reeve.exec 答 approval_required 并附请求与选项，agent 展示后问怎么回，用户说 allow it once，agent 调用 reeve.approve 并报告 sw_vers 的输出](docs/demo.gif)
 
 一台 Mac 上的 Claude Code，同一网络里一台装着 .NET 9 和 Codex 的 Windows。工具调用的形态；`exec` 假定代码树已经在目标机上，不在的话先 `push`，或者用带 `sync` 的 `delegate`：
 
@@ -225,7 +230,7 @@ reeve pair request --to https://192.168.1.20:4747 --surface exec,delegate,transf
 reeve hello https://192.168.1.20:4747 --home ~/reeve      # 通过存下的凭据钉到已配对的节点 id
 reeve list https://192.168.1.20:4747 --home ~/reeve         # 目标机的机群视图，走存下的凭据
 reeve setup --home ~/reeve                                # claude mcp add / codex mcp add，通过厂商自己的 CLI
-reeve exec --home ~/reeve --cwd home://src -- 'go version'   # 本地路径过一遍门，当作检查
+reeve exec --home ~/reeve --cwd home://src -- 'go version'   # CLI 兜底路径过一遍门，当作检查
 ```
 
 在调用方的某个项目里启动 Claude Code 或 Codex：它会拉起 `reeve mcp serve --home ~/reeve`，agent 就看到下面这十六个工具。`target` 指向别的节点的调用，带着调用方为它持有的凭据去那儿（bearer 加调用方节点密钥下的签名，服务端钉到它的节点 id）。别的节点上的审批是那边所有者的调用面：那个节点用 `--owner` 配对了调用方时才有效，拒绝时会说明。
@@ -234,7 +239,7 @@ reeve exec --home ~/reeve --cwd home://src -- 'go version'   # 本地路径过�
 
 ## 命令
 
-每个命令都接受 `--home`（数据根；`$REEVE_HOME`，否则 `~/reeve`）；表里列的是其余 flag。
+日常是 MCP client 调用[工具](#工具)一节里的工具；CLI 是兜底——身边没有 agent 时的 `exec`——也是所有者的工具：配对、在另一个终端审批、`service`、`upgrade`。每个命令都接受 `--home`（数据根；`$REEVE_HOME`，否则 `~/reeve`）；表里列的是其余 flag。
 
 | 命令 | 做什么 |
 |---|---|

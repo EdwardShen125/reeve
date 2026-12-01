@@ -129,24 +129,29 @@ policy:
     allow: ["go test*", "go version"]  # pre-approved; anything else asks you
 EOF
 
-reeve probe                    # this machine's signed card, as JSON
 reeve serve &                  # the daemon: 127.0.0.1:4747 on the network, ~/reeve/run/control.sock for the owner
                                # (reeve service install has launchd or systemd keep it running instead)
-reeve hello                    # reeve.hello over the control endpoint: you are the owner there
-reeve list                     # the fleet this daemon sees
+reeve setup                    # registers reeve in the Claude Code and Codex it finds, through their own CLIs
 reeve doctor                   # what is wrong here, each finding with the exact fix; a newer release when there is one
-reeve policy explain --cmd "go test ./..." --cwd home://src   # allowed, needs approval, or refused: before anything runs
-reeve exec --cwd home://src -- 'go test ./...'   # pre-approved, so it runs; a command outside commands.allow asks here
-reeve jobs                     # on record; `reeve job <id> --events` for the story
 ```
 
-`home://src` is a directory under your home; name one you have. Without those two lines every exec plan is refused as `repos.allow`, and `doctor` says so; `reeve policy explain` shows a verdict before anything runs, and every key is in [PROTOCOL.md](PROTOCOL.md).
+Then open Claude Code or Codex in any project and ask it to run `go version` on this machine in `home://src`. It calls `exec`; `go version` is pre-approved, so the job runs and the output comes back in the agent's answer. Ask for `uname -a` and `exec` answers `approval_required`: the agent shows you the request — the command, the directory, the options — and waits for your word; say *allow once*, it calls `approve`, and the job runs. What ran is on record: `reeve jobs`, `reeve job <id> --events`, `reeve audit verify`.
+
+`home://src` is a directory under your home; name one you have. Without those two lines every exec plan is refused as `repos.allow`, and `doctor` says so; every key is in [PROTOCOL.md](PROTOCOL.md).
+
+The same gates from the terminal, for when no agent is around — the CLI is the fallback, and the owner's tools for pairing, approvals and upgrades:
+
+```sh
+reeve probe                                                    # this machine's signed card, as JSON
+reeve policy explain --cmd "go test ./..." --cwd home://src    # allowed, needs approval, or refused: before anything runs
+reeve exec --cwd home://src -- 'go test ./...'                 # asks at the terminal; exits with the job's code
+```
 
 ## What it looks like
 
-One machine, a minute: the card, a policy that pre-approves `git`, an `exec` that has to ask at the terminal, and the audit chain afterwards. Recorded from [`docs/demo.tape`](docs/demo.tape) with [VHS](https://cassidoo.co/vhs).
+One machine, a minute, the recommended path: Codex on a Mac calling reeve's tools through `reeve mcp serve`. A `git --version` the policy pre-approves runs at once; a `sw_vers` comes back as `approval_required`, the agent shows the request and waits, and your answer lets it run. Recorded from [`docs/demo.tape`](docs/demo.tape) with [VHS](https://cassidoo.co/vhs).
 
-![reeve on one machine: reeve probe prints the card, reeve serve starts, reeve policy explain says allowed, reeve exec runs git --version without asking, reeve exec sw_vers asks Allow? [y/N], the answer y lets it run, reeve jobs lists both, reeve audit verify says chain intact](docs/demo.gif)
+![Codex on a Mac using reeve over MCP: asked to run git --version, it calls reeve.exec and reports git version 2.54.0; asked for sw_vers, reeve.exec answers approval_required with the request and its options, the agent shows them and asks how to respond, the user says allow it once, the agent calls reeve.approve and reports the sw_vers output](docs/demo.gif)
 
 Claude Code on a Mac, a Windows box with .NET 9 and Codex on it, on the same network. The shape the tools take; `exec` assumes the tree is already on the target, and when it is not, `push` it or use `delegate` with `sync`:
 
@@ -223,7 +228,7 @@ reeve pair request --to https://192.168.1.20:4747 --surface exec,delegate,transf
 reeve hello https://192.168.1.20:4747 --home ~/reeve      # pinned to the paired node id through the stored credential
 reeve list https://192.168.1.20:4747 --home ~/reeve         # the target's fleet view, through the stored credential
 reeve setup --home ~/reeve                                # claude mcp add / codex mcp add, through the vendors' own CLIs
-reeve exec --home ~/reeve --cwd home://src -- 'go version'   # the local path through the gates, as a check
+reeve exec --home ~/reeve --cwd home://src -- 'go version'   # the CLI fallback, through the gates, as a check
 ```
 
 Start Claude Code or Codex in a project on the caller: it launches `reeve mcp serve --home ~/reeve`, and the agent sees the sixteen tools below. A call whose `target` names another node goes there with the credential the caller holds for it (bearer plus a signature under the caller's node key, the server pinned to its node id). An approval on another node is the owner's surface there: it works when that node paired the caller with `--owner`, and the refusal says so.
@@ -232,7 +237,7 @@ Secrets and profiles, when a job needs them: `reeve secret set LLAM_KEY < ~/.lla
 
 ## Verbs
 
-Every verb takes `--home` (the data root; `$REEVE_HOME`, else `~/reeve`); the table lists the other flags.
+Day to day an MCP client calls the tools in [Tools](#tools); the CLI is the fallback — `exec` when no agent is around — and the owner's tools: pairing, approvals from another terminal, `service`, `upgrade`. Every verb takes `--home` (the data root; `$REEVE_HOME`, else `~/reeve`); the table lists the other flags.
 
 | Verb | Does |
 |---|---|
