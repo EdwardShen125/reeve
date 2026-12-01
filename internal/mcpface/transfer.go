@@ -100,7 +100,7 @@ var pullTool = &mcp.Tool{
 
 var fetchTool = &mcp.Tool{
 	Name:        ToolFetch,
-	Description: "Have a node download a file itself (PROTOCOL section 7): the target fetches url, verifies sha256 before anything runs, and writes dest. Answers the Job, or approval_required when the policy asks.",
+	Description: "Have a node download a file itself (PROTOCOL section 7): the target fetches url, verifies sha256 before anything runs, and writes dest. Answers the Job, or approval_required when the policy asks: show the request to the user, and approve only with their choice.",
 	Annotations: &mcp.ToolAnnotations{ReadOnlyHint: false, DestructiveHint: boolPtr(true), IdempotentHint: false, OpenWorldHint: boolPtr(true)},
 	InputSchema: schema(map[string]any{
 		"target": stringProperty("node name or node id"),

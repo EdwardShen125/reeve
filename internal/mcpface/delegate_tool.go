@@ -23,7 +23,7 @@ var delegateSyncs = []string{"wip", "head", "none"}
 
 var delegateTool = &mcp.Tool{
 	Name:        ToolDelegate,
-	Description: "Hand a task to the agent installed on a node (PROTOCOL section 8.2): the node syncs the repo (wip, head or none), runs the agent on the task, and leaves the patch and its outputs as the job's artifacts. No approval up front: the agent's own permission requests come back as approval_required, on this answer when the job has already paused and otherwise through job_events, and are answered with approve. Returns the Job; read its progress with job_events, and its artifacts with pull or the reeve://jobs resources.",
+	Description: "Hand a task to the agent installed on a node (PROTOCOL section 8.2): the node syncs the repo (wip, head or none), runs the agent on the task, and leaves the patch and its outputs as the job's artifacts. No approval up front: the agent's own permission requests come back as approval_required, on this answer when the job has already paused and otherwise through job_events, and are answered with approve, only with the user's choice once the request is shown to them. Returns the Job; read its progress with job_events, and its artifacts with pull or the reeve://jobs resources.",
 	Annotations: &mcp.ToolAnnotations{ReadOnlyHint: false, DestructiveHint: boolPtr(true), IdempotentHint: false, OpenWorldHint: boolPtr(true)},
 	InputSchema: schema(map[string]any{
 		"target":     stringProperty("node name or node id; empty is this node"),

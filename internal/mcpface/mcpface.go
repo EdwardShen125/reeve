@@ -256,7 +256,7 @@ type placeIn struct {
 
 var execTool = &mcp.Tool{
 	Name:        ToolExec,
-	Description: "Run a command on a node through the policy gates (PROTOCOL section 8.1): no shell, the plan is hashed and, when the policy asks, a human approves it. Returns the Job, or {status:\"approval_required\", jobId, request} when the job paused: render request (ACP-shaped, with options) and answer with approve.",
+	Description: "Run a command on a node through the policy gates (PROTOCOL section 8.1): no shell, the plan is hashed and, when the policy asks, a human approves it. Returns the Job, or {status:\"approval_required\", jobId, request} when the job paused: show request (ACP-shaped, with options) to the user and answer with approve only with their choice, never on the user's behalf.",
 	Annotations: &mcp.ToolAnnotations{ReadOnlyHint: false, DestructiveHint: boolPtr(true), IdempotentHint: false, OpenWorldHint: boolPtr(true)},
 	InputSchema: schema(map[string]any{
 		"target":     stringProperty("node name or node id"),

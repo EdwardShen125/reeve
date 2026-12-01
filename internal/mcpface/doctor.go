@@ -135,7 +135,7 @@ type DoctorRequest struct {
 
 var setupTool = &mcp.Tool{
 	Name:        ToolSetup,
-	Description: "Install an agent on a node (PROTOCOL section 8.7): the node prepares a plan whose command is the vendor's official installer for its platform (Codex: chatgpt.com/codex/install.sh or install.ps1, brew, winget; Claude Code: claude.ai/install.sh or install.ps1, brew, winget; reeve hosts no binaries), and runs it through the policy gates as exec does. A human always approves: the answer is {status:\"approval_required\", jobId, plan, request}; render plan and request, answer with approve, then read the job with job_events. The daemon re-probes the card at the end. doctor names the fix to run when it is not an install.",
+	Description: "Install an agent on a node (PROTOCOL section 8.7): the node prepares a plan whose command is the vendor's official installer for its platform (Codex: chatgpt.com/codex/install.sh or install.ps1, brew, winget; Claude Code: claude.ai/install.sh or install.ps1, brew, winget; reeve hosts no binaries), and runs it through the policy gates as exec does. A human always approves: the answer is {status:\"approval_required\", jobId, plan, request}; render plan and request to the user, answer with approve only with their choice, then read the job with job_events. The daemon re-probes the card at the end. doctor names the fix to run when it is not an install.",
 	Annotations: &mcp.ToolAnnotations{ReadOnlyHint: false, DestructiveHint: boolPtr(true), IdempotentHint: false, OpenWorldHint: boolPtr(true)},
 	InputSchema: schema(map[string]any{
 		"target": stringProperty("node name or node id"),
