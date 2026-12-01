@@ -1,0 +1,8 @@
+blank_issues_enabled: false
+contact_links:
+  - name: A vulnerability
+    url: https://github.com/EdwardShen125/reeve/security/advisories/new
+    about: Privately, never in an issue. SECURITY.md says what a report should carry.
+  - name: A question or a design discussion
+    url: https://github.com/EdwardShen125/reeve/blob/main/PROTOCOL.md
+    about: PROTOCOL.md is the contract; open an issue only if the text and the binary disagree.
