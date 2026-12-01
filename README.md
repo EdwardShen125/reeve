@@ -142,6 +142,10 @@ reeve jobs                     # on record; `reeve job <id> --events` for the st
 
 ## What it looks like
 
+One machine, a minute: the card, a policy that pre-approves `git`, an `exec` that has to ask at the terminal, and the audit chain afterwards. Recorded from [`docs/demo.tape`](docs/demo.tape) with [VHS](https://cassidoo.co/vhs).
+
+![reeve on one machine: reeve probe prints the card, reeve serve starts, reeve policy explain says allowed, reeve exec runs git --version without asking, reeve exec sw_vers asks Allow? [y/N], the answer y lets it run, reeve jobs lists both, reeve audit verify says chain intact](docs/demo.gif)
+
 Claude Code on a Mac, a Windows box with .NET 9 and Codex on it, on the same network. The shape the tools take; `exec` assumes the tree is already on the target, and when it is not, `push` it or use `delegate` with `sync`:
 
 ```
