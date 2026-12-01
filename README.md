@@ -10,7 +10,7 @@ One Go binary per machine. It tells an orchestrating agent what the machine **is
 
 Sixteen MCP tools, all shipped · Claude Code, Codex or any MCP client calls; Codex or Claude Code executes · one line to install, a service manager keeps it up, it upgrades itself from a signed release · 839 tests, run on all three OSes in CI.
 
-Quick links: [The problem](#the-problem) · [Install](#install) · [Two machines in ten commands](#two-machines-in-ten-commands) · [Verbs](#verbs) · [Tools](#tools) · [Security](#security) · [Why not X](#why-not-x) · [Contracts](#contracts) · [Publishing a release](#publishing-a-release) · [Roadmap](#roadmap) · [DESIGN.md](DESIGN.md) · [PROTOCOL.md](PROTOCOL.md) · [ARCHITECTURE.md](ARCHITECTURE.md) · [THREAT_MODEL.md](THREAT_MODEL.md)
+Quick links: [The problem](#the-problem) · [Who it is for](#who-it-is-for) · [Install](#install) · [Two machines in ten commands](#two-machines-in-ten-commands) · [Verbs](#verbs) · [Tools](#tools) · [Security](#security) · [Why not X](#why-not-x) · [Contracts](#contracts) · [Publishing a release](#publishing-a-release) · [Roadmap](#roadmap) · [DESIGN.md](DESIGN.md) · [PROTOCOL.md](PROTOCOL.md) · [ARCHITECTURE.md](ARCHITECTURE.md) · [THREAT_MODEL.md](THREAT_MODEL.md)
 
 Pre-release. Everything below is in the binary at `HEAD`; the roadmap lists what is not.
 
@@ -66,6 +66,13 @@ flowchart LR
 | A vendor relay, or one overlay as a prerequisite | Any IP network that reaches the machine. Identity from the network when it carries one (Tailscale peer identity, mTLS), otherwise a one-time pairing whose token arrives sealed. No relay |
 | Install, login and upgrades by hand on each machine | One line to install; `doctor` names what is missing and `setup` installs the vendor's agent with approval; a minisign-signed self-update hands the running job across the restart; `upgrade --rollback` undoes it |
 
+## Who it is for
+
+- A laptop with Claude Code or Codex, and a GPU box or a build machine it should use without being handed a shell on it.
+- A Mac and a Windows machine: the .NET SDK, the tests and the Codex login live on the Windows box, and the work is handed to that Codex.
+- A homelab or an office fleet on one network, a LAN, WireGuard, Tailscale or a VPC subnet, where each machine's owner decides what a remote caller may run there.
+- An orchestrator from one vendor and an agent from another on the target: Claude Code driving Codex, or the other way round.
+
 ## Install
 
 Binaries for linux, darwin and windows, amd64 and arm64, are on the [releases page](https://github.com/EdwardShen125/reeve/releases) with checksums, a signed `manifest.json`, and a `reeve` that upgrades itself from them. macOS and Linux, one line:
@@ -80,29 +87,58 @@ Windows, PowerShell 5.1 or newer:
 powershell -NoProfile -ExecutionPolicy Bypass -Command "iex (iwr -UseBasicParsing https://github.com/EdwardShen125/reeve/releases/latest/download/install.ps1).Content"
 ```
 
-The script verifies the manifest's minisign signature against the release key pinned in it when `minisign` is installed (otherwise it checks the archive's sha256 against the manifest and says so), installs the one binary to `~/.reeve/bin` (`%LOCALAPPDATA%\reeve\bin` on Windows), prints the `PATH` line when the directory is not on `PATH`, and the next steps: `reeve doctor`, `reeve service install`, `reeve setup`. `REEVE_VERSION=v0.9.1` installs a version instead of the latest; `REEVE_INSTALL_DIR` chooses the directory. Homebrew and Scoop: `brew install --cask EdwardShen125/homebrew-tap/reeve`; `scoop bucket add reeve https://github.com/EdwardShen125/scoop-bucket && scoop install reeve`.
+The script verifies the manifest's minisign signature against the release key pinned in it when `minisign` is installed (otherwise it checks the archive's sha256 against the manifest and says so), installs the one binary to `~/.reeve/bin` (`%LOCALAPPDATA%\reeve\bin` on Windows), prints the `PATH` line when the directory is not on `PATH`, and the next steps: `reeve doctor`, `reeve service install`, `reeve setup`. `REEVE_VERSION=v0.9.1` installs a version instead of the latest; `REEVE_INSTALL_DIR` chooses the directory. Homebrew, or Scoop on Windows:
 
-Or from source:
+```sh
+brew install --cask EdwardShen125/homebrew-tap/reeve
+```
+
+```powershell
+scoop bucket add reeve https://github.com/EdwardShen125/scoop-bucket; scoop install reeve
+```
+
+Or from source (the build carries no release key, so `reeve upgrade` refuses from it; the releases carry the key):
 
 ```sh
 go install github.com/EdwardShen125/reeve/cmd/reeve@latest
 ```
 
+What runs where:
+
+| | macOS | Linux | Windows |
+|---|---|---|---|
+| Binaries | amd64, arm64 | amd64, arm64 | amd64, arm64 |
+| Secrets | the login keychain | the Secret Service (`secret-tool`), else sealed files | Credential Manager |
+| As a service | a LaunchAgent | a systemd user unit | a logon task |
+| Identity | Tailscale peer identity, mTLS, or pairing | the same | the same |
+| Run for real | install, upgrade, rollback, a delegate job | install, tests in CI and a container | the install script and the service tests (schtasks through stubs) in CI; the upgrade handoff has not run on a real machine yet |
+
+Agents: Codex (`codex-cli` 0.144.6: a real delegate job ran) and Claude Code (2.1.296: detected, its login state read, a delegate job ending `auth_required` on a real machine; the turn protocol against the vendor's documented shape).
+
 Five minutes, one machine:
 
 ```sh
+mkdir -p ~/reeve/config
+cat > ~/reeve/config/reeve.yaml <<'EOF'
+policy:
+  repos:
+    allow: [home://src]                 # the roots an exec may run in
+  commands:
+    allow: ["go test*", "go version"]  # pre-approved; anything else asks you
+EOF
+
 reeve probe                    # this machine's signed card, as JSON
 reeve serve &                  # the daemon: 127.0.0.1:4747 on the network, ~/reeve/run/control.sock for the owner
                                # (reeve service install has launchd or systemd keep it running instead)
 reeve hello                    # reeve.hello over the control endpoint: you are the owner there
 reeve list                     # the fleet this daemon sees
 reeve doctor                   # what is wrong here, each finding with the exact fix; a newer release when there is one
-reeve policy explain --cmd "go test ./..." --cwd home://src   # what the policy would do, before anything runs
-reeve exec --cwd home://src -- 'go test ./...'   # through the gates; asks when the policy says so
+reeve policy explain --cmd "go test ./..." --cwd home://src   # allowed, needs approval, or refused: before anything runs
+reeve exec --cwd home://src -- 'go test ./...'   # pre-approved, so it runs; a command outside commands.allow asks here
 reeve jobs                     # on record; `reeve job <id> --events` for the story
 ```
 
-The shipped policy denies every exec plan: `doctor` names the first thing to allow.
+`home://src` is a directory under your home; name one you have. Without those two lines every exec plan is refused as `repos.allow`, and `doctor` says so; `reeve policy explain` shows a verdict before anything runs, and every key is in [PROTOCOL.md](PROTOCOL.md).
 
 ## What it looks like
 
@@ -352,20 +388,13 @@ The release key is a minisign key the owner keeps offline; its key line is pinne
 RWRGFipeO5jWuG3AsCaGSp1t21grrUJHKW+l1REz1lUcufcItYaI19ys
 ```
 
-A release is one command on a tag, with the private key at `~/.minisign/reeve-release.key` and a GitHub login (`GITHUB_TOKEN`, or `gh auth token`); `REEVE_RELEASE_KEY`, `MINISIG_KEY` and `RELEASE_NOTES` (a notes file; GitHub's notes otherwise) override the defaults:
-
-```sh
-git tag -a vX.Y.Z -m 'reeve X.Y.Z' && git push origin vX.Y.Z
-make release RELEASE_NOTES=notes.md
-```
-
-It refuses off a tag, on a dirty tree, without the key or without a login. `goreleaser release --clean` builds the six targets, the archives and `checksums.txt`, and pushes the Homebrew cask and the Scoop manifest; `reeve release-manifest --dir dist` writes `dist/manifest.json` over the archives; `minisign -S` signs it; `gh release create` publishes the archives with `checksums.txt`, `manifest.json`, its signature, `install.sh` and `install.ps1`. What anyone can check:
+A release is `make release` on a tag with the private key at `~/.minisign/reeve-release.key`: six targets, checksums, `manifest.json` over the archives and its minisign signature, `install.sh` and `install.ps1`, and the Homebrew cask and the Scoop manifest pushed to their repositories; [ARCHITECTURE.md](ARCHITECTURE.md) has the steps and what each refuses. What anyone can check:
 
 ```
 minisign -Vm manifest.json -P <the key line>
 ```
 
-The private key never enters the repository or the binary. An archive holds the binary alone; `upgrade` refuses one with anything else beside it. `make release-snapshot` is the build and an unsigned manifest, nothing published, for testing the install scripts.
+The private key never enters the repository or the binary. An archive holds the binary alone; `upgrade` refuses one with anything else beside it.
 
 ## Contracts
 
