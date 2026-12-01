@@ -1,13 +1,13 @@
-// Package fleet keeps the cards of the nodes this daemon can reach through the
-// static list (PROTOCOL section 10, depth 1). mDNS and overlay peers feed the
-// same cache when they land. A peer that cannot be reached keeps its last
-// card, which goes stale by its own clock; nothing is ever dropped for being
-// quiet.
+// Package fleet keeps the cards of the nodes this daemon can reach: the
+// static list and the nodes mDNS shows (PROTOCOL section 10, depth 1). A
+// peer that cannot be reached keeps its last card, which goes stale by its
+// own clock; nothing is ever dropped for being quiet.
 package fleet
 
 import (
 	"context"
 	"crypto/ed25519"
+	"crypto/tls"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -22,6 +22,7 @@ import (
 	"time"
 
 	"github.com/EdwardShen125/reeve/internal/card"
+	"github.com/EdwardShen125/reeve/internal/identity"
 	"github.com/EdwardShen125/reeve/internal/wire"
 )
 
@@ -60,6 +61,19 @@ type Fleet struct {
 	opt     Options
 	mu      sync.RWMutex
 	entries map[string]entry
+	// discovered are the mDNS peers: address to the node id the record
+	// pinned it to. Discovered peers refresh with the rest, but one that
+	// fails is retried on the slow cadence and never counts as the fleet
+	// failing: a laptop that left the LAN is not a misconfiguration.
+	discovered map[string]string
+	// discoveredFailing names the discovered peers already warned about,
+	// so a peer that stays away is logged once.
+	discoveredFailing map[string]bool
+	// clients are the pinned HTTP clients by node id.
+	clients map[string]*http.Client
+	// kick asks Run for a refresh now: a peer that just appeared is
+	// fetched at once, not on the next tick.
+	kick chan struct{}
 }
 
 type entry struct {
@@ -81,7 +95,88 @@ func New(opt Options) *Fleet {
 	if opt.Keys == nil {
 		opt.Keys = func(string) (ed25519.PublicKey, bool) { return nil, false }
 	}
-	return &Fleet{opt: opt, entries: map[string]entry{}}
+	return &Fleet{
+		opt:               opt,
+		entries:           map[string]entry{},
+		discovered:        map[string]string{},
+		discoveredFailing: map[string]bool{},
+		clients:           map[string]*http.Client{},
+		kick:              make(chan struct{}, 1),
+	}
+}
+
+// Add registers a peer found on the network (mDNS), under its address and
+// pinned to the node id its record carried: the card is fetched over TLS
+// against that id and cached only when it names the same node. Reports
+// whether the address was new. Adding the same peer again is a no-op.
+func (f *Fleet) Add(peer, nodeID string) bool {
+	if !nodeIDRe.MatchString(nodeID) {
+		return false
+	}
+	addr := BaseURL(peer)
+	f.mu.Lock()
+	_, known := f.discovered[addr]
+	if !known {
+		f.discovered[addr] = nodeID
+	}
+	f.mu.Unlock()
+	if known {
+		return false
+	}
+	select {
+	case f.kick <- struct{}{}:
+	default:
+	}
+	return true
+}
+
+// Peers lists every configured and discovered address, sorted.
+func (f *Fleet) Peers() []string {
+	f.mu.RLock()
+	defer f.mu.RUnlock()
+	out := slices.Clone(f.opt.Peers)
+	for addr := range f.discovered {
+		out = append(out, addr)
+	}
+	for i, p := range out {
+		out[i] = BaseURL(p)
+	}
+	slices.Sort(out)
+	return slices.Compact(out)
+}
+
+// Addr is the address a target (name or node id) was cached under, so a
+// pair request can name a node it found through discovery instead of a URL.
+func (f *Fleet) Addr(target string) (string, bool) {
+	f.mu.RLock()
+	defer f.mu.RUnlock()
+	for _, addr := range slices.Sorted(maps.Keys(f.entries)) {
+		e := f.entries[addr]
+		if e.card.Name == target || e.card.NodeID == target {
+			return addr, true
+		}
+	}
+	return "", false
+}
+
+// pinnedClient fetches from a node whose id is known: standard verification
+// is off because the leaf is self-signed, and VerifyConnection is the check
+// (identity.VerifyPeer, pinned to the id).
+func (f *Fleet) pinnedClient(nodeID string) *http.Client {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if c, ok := f.clients[nodeID]; ok {
+		return c
+	}
+	c := &http.Client{
+		Timeout: FetchTimeout,
+		Transport: &http.Transport{
+			TLSClientConfig: &tls.Config{MinVersion: tls.VersionTLS12, InsecureSkipVerify: true, // #nosec G402 -- VerifyConnection is the verification
+				VerifyConnection: identity.VerifyPeer(nodeID)},
+		},
+	}
+	f.clients[nodeID] = c
+	return c
 }
 
 // BaseURL turns a static-list entry into a URL base.
@@ -93,9 +188,13 @@ func BaseURL(peer string) string {
 	return peer
 }
 
-// Refresh fetches every peer's card in parallel. Failures are joined, in
-// address order so the log reads the same whichever fetch finished first,
-// and returned; the cache keeps whatever it had.
+// Refresh fetches every peer's card in parallel: the static list with the
+// configured client, the discovered peers with clients pinned to the node id
+// their record carried. Static failures are joined, in address order so the
+// log reads the same whichever fetch finished first, and returned, which is
+// what puts Run on the fast retry; the cache keeps whatever it had. A
+// discovered peer that fails is logged (once per outage) and not returned:
+// it is retried on the next slow tick, and its last card goes stale.
 func (f *Fleet) Refresh(ctx context.Context) error {
 	type failure struct {
 		addr, peer string
@@ -106,6 +205,9 @@ func (f *Fleet) Refresh(ctx context.Context) error {
 		mu       sync.Mutex
 		failures []failure
 	)
+	f.mu.RLock()
+	discovered := maps.Clone(f.discovered)
+	f.mu.RUnlock()
 	for _, peer := range f.opt.Peers {
 		wg.Add(1)
 		go func(peer string) {
@@ -121,6 +223,15 @@ func (f *Fleet) Refresh(ctx context.Context) error {
 			}
 		}(peer)
 	}
+	for addr, pin := range discovered {
+		wg.Add(1)
+		go func(addr, pin string) {
+			defer wg.Done()
+			if err := f.refreshDiscovered(ctx, addr, pin); err != nil {
+				f.noteDiscoveredFailure(addr, err)
+			}
+		}(addr, pin)
+	}
 	wg.Wait()
 	slices.SortFunc(failures, func(a, b failure) int { return strings.Compare(a.addr, b.addr) })
 	errs := make([]error, len(failures))
@@ -130,9 +241,53 @@ func (f *Fleet) Refresh(ctx context.Context) error {
 	return errors.Join(errs...)
 }
 
+// refreshDiscovered fetches a discovered peer's card with the client pinned
+// to its node id and caches it only when the card names that node: the
+// record, the TLS leaf and the card must agree, so an mDNS record pointing
+// at another machine is refused here.
+func (f *Fleet) refreshDiscovered(ctx context.Context, addr, pin string) error {
+	c, err := f.fetchWith(ctx, f.pinnedClient(pin), addr)
+	if err != nil {
+		return err
+	}
+	if c.NodeID != pin {
+		return fmt.Errorf("card names %s, the record said %s", c.NodeID, pin)
+	}
+	accepted, err := f.accept(c)
+	if err != nil {
+		return err
+	}
+	f.mu.Lock()
+	recovered := f.discoveredFailing[addr]
+	delete(f.discoveredFailing, addr)
+	f.mu.Unlock()
+	if recovered {
+		f.opt.Log.Info("fleet: a discovered peer answers again", "peer", addr)
+	}
+	return f.put(addr, accepted, f.opt.Now())
+}
+
+// noteDiscoveredFailure warns once per outage and logs at debug while it
+// lasts; recovered clears it.
+func (f *Fleet) noteDiscoveredFailure(addr string, err error) {
+	f.mu.Lock()
+	known := f.discoveredFailing[addr]
+	f.discoveredFailing[addr] = true
+	f.mu.Unlock()
+	if !known {
+		f.opt.Log.Warn("fleet: a discovered peer is not answering; keeping its last card", "peer", addr, "err", err.Error())
+		return
+	}
+	f.opt.Log.Debug("fleet: a discovered peer is still not answering", "peer", addr, "err", err.Error())
+}
+
 // fetch gets a peer's card. Only transport and decoding errors happen here;
 // whether the card may be cached is Put's decision.
 func (f *Fleet) fetch(ctx context.Context, peer string) (wire.Card, error) {
+	return f.fetchWith(ctx, f.opt.Client, peer)
+}
+
+func (f *Fleet) fetchWith(ctx context.Context, client *http.Client, peer string) (wire.Card, error) {
 	ctx, cancel := context.WithTimeout(ctx, FetchTimeout)
 	defer cancel()
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, BaseURL(peer)+"/v1/card", nil)
@@ -140,7 +295,7 @@ func (f *Fleet) fetch(ctx context.Context, peer string) (wire.Card, error) {
 		return wire.Card{}, err
 	}
 	req.Header.Set("Reeve-Protocol-Version", wire.ProtocolVersion)
-	resp, err := f.opt.Client.Do(req)
+	resp, err := client.Do(req)
 	if err != nil {
 		return wire.Card{}, err
 	}
@@ -166,6 +321,11 @@ func (f *Fleet) Put(peer string, c wire.Card, at time.Time) error {
 	if err != nil {
 		return err
 	}
+	return f.put(peer, accepted, at)
+}
+
+// put stores an accepted card under the peer's address.
+func (f *Fleet) put(peer string, accepted wire.Card, at time.Time) error {
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	f.entries[BaseURL(peer)] = entry{card: accepted, fetchedAt: at}
@@ -332,6 +492,14 @@ func (f *Fleet) Run(ctx context.Context, interval time.Duration) {
 		select {
 		case <-ctx.Done():
 			return
+		case <-f.kick:
+			if !t.Stop() {
+				// A tick was already due: drain it, the kick refresh covers it.
+				select {
+				case <-t.C:
+				default:
+				}
+			}
 		case <-t.C:
 		}
 		err := f.Refresh(ctx)

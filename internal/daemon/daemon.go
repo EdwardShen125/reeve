@@ -571,6 +571,9 @@ func (s *Server) handleRPC(w http.ResponseWriter, r *http.Request) {
 		// in one of them.
 		if isSecretMethod(req.Method) {
 			result, rpcErr = s.handleSecretMethod(principal, req, r.Header)
+		} else if req.Method == "reeve.fleet.resolve" {
+			// The owner's lookup of a target's address (pair --to by name).
+			result, rpcErr = s.handleResolve(principal, req)
 		} else if s.opt.Home != "" && slices.Contains(transferMethods, req.Method) {
 			result, rpcErr = s.handleTransferMethod(req, principal)
 		} else if isProfileMethod(req.Method) {

@@ -252,11 +252,12 @@ type Secrets struct {
 	Backend string `yaml:"backend"`
 }
 
-// Discovery lists where to find other nodes.
+// Discovery lists where to find other nodes: the static list, and mDNS
+// (default on), by which a daemon listening for other machines advertises
+// itself and every daemon finds the others on a LAN (PROTOCOL section 10).
 type Discovery struct {
-	Static         []string `yaml:"static"`
-	MDNS           bool     `yaml:"mdns"`
-	TailscalePeers bool     `yaml:"tailscale-peers"`
+	Static []string `yaml:"static"`
+	MDNS   bool     `yaml:"mdns"`
 }
 
 // Owner lists principals that are the owner.

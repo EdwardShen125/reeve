@@ -12,7 +12,7 @@ One Go binary per machine. It tells an orchestrating agent what the machine **is
 
 **16** MCP tools, all shipped · **839** tests, run on **3** OSes in CI · **1** Go binary, no cgo · installs in one line, upgrades itself from a signed release
 
-Quick links: [The problem](#the-problem) · [Who&nbsp;it&nbsp;is&nbsp;for](#who-it-is-for) · [Install](#install) · [Two&nbsp;machines&nbsp;in&nbsp;ten&nbsp;commands](#two-machines-in-ten-commands) · [Verbs](#verbs) · [Tools](#tools) · [Security](#security) · [Why&nbsp;not&nbsp;X](#why-not-x) · [Contracts](#contracts) · [Roadmap](#roadmap)  
+Quick links: [The problem](#the-problem) · [Who&nbsp;it&nbsp;is&nbsp;for](#who-it-is-for) · [Install](#install) · [Two&nbsp;machines&nbsp;in&nbsp;eleven&nbsp;commands](#two-machines-in-eleven-commands) · [Verbs](#verbs) · [Tools](#tools) · [Security](#security) · [Why&nbsp;not&nbsp;X](#why-not-x) · [Contracts](#contracts) · [Roadmap](#roadmap)  
 Docs: [CONTRIBUTING.md](CONTRIBUTING.md) · [DESIGN.md](DESIGN.md) · [PROTOCOL.md](PROTOCOL.md) · [ARCHITECTURE.md](ARCHITECTURE.md) · [THREAT_MODEL.md](THREAT_MODEL.md) · [Publishing&nbsp;a&nbsp;release](#publishing-a-release)
 
 Pre-release. Everything below is in the binary at `HEAD`; the roadmap lists what is not.
@@ -213,7 +213,7 @@ sequenceDiagram
     D-->>O: job completed,<br/>artifacts as resources
 ```
 
-## Two machines in ten commands
+## Two machines in eleven commands
 
 A target at `192.168.1.20` that will run the work, and the machine where Claude Code or Codex runs. `--home` names the data root (`$REEVE_HOME`, else `~/reeve`).
 
@@ -235,8 +235,11 @@ On the caller:
 ```sh
 # the proxy and the one-shot verbs reach this daemon over its control socket
 reeve serve --home ~/reeve &
-reeve pair request --to https://192.168.1.20:4747 --surface exec,delegate,transfer --home ~/reeve
+reeve list --home ~/reeve                   # the target is already here: it announced itself (mDNS)
+reeve pair request --to mac-studio --surface exec,delegate,transfer --home ~/reeve
 ```
+
+Nothing was configured on the caller. The target advertised `<name>._reeve._tcp` the moment it listened on a non-loopback address, with its node id in the TXT record; the caller's daemon took the address from the record, fetched the card over TLS pinned to that node id, and `--to` takes the name. `--to https://192.168.1.20:4747` still works, `discovery.static` lists peers on a network without multicast (mDNS is UDP 5353; guest and corporate networks often block it), and `discovery.mdns: false` turns it off. Discovery only names a node: what a stranger sees of it is name and availability, and pairing is still the owner's decision on the target.
 
 `pair request` prints the pairing id, the node id the target presented over its self-signed certificate (compare it with `reeve hello` on that machine before approving), the exact approve command, and then waits; once approved it prints `paired with <name> (<nodeId>)` and stores the credential in `~/reeve/identity/pairings.json`: the token arrived sealed to the caller's X25519 key, never in the clear. Back on the caller:
 
@@ -465,12 +468,11 @@ What users may rely on, in every version:
 
 ## Roadmap
 
-Landed: cards, placement, exec and delegate with approval routing, manifest-first transfer, pairing with signed requests, TLS listeners, profiles and secrets in the OS keychain, doctor, setup and the device login, the signed self-update with its handoff and rollback, leases, and the daemon as a launchd, systemd or logon-task service; every `reeve.*` method of [PROTOCOL.md](PROTOCOL.md) section 7 is served, with a test per gate.
+Landed: cards, placement, exec and delegate with approval routing, manifest-first transfer, pairing with signed requests, TLS listeners, discovery over mDNS, profiles and secrets in the OS keychain, doctor, setup and the device login, the signed self-update with its handoff and rollback, leases, and the daemon as a launchd, systemd or logon-task service; every `reeve.*` method of [PROTOCOL.md](PROTOCOL.md) section 7 is served, with a test per gate.
 
 Open:
 
-- Static peers over https, pinned to the node id. Today `discovery.static` pulls cards over plain `http://`, so a TLS-only listener is in `list` and `place` only through a trusted plaintext network; a paired node is reached by name regardless.
-- Fleet discovery beyond the static list (mDNS, Tailscale peers).
+- Static peers over https, pinned to the node id. Today `discovery.static` pulls cards over plain `http://`, so a TLS-only listener is in `list` and `place` through mDNS or a trusted plaintext network; a paired node is reached by name regardless.
 - The upgrade handoff on a real Windows machine: CI compiles and tests the files there, and the restart has run on macOS and Linux.
 
 ## License

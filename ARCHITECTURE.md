@@ -107,7 +107,7 @@ internal/exec/        process runner, no shell (proc_unix.go: process group; pro
 internal/agents/      the adapter boundary: Adapter, Session, Sink, Run, TurnError, Registry; codex/ (app-server stdio client over the pinned schema, `Detect` from `codex --version` and `login status`, a stub-replayed fixture per test), claude/ (stream-json, bridge), acp/ (stdio); profile/ (runtime-override compiler: Codex `--config`, Claude environment); event normalization
 internal/transfer/    the target's store: manifests (hashed, refused whole for a sensitive path or a limit), confirming/receiving/committed/finalized, content-addressed chunks, verification and landing, signed pull URLs (file, chunk, bundle.tar), the sweep
 internal/transferclient/  the proxy's transfer half: the walk into a manifest (.gitignore, .reeveignore, ignore globs, the secret deny list as excluded; symlinks refused), the upload of the missing chunks, the pull through signed URLs verified before they land
-internal/discovery/   static list, mDNS, Tailscale peer enumeration
+internal/discover/     mDNS (RFC 6762/6763, `github.com/grandcat/zeroconf`): the `_reeve._tcp` advertisement a non-loopback listener sends (TXT node id, proto, name, ver) and the browse that feeds the fleet cache, each peer pinned to the TXT node id
 internal/setup/        install recipes per platform and agent (vendor official installers only); doctor findings
 internal/secret/       provider keys and pairing tokens by name: macOS security, Windows DPAPI, Linux Secret Service, 0600 file fallback
 internal/upgrade/      release manifest (minisign verify, strict parse), asset fetch (caps, sha256), extraction (one entry), version check, swap and rollback; upgradetest/ signs a release under a throwaway key for the daemon tests
@@ -268,9 +268,8 @@ owner:
   nodes: []                       # node ids (ed19: plus 16 hex) that are owners of this machine whatever the pairing approval said
   logins: []                      # Tailscale logins that are owners; read live, never written
 discovery:
-  static: [mac-studio:4747]
-  mdns: true
-  tailscale-peers: true
+  static: [mac-studio:4747]       # peers on a network without multicast: host:port or a URL base
+  mdns: true                      # advertise `_reeve._tcp` when listening beyond loopback, and browse for the others
 policy:
   presence: refuse                # refuse | throttle | ignore
   approvalWindowSec: 600

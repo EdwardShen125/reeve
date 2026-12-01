@@ -92,6 +92,10 @@ func newPairRequestCmd() *cobra.Command {
 			if err != nil {
 				return err
 			}
+			to, pinned, err = resolveTo(cmd, home, to, pinned)
+			if err != nil {
+				return err
+			}
 			keys, err := loadPairKeys(root)
 			if err != nil {
 				return err
@@ -132,7 +136,7 @@ func newPairRequestCmd() *cobra.Command {
 		},
 	}
 	f := cmd.Flags()
-	f.StringVar(&to, "to", "", "the target's http(s) URL")
+	f.StringVar(&to, "to", "", "the target's http(s) URL, or the name or node id of a node this daemon found (reeve list)")
 	f.StringSliceVar(&surfaces, "surface", []string{"exec"}, "surfaces to ask for (exec, delegate, transfer)")
 	f.StringVar(&home, "home", "", "data root for the node key and the credential (default $REEVE_HOME or ~/reeve)")
 	f.StringVar(&name, "name", "", "what the target's owner sees as this machine's name (clientInfo.name)")
@@ -140,6 +144,42 @@ func newPairRequestCmd() *cobra.Command {
 	f.StringVar(&pinned, "pinned-node", "", "for an https target: the node id (ed19:...) its certificate must derive; without it the server is met for the first time and its node id is printed to compare")
 	_ = cmd.MarkFlagRequired("to")
 	return cmd
+}
+
+// resolveTo turns a --to that is not a URL (a node's name or node id) into
+// the address the daemon here cached it under (reeve.fleet.resolve, over the
+// control endpoint), and pins an https target to the node id the card
+// carried: a record the daemon fetched over TLS pinned to that id, so the
+// pairing client meets the same node. A URL passes through untouched.
+func resolveTo(cmd *cobra.Command, home, to, pinned string) (string, string, error) {
+	if strings.Contains(to, "://") {
+		return to, pinned, nil
+	}
+	c, root, err := clientFor("", home)
+	if err != nil {
+		return "", "", explain(err, root)
+	}
+	var r struct {
+		Addr   string `json:"addr"`
+		NodeID string `json:"nodeId"`
+		Name   string `json:"name"`
+		Stale  bool   `json:"stale"`
+	}
+	if err := c.Call(cmd.Context(), "reeve.fleet.resolve", map[string]any{"target": to}, &r); err != nil {
+		var we *wire.Error
+		if errors.As(err, &we) && we.Data != nil && we.Data.Reason == "not_found" {
+			return "", "", fmt.Errorf("--to %q is not a URL, and the daemon here knows no node by that name; `reeve list` shows the nodes it found", to)
+		}
+		return "", "", explain(err, root)
+	}
+	if r.Stale {
+		fmt.Fprintf(cmd.ErrOrStderr(), "note: %s was last seen a while ago (stale); the request may not be answered\n", r.Name)
+	}
+	if pinned == "" && strings.HasPrefix(r.Addr, "https://") {
+		pinned = r.NodeID
+	}
+	fmt.Fprintf(cmd.ErrOrStderr(), "--to %s: %s at %s\n", to, r.Name, r.Addr)
+	return r.Addr, pinned, nil
 }
 
 // pairClient is the client for a pair request or poll: signed with the
@@ -270,6 +310,10 @@ func newPairPollCmd() *cobra.Command {
 			if err != nil {
 				return err
 			}
+			to, pinned, err = resolveTo(cmd, home, to, pinned)
+			if err != nil {
+				return err
+			}
 			keys, err := loadPairKeys(root)
 			if err != nil {
 				return err
@@ -294,7 +338,7 @@ func newPairPollCmd() *cobra.Command {
 		},
 	}
 	f := cmd.Flags()
-	f.StringVar(&to, "to", "", "the target's http(s) URL")
+	f.StringVar(&to, "to", "", "the target's http(s) URL, or the name or node id of a node this daemon found (reeve list)")
 	f.StringVar(&pairingID, "pairing", "", "the pairing id `reeve pair request` printed")
 	f.StringVar(&home, "home", "", "data root for the node key and the credential (default $REEVE_HOME or ~/reeve)")
 	f.StringVar(&pinned, "pinned-node", "", "for an https target: the node id (ed19:...) its certificate must derive")

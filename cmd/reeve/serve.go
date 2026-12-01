@@ -197,6 +197,10 @@ func newServeCmd() *cobra.Command {
 			}
 			go func() { _ = s.Run(cmd.Context()) }()
 			go peers.Run(cmd.Context(), daemon.DefaultRefreshInterval)
+			// Discovery on the network (PROTOCOL section 10): this
+			// listener is advertised when other machines can reach it,
+			// and the others are browsed for either way.
+			mdnsRun(cmd.Context(), cfg, cfg.Listen, identity.NodeID(key.Public()), peers, log, mdnsResolver)
 			if handed {
 				// The self-check once the endpoints are up: hello over
 				// this daemon's own control socket must answer the version

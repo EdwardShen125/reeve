@@ -85,7 +85,7 @@ Priorities: P0 for the first runnable slice, P1 for the differentiating slice, P
 - `probe` produces: os/arch/shell; CPU, memory, GPU; toolchains with versions (dotnet, node, go, docker, ...); installed agent runtimes with version and auth/quota state; load; human presence (HID idle, locked, foreground heavy job); network link hint (direct, relayed or slow, unknown).
 - The owner reviews and signs; the card is versioned. Probes refresh on a TTL. A card is never a static document.
 - Served over HTTP on the network. TLS is optional when the overlay already encrypts; on a network marked untrusted, the daemon serves only TLS with built-in self-signed certificates.
-- Discovery: a static list, mDNS (`_reeve._tcp`), or overlay peer enumeration (Tailscale). Cards merge into a fleet view.
+- Discovery: a static list or mDNS (`_reeve._tcp`; no overlay's API is a dependency). Cards merge into a fleet view.
 - Fields are machine-readable and filterable. A namespaced `capabilities[]` (`dev.reeve/cap/...`) is the general fact list; `toolchains` and `agents` are projections of it for the common coding case. The card embeds in an A2A Agent Card extension or an OASF record (field mapping in PROTOCOL.md section 13).
 
 ### FR2 Placement (P1)
@@ -258,7 +258,7 @@ Seams (each pluggable interface and what a second driver changes):
 |---|---|---|
 | Network identity | Tailscale: `tailscale whois` on the peer address | mTLS: the principal extractor reads the client certificate; nothing above it moves |
 | Pairing | reeve-issued ed25519 keys approved on the device | an external identity (SSH certificates, an IdP) replaces issuance; the approval flow stays |
-| Discovery | static list in config | mDNS or overlay peer enumeration changes how hosts are found; cards and placement do not move |
+| Discovery | static list in config | mDNS changes how hosts are found; cards and placement do not move |
 | Transport | JSON-RPC 2.0 over HTTP (plain or TLS), SSE for the event stream, binary chunk endpoints; [PROTOCOL.md](PROTOCOL.md) is normative | WebSocket or QUIC changes framing only |
 | MCP face | standard MCP on the same endpoint; tasks extension and MRTR for approvals, `approve` tool as the fallback | a client without MRTR or tasks uses the fallback paths only |
 | AgentAdapter | Codex via app server over stdio JSONL, events normalized | a Claude adapter (CLI `stream-json` plus `--permission-prompt-tool`, or ACP) adds resume and approval semantics; a third agent adds only the adapter |

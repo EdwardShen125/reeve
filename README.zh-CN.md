@@ -14,7 +14,7 @@ Reeve 是一个 MCP server：让 Claude Code、Codex 或任何 MCP client 在你
 
 **16** 个 MCP 工具，全部已发布 · **839** 个测试，CI 跑在 **3** 种 OS 上 · **1** 个 Go 二进制，无 cgo · 一行安装，从签名 release 自升级
 
-快速导航：[问题所在](#问题所在) · [适合谁](#适合谁) · [安装](#安装) · [十条命令连起两台机器](#十条命令连起两台机器) · [命令](#命令) · [工具](#工具) · [安全](#安全) · [为什么不是&nbsp;X](#为什么不是-x) · [契约](#契约) · [路线图](#路线图)  
+快速导航：[问题所在](#问题所在) · [适合谁](#适合谁) · [安装](#安装) · [十一条命令连起两台机器](#十一条命令连起两台机器) · [命令](#命令) · [工具](#工具) · [安全](#安全) · [为什么不是&nbsp;X](#为什么不是-x) · [契约](#契约) · [路线图](#路线图)  
 文档：[CONTRIBUTING.md](CONTRIBUTING.md) · [DESIGN.md](DESIGN.md) · [PROTOCOL.md](PROTOCOL.md) · [ARCHITECTURE.md](ARCHITECTURE.md) · [THREAT_MODEL.md](THREAT_MODEL.md) · [发布一个版本](#发布一个版本)
 
 Pre-release。下面写的每一样都在 `HEAD` 的二进制里；还没有的在路线图里。
@@ -215,7 +215,7 @@ sequenceDiagram
     D-->>O: 作业完成，<br/>产物作为 resources
 ```
 
-## 十条命令连起两台机器
+## 十一条命令连起两台机器
 
 一台 `192.168.1.20` 上的目标机负责干活，另一台是 Claude Code 或 Codex 所在的机器。`--home` 指定数据根（`$REEVE_HOME`，否则 `~/reeve`）。
 
@@ -233,8 +233,11 @@ reeve pending approve p-1a2b3c4d5e6 --surface exec,delegate,transfer --home ~/re
 
 ```sh
 reeve serve --home ~/reeve &                             # 代理和一次性命令通过控制 socket 找到这个守护进程
-reeve pair request --to https://192.168.1.20:4747 --surface exec,delegate,transfer --home ~/reeve
+reeve list --home ~/reeve                                # 目标机已经在这里了：它自己宣告了自己（mDNS）
+reeve pair request --to mac-studio --surface exec,delegate,transfer --home ~/reeve
 ```
+
+调用方什么都没配。目标机一开始监听非 loopback 地址就宣告了 `<name>._reeve._tcp`，TXT 记录里带着它的节点 id；调用方的守护进程从记录里取地址、用钉到那个节点 id 的 TLS 拉卡片，`--to` 直接写名字。`--to https://192.168.1.20:4747` 照旧可用；没有组播的网络上用 `discovery.static` 列出对等节点（mDNS 是 UDP 5353，访客网络和公司网常常屏蔽它）；`discovery.mdns: false` 关掉。发现只是叫出名字：陌生人对它看得到的只有名字和在线与否，配对仍然是目标机上所有者的决定。
 
 `pair request` 打印配对 id、目标机通过自签证书出示的节点 id（批准前拿它和目标机上的 `reeve hello` 对一下）、精确的 approve 命令，然后等待；批准后打印 `paired with <name> (<nodeId>)`，并把凭据存进 `~/reeve/identity/pairings.json`：token 是密封给调用方的 X25519 密钥送达的，从未明文。回到调用方：
 
@@ -460,12 +463,11 @@ minisign -Vm manifest.json -P <the key line>
 
 ## 路线图
 
-已落地：卡片、placement、带审批路由的 exec 和 delegate、manifest 先行的传输、带签名请求的配对、TLS 监听、profile 和系统钥匙串里的秘密、doctor、setup 和设备登录、带交接和回滚的签名自升级、租约，以及作为 launchd、systemd 或登录任务服务的守护进程；[PROTOCOL.md](PROTOCOL.md) 第 7 节的每个 `reeve.*` 方法都已实现，每道门一个测试。
+已落地：卡片、placement、带审批路由的 exec 和 delegate、manifest 先行的传输、带签名请求的配对、TLS 监听、mDNS 发现、profile 和系统钥匙串里的秘密、doctor、setup 和设备登录、带交接和回滚的签名自升级、租约，以及作为 launchd、systemd 或登录任务服务的守护进程；[PROTOCOL.md](PROTOCOL.md) 第 7 节的每个 `reeve.*` 方法都已实现，每道门一个测试。
 
 未完成：
 
-- https 上的静态对等节点，钉到节点 id。今天 `discovery.static` 通过明文 `http://` 拉卡片，所以只在可信明文网络里 TLS-only 监听才进 `list` 和 `place`；配对过的节点按名字总能到达。
-- 静态列表之外的机群发现（mDNS、Tailscale 节点）。
+- https 上的静态对等节点，钉到节点 id。今天 `discovery.static` 通过明文 `http://` 拉卡片，所以 TLS-only 监听要进 `list` 和 `place` 得靠 mDNS 或可信明文网络；配对过的节点按名字总能到达。
 - 真机 Windows 上的升级交接：CI 在那里编译并测试了这些文件，重启在 macOS 和 Linux 上跑过。
 
 ## 许可证

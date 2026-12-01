@@ -59,6 +59,7 @@ means reeve relies on something it does not provide.
 | Replay a request | RFC 9421 signature per request over `@method @target-uri content-digest reeve-protocol-version`; the key id is bound to the paired node key, every nonce is fresh (in-process cache), the clock window is 5 minutes, the digest is checked against the body; a bearer token without a signature never resolves | landed (M2.5) |
 | A retry that runs a mutating call twice (the client's connection died after the server executed) | `Idempotency-Key` REQUIRED on `exec.run`, `delegate`, `approvals.decide` and `transfer.finalize`, scoped to method, principal subject and key, the body hashed as `JCS(params)`: the same key and body replays the stored answer, another body is `idempotency_conflict`; 24 h | landed; residual: a daemon crash between a handler's side effects and the record's completion lets the retry run again |
 | Forge a card | cards are signed; a forged card fails verification against the pinned key | landed (signing), M2 (pinned keys from pairing) |
+| Forge an mDNS record: a known node's name pointing at this device | the discovered peer's TLS leaf is verified against the node id in the TXT record and its card must name that id (`fleet.refreshDiscovered`); a mismatch is refused and logged, nothing cached; the card is cached under the address, never the name; and discovery grants no call, pairing is still the owner's on the target | landed |
 
 ### B. Hostile paired node or stolen token
 
