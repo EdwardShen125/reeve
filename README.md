@@ -4,13 +4,13 @@
 
 Reeve is the MCP server that lets Claude Code, Codex or any MCP client run work on your other machines — a command, or a goal handed to the agent already installed there — with the policy enforced on the machine itself. Any network, no cloud relay.
 
-One Go binary per machine. It tells an orchestrating agent what the machine **is** (a signed, live-probed card), what it **may do** (the owner's policy, enforced on the machine), and runs the work there under the target's own login and approval flow. Any MCP client on the calling side, any vendor's agent on the target, any network that reaches the machine.
+One Go binary per machine. It tells an orchestrating agent what the machine **is** (a signed, live-probed card), what it **may do** (the owner's policy, enforced on the machine), and runs the work there under the target's own login and approval flow.
 
 [![CI](https://github.com/EdwardShen125/reeve/actions/workflows/ci.yml/badge.svg)](https://github.com/EdwardShen125/reeve/actions/workflows/ci.yml) [![Release](https://img.shields.io/github/v/release/EdwardShen125/reeve)](https://github.com/EdwardShen125/reeve/releases) MIT · one Go binary, no cgo · macOS, Linux, Windows
 
 Sixteen MCP tools, all shipped · Claude Code, Codex or any MCP client calls; Codex or Claude Code executes · one line to install, a service manager keeps it up, it upgrades itself from a signed release · 839 tests, run on all three OSes in CI.
 
-Quick links: [The problem](#the-problem) · [Install](#install) · [Two machines in ten commands](#two-machines-in-ten-commands) · [Verbs](#verbs) · [Tools](#tools) · [Security](#security) · [Why not X](#why-not-x) · [Publishing a release](#publishing-a-release) · [Roadmap](#roadmap) · [DESIGN.md](DESIGN.md) · [PROTOCOL.md](PROTOCOL.md) · [ARCHITECTURE.md](ARCHITECTURE.md) · [THREAT_MODEL.md](THREAT_MODEL.md)
+Quick links: [The problem](#the-problem) · [Install](#install) · [Two machines in ten commands](#two-machines-in-ten-commands) · [Verbs](#verbs) · [Tools](#tools) · [Security](#security) · [Why not X](#why-not-x) · [Contracts](#contracts) · [Publishing a release](#publishing-a-release) · [Roadmap](#roadmap) · [DESIGN.md](DESIGN.md) · [PROTOCOL.md](PROTOCOL.md) · [ARCHITECTURE.md](ARCHITECTURE.md) · [THREAT_MODEL.md](THREAT_MODEL.md)
 
 Pre-release. Everything below is in the binary at `HEAD`; the roadmap lists what is not.
 
@@ -80,7 +80,7 @@ Windows, PowerShell 5.1 or newer:
 powershell -NoProfile -ExecutionPolicy Bypass -Command "iex (iwr -UseBasicParsing https://github.com/EdwardShen125/reeve/releases/latest/download/install.ps1).Content"
 ```
 
-The script verifies the manifest's minisign signature against the release key pinned in it when `minisign` is installed (otherwise it checks the archive's sha256 against the manifest and says so), installs the one binary to `~/.reeve/bin` (`%LOCALAPPDATA%\reeve\bin` on Windows), prints the `PATH` line when the directory is not on `PATH`, and the next steps: `reeve doctor`, `reeve service install`, `reeve setup`. `REEVE_VERSION=v0.9.0` installs a version instead of the latest; `REEVE_INSTALL_DIR` chooses the directory. Homebrew and Scoop: `brew install --cask EdwardShen125/homebrew-tap/reeve`; `scoop bucket add reeve https://github.com/EdwardShen125/scoop-bucket && scoop install reeve`.
+The script verifies the manifest's minisign signature against the release key pinned in it when `minisign` is installed (otherwise it checks the archive's sha256 against the manifest and says so), installs the one binary to `~/.reeve/bin` (`%LOCALAPPDATA%\reeve\bin` on Windows), prints the `PATH` line when the directory is not on `PATH`, and the next steps: `reeve doctor`, `reeve service install`, `reeve setup`. `REEVE_VERSION=v0.9.1` installs a version instead of the latest; `REEVE_INSTALL_DIR` chooses the directory. Homebrew and Scoop: `brew install --cask EdwardShen125/homebrew-tap/reeve`; `scoop bucket add reeve https://github.com/EdwardShen125/scoop-bucket && scoop install reeve`.
 
 Or from source:
 
@@ -102,7 +102,7 @@ reeve exec --cwd home://src -- 'go test ./...'   # through the gates; asks when 
 reeve jobs                     # on record; `reeve job <id> --events` for the story
 ```
 
-The shipped policy denies every exec plan: `doctor` names the first thing to allow. `make test race lint` is what CI runs.
+The shipped policy denies every exec plan: `doctor` names the first thing to allow.
 
 ## What it looks like
 
@@ -179,6 +179,7 @@ reeve pair request --to https://192.168.1.20:4747 --surface exec,delegate,transf
 
 ```sh
 reeve hello https://192.168.1.20:4747 --home ~/reeve      # pinned to the paired node id through the stored credential
+reeve list https://192.168.1.20:4747 --home ~/reeve         # the target's fleet view, through the stored credential
 reeve setup --home ~/reeve                                # claude mcp add / codex mcp add, through the vendors' own CLIs
 reeve exec --home ~/reeve --cwd home://src -- 'go version'   # the local path through the gates, as a check
 ```
@@ -231,11 +232,9 @@ Every verb takes `--home` (the data root; `$REEVE_HOME`, else `~/reeve`); the ta
 - **exec.** Run a command on the target; structured result; policy-gated. Build, test, a GPU job. This is the everyday path.
 - **delegate.** Hand a goal to the agent already on the target, headless, under its own login and rules. Its event stream comes back normalized; its permission prompts come back to the human behind the orchestrator. Any vendor's agent, from any vendor's orchestrator.
 - **Files.** Push a repo with its uncommitted changes as a bundle, or a directory as content-addressed chunks; pull a job's artifacts back; or let the target fetch a large file itself. The manifest goes first: files, bytes and secret hits, then the bytes.
-- **Policy.** Enforced by the daemon on the target, not by prompts: allowed repos, commands, directories, durations, egress. Four gates: pairing, command surface, node policy, exec approval. An approval covers exactly the plan that was shown; changed parameters re-ask.
-- **Network.** Any IP network that reaches the machine. When the network carries identity (Tailscale peer identity, mTLS) reeve uses it; when it does not (a plain LAN) it pairs callers and issues revocable per-caller credentials. No cloud relay.
+- **Policy.** Enforced by the daemon on the target, not by prompts: allowed repos, commands, directories, durations, egress, then the question of whether a plan needs a human. [Security](#security) has the gates.
 - **Profiles.** Switch a machine's agent to another model or endpoint from the orchestrator: a named set of runtime overrides applied when the agent starts, verified by one live call, rolled back if it fails. The vendor's own config files are never edited; secrets are named, never kept in reeve's files.
 - **Doctor.** The card already knows what is missing; `doctor` says what to run, `setup` runs the vendor's official installer with approval and re-probes, `agent login` routes the vendor's device-code login back to wherever you are.
-- **Update.** A release is a minisign-signed manifest over hashed archives, verified against the key pinned in the binary; the new binary must print the new version before it is swapped in, the old one stays as `reeve.prev`, and the daemon restarts into the new one with the running job handed across.
 
 Who may call, by network:
 
@@ -253,7 +252,7 @@ flowchart TD
     S --> G
 ```
 
-The self-update, as a sequence:
+A release is a minisign-signed manifest over hashed archives, verified against the key pinned in the binary; the old binary stays as `reeve.prev`. The self-update, as a sequence:
 
 ```mermaid
 sequenceDiagram
@@ -302,7 +301,7 @@ Secrets are set from the CLI alone, never through a tool: tool arguments end up 
 
 ## Security
 
-A remote-exec daemon is a botnet primitive, so the defaults are the product:
+A remote-exec daemon is a botnet primitive, so the defaults are the product: default deny, and every call passes four gates on the target. An approval binds to the exact plan's hash, a decision must name an option the request offered, and there is no skip-permissions fallback.
 
 ```mermaid
 flowchart TD
@@ -320,10 +319,8 @@ flowchart TD
     RUN --> A["the audit row, then the job's end"]
 ```
 
-- **Default deny.** Unknown caller, undeclared command, unknown platform: refused, and the refusal names its rule.
-- **Four gates in order.** Pairing (is this principal known), command surface (what may it call), node policy (allowlists over repos, commands, directories, durations, egress), exec approval (does this plan need a human).
 - **A retry is not a second run.** `exec.run`, `delegate`, `approvals.decide` and `transfer.finalize` require an `Idempotency-Key`; the same key and body replay the first answer, another body is a conflict.
-- **Approvals bind to a plan.** What gets approved is a hash of the exact plan; the stored plan is what runs; a decision must name an option the request offered. There is no skip-permissions fallback.
+- **Approvals bind to a plan.** The stored plan is what runs; changed parameters re-ask.
 - **Manifest-first transfer.** Files, bytes and secret-pattern hits (`.env`, `id_*`, `.npmrc` excluded by default) are shown before anything moves.
 - **Cards follow the caller.** No pairing and no recognized network identity sees busy or unavailable, not toolchains; a paired caller sees the full signed card; profiles and endpoints only for the owner.
 - **No cloud relay; no vendor login tokens.** Delegated work runs under the target machine's own agent login. Provider API keys you hand to reeve live in the target's OS keychain and never appear in cards, events, logs or tool arguments.
@@ -362,7 +359,7 @@ git tag -a vX.Y.Z -m 'reeve X.Y.Z' && git push origin vX.Y.Z
 make release RELEASE_NOTES=notes.md
 ```
 
-It refuses off a tag, on a dirty tree, without the key or without a login, then `goreleaser release --clean` builds the six targets, the archives and `checksums.txt`, and pushes the Homebrew cask and the Scoop manifest; `reeve release-manifest --dir dist` writes `dist/manifest.json` over the archives; `minisign -S` signs it under the release key; `gh release create` publishes the release with the archives, `checksums.txt`, `manifest.json`, `manifest.json.minisig`, `install.sh` and `install.ps1`. What anyone can check:
+It refuses off a tag, on a dirty tree, without the key or without a login. `goreleaser release --clean` builds the six targets, the archives and `checksums.txt`, and pushes the Homebrew cask and the Scoop manifest; `reeve release-manifest --dir dist` writes `dist/manifest.json` over the archives; `minisign -S` signs it; `gh release create` publishes the archives with `checksums.txt`, `manifest.json`, its signature, `install.sh` and `install.ps1`. What anyone can check:
 
 ```
 minisign -Vm manifest.json -P <the key line>
