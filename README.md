@@ -32,21 +32,28 @@ Why the tools at hand stop short:
 
 What is missing is the device layer: the knowledge of what a machine is and may do, living on the machine and enforced there, with a path to the agent already installed on it. That is reeve.
 
+```mermaid
+flowchart LR
+    ORCH["Claude Code · Codex<br/>any MCP client"]
+    subgraph YOUR["your machine"]
+        PROXY["reeve mcp serve<br/>the sixteen tools"]
+    end
+    subgraph TARGET["the target"]
+        D["reeve serve<br/>card · fleet · policy<br/>jobs · audit log"]
+        E["exec<br/>a command"]
+        A["codex · claude<br/>their login, rules, approvals"]
+        K[("OS keychain<br/>secrets")]
+    end
+    H(("you"))
+    ORCH -- "MCP over stdio" --> PROXY
+    PROXY -- "TLS, or loopback<br/>every call signed" --> D
+    D -- "policy gates, approval" --> E
+    D -- "delegate, the same gates" --> A
+    D --- K
+    D -. "approval requests, job events" .-> PROXY
+    PROXY -.-> ORCH
+    ORCH -- "approves at its prompt" --- H
 ```
- your machine                                the target
- ┌─────────────────────────────┐             ┌─────────────────────────────────────┐
- │ Claude Code · Codex · any   │             │ reeve serve                         │
- │ MCP client                  │             │  card (signed) · fleet · policy     │
- │   │ MCP over stdio          │  TLS, or    │  jobs · audit log (hash-chained)    │
- │   ▼                         │  loopback   │     │               │               │
- │ reeve mcp serve             │────────────▶│     ▼               ▼               │
- │   16 tools                  │ every call  │  exec ──gates──▶ codex · claude     │
- └─────────────────────────────┘ signed      │  (policy, approval) (own login,     │
-      │ approvals and events                ◀│                      own rules)     │
-      ▼                                      │  secrets: the OS keychain           │
-  your terminal                              └─────────────────────────────────────┘
-```
-
 
 | The problem | What reeve does |
 |---|---|
@@ -117,6 +124,33 @@ claude code:    Codex on win11-pro wants network access to restore .NET tools. A
 you:            y
   win11-pro     codex: 212/212 passed
                 -> diff +37/-12, TestResults.trx, 41k tokens, 6m12s
+```
+
+The same job as a sequence — the part that matters is where the permission prompt goes and where the answer comes from:
+
+```mermaid
+sequenceDiagram
+    autonumber
+    participant O as orchestrator
+    participant P as reeve proxy
+    participant D as reeve daemon
+    participant A as codex on the target
+    participant Y as you
+    O->>P: delegate(target, agent, task, sync)
+    P->>D: JSON-RPC, signed under the caller's node key
+    D->>D: gates 1–3: paired, delegate on the surface, policy allows
+    D->>A: start headless, under its own login
+    A-->>D: events: edits, tool calls, output
+    D-->>O: job_events, normalized
+    A->>D: permission requested: dotnet tool restore (egress)
+    D-->>O: approval_required, with the plan's hash
+    O->>Y: Codex on win11-pro wants network access. Allow?
+    Y->>O: once
+    O->>P: approve(jobId, requestId, option)
+    P->>D: approvals.decide, signed
+    D->>A: allowed, once
+    A-->>D: 212/212 passed, diff, TestResults.trx
+    D-->>O: job completed, artifacts as resources
 ```
 
 ## Two machines in ten commands
@@ -201,6 +235,44 @@ Every verb takes `--home` (the data root; `$REEVE_HOME`, else `~/reeve`); the ta
 - **Doctor.** The card already knows what is missing; `doctor` says what to run, `setup` runs the vendor's official installer with approval and re-probes, `agent login` routes the vendor's device-code login back to wherever you are.
 - **Update.** A release is a minisign-signed manifest over hashed archives, verified against the key pinned in the binary; the new binary must print the new version before it is swapped in, the old one stays as `reeve.prev`, and the daemon restarts into the new one with the running job handed across.
 
+Who may call, by network:
+
+```mermaid
+flowchart TD
+    N["a call reaches reeve serve"] --> L{"loopback,<br/>or a trusted network?"}
+    L -- "yes" --> P["plaintext, as configured"]
+    L -- "no" --> T["TLS: the certificate's key is the node key"]
+    P --> I{"does the network<br/>carry identity?"}
+    T --> I
+    I -- "Tailscale peer identity, mTLS" --> K["the principal is the network's"]
+    I -- "a plain LAN, a VPC subnet" --> PA["pairing: the owner approves once,<br/>the token arrives sealed to the caller's key"]
+    PA --> S["every request signed, RFC 9421, a fresh nonce"]
+    K --> G["the four gates, then the job"]
+    S --> G
+```
+
+The self-update, as a sequence:
+
+```mermaid
+sequenceDiagram
+    autonumber
+    participant Y as you
+    participant O as old reeve
+    participant R as releases
+    participant N as new reeve
+    Y->>O: reeve upgrade
+    O->>R: GET manifest.json and its signature
+    O->>O: verify against the pinned key, hash the archive
+    O-->>Y: approval of kind upgrade: the version, the hash
+    Y->>O: allow
+    O->>N: install beside itself, must print the new version
+    O->>N: the handoff: the running job, by env or by the marker
+    O->>O: stop, reeve.prev kept
+    N->>N: serve, the event stream resumes
+    N-->>Y: reeve X.Y.Z is serving
+    Note over O,N: a failed self-check leaves the old binary serving, and reeve upgrade --rollback puts reeve.prev back
+```
+
 ## Tools
 
 The public interface is MCP: sixteen tools, each with a declared schema and annotations, all shipped.
@@ -229,6 +301,22 @@ Secrets are set from the CLI alone, never through a tool: tool arguments end up 
 ## Security
 
 A remote-exec daemon is a botnet primitive, so the defaults are the product:
+
+```mermaid
+flowchart TD
+    C["a call from an orchestrator"] --> G1{"gate 1 · pairing<br/>is this principal known?"}
+    G1 -- "no" --> R1["refused: the pairing rule"]
+    G1 -- "yes" --> G2{"gate 2 · command surface<br/>what may this caller call?"}
+    G2 -- "not this method" --> R2["refused: the surface rule"]
+    G2 -- "yes" --> G3{"gate 3 · node policy<br/>repos · commands · directories · egress · duration"}
+    G3 -- "outside the allowlists" --> R3["refused: the policy rule"]
+    G3 -- "allowed" --> RUN["the stored plan runs"]
+    G3 -- "needs a human" --> G4{"gate 4 · approval<br/>the exact plan's hash is shown"}
+    G4 -- "a changed plan re-asks" --> G4
+    G4 -- "deny or cancel" --> R4["not run: the decision is on record"]
+    G4 -- "allow, an option it offered" --> RUN
+    RUN --> A["the audit row, then the job's end"]
+```
 
 - **Default deny.** Unknown caller, undeclared command, unknown platform: refused, and the refusal names its rule.
 - **Four gates in order.** Pairing (is this principal known), command surface (what may it call), node policy (allowlists over repos, commands, directories, durations, egress), exec approval (does this plan need a human).
