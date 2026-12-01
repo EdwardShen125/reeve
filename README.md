@@ -1,8 +1,10 @@
 # reeve
 
-**Your coding agent can use your other computers.**
+**Your coding agent, on every machine you own.**
 
-Reeve is the device layer for AI agents on machines you own: one Go binary per machine that tells an orchestrating agent what the machine **is** (a signed, live-probed card), what it **may do** (the owner's policy, enforced on the machine), and runs the work there — a plain command, or a goal handed to the agent already installed on that machine, under its own login and approval flow. Any MCP client on the calling side, any vendor's agent on the target, any network that reaches the machine, no cloud relay.
+Reeve is the MCP server that lets Claude Code, Codex or any MCP client run work on your other machines — a command, or a goal handed to the agent already installed there — with the policy enforced on the machine itself. Any network, no cloud relay.
+
+One Go binary per machine. It tells an orchestrating agent what the machine **is** (a signed, live-probed card), what it **may do** (the owner's policy, enforced on the machine), and runs the work there under the target's own login and approval flow. Any MCP client on the calling side, any vendor's agent on the target, any network that reaches the machine.
 
 [![CI](https://github.com/EdwardShen125/reeve/actions/workflows/ci.yml/badge.svg)](https://github.com/EdwardShen125/reeve/actions/workflows/ci.yml) [![Release](https://img.shields.io/github/v/release/EdwardShen125/reeve)](https://github.com/EdwardShen125/reeve/releases) MIT · one Go binary, no cgo · macOS, Linux, Windows
 
@@ -30,7 +32,7 @@ Why the tools at hand stop short:
 - **The vendors' remote modes** (Codex Remote SSH, Claude remote control) connect a human to the vendor's own agent on the human's own machine, through the vendor's own client. They do not describe the machine to a third-party orchestrator, do not cross vendors, and carry no policy for one.
 - **A2A, MCP, ACP, AHP** define tasks, tools, control and sessions between agents. None of them describes a machine: its facts, its owner's policy, the agent installed on it. An orchestrator speaking all four still reaches a device as a shell.
 
-What is missing is the device layer: the knowledge of what a machine is and may do, living on the machine and enforced there, with a path to the agent already installed on it. That is reeve.
+What is missing is a layer between the orchestrator and the machine — call it the device layer: the knowledge of what a machine is and may do, living on the machine and enforced there, with a path to the agent already installed on it. That is what reeve is.
 
 ```mermaid
 flowchart LR
