@@ -1,0 +1,433 @@
+# reeve
+
+[English](README.md) | **简体中文**
+
+> 本文是 [README.md](README.md) 的简体中文翻译。英文版是契约；两者不一致时以英文版为准。
+
+**你的编码 agent，在你的每一台机器上干活。**
+
+Reeve 是一个 MCP server：让 Claude Code、Codex 或任何 MCP client 在你的其他机器上干活——跑一条命令，或者把一个目标交给那台机器上已经装好的 agent——而策略在机器本地强制执行。任何网络，没有云中继。
+
+每台机器一个 Go 二进制。它告诉编排器（调用 reeve 的 agent）这台机器**是什么**（一张签名、实时探测的卡片）、**可以做什么**（机器所有者的策略，在本地强制执行），并在目标机自己的登录态和审批流程下把活干了。
+
+[![Go Report Card](https://goreportcard.com/badge/github.com/EdwardShen125/reeve)](https://goreportcard.com/report/github.com/EdwardShen125/reeve) [![CI](https://github.com/EdwardShen125/reeve/actions/workflows/ci.yml/badge.svg)](https://github.com/EdwardShen125/reeve/actions/workflows/ci.yml) [![Release](https://img.shields.io/github/v/release/EdwardShen125/reeve)](https://github.com/EdwardShen125/reeve/releases) MIT · 单个 Go 二进制，无 cgo · macOS、Linux、Windows
+
+十六个 MCP 工具，全部已发布 · Claude Code、Codex 或任何 MCP client 发起调用；Codex 或 Claude Code 执行 · 一行安装，服务管理器保活，从签名 release 自升级 · 839 个测试，CI 在三种 OS 上跑。
+
+快速导航：[问题所在](#问题所在) · [适合谁](#适合谁) · [安装](#安装) · [十条命令连起两台机器](#十条命令连起两台机器) · [命令](#命令) · [工具](#工具) · [安全](#安全) · [为什么不是 X](#为什么不是-x) · [契约](#契约) · [发布一个版本](#发布一个版本) · [路线图](#路线图) · [Contributing](CONTRIBUTING.md) · [DESIGN.md](DESIGN.md) · [PROTOCOL.md](PROTOCOL.md) · [ARCHITECTURE.md](ARCHITECTURE.md) · [THREAT_MODEL.md](THREAT_MODEL.md)
+
+Pre-release。下面写的每一样都在 `HEAD` 的二进制里；还没有的在路线图里。
+
+## 问题所在
+
+你有一台笔记本、一台 Linux 构建机、一台装了 .NET SDK 的 Windows，也许还有一台 GPU 工作站，其中一台上面跑着一个编码 agent。其他机器都能连上：局域网、WireGuard 或 Tailscale overlay、VPC 子网。agent 在任何一台机器上都能拿到 shell。问题从这里开始，有四个原因。
+
+**agent 不知道一台机器上有什么。** 哪台机器有 .NET SDK，Codex 装在哪台、登没登录，GPU 忙不忙，键盘前有没有人。写在文档里的清单会过期，于是 agent 每次用 shell 探一遍，或者问你，然后靠猜选目标。
+
+**一个 shell 绕开了本来就在那台机器上的 agent。** 目标机上装着的 Codex 或 Claude Code 拥有远程运行需要的一切：所有者的登录、项目的规则文件、它自己的审批策略。一次 SSH 会话一样都不用。编排器只能在它自己的提示词和权限里重新造一遍这些规则，结果是一个比机器上闲着的那个更弱的 agent。
+
+**远程干活没有策略层。** 一把 SSH key 要么全给要么全不给。目标机上没有任何东西决定一个远程调用者能用哪些仓库、命令、目录和网络目的地，没有一个方案需要人时去问编排器背后的人，也没有留下所有者能核验的记录。于是远程运行要么无人监督、跳过权限，要么干脆不试。
+
+**让这些机器保持可用是手工活。** 在每台机器上手动安装、登录 agent，把 API key 复制进 env 文件，厂商一发版就逐台升级，而坏没坏要从一次失败的运行里才知道。
+
+手边的工具为什么不够：
+
+- **SSH，跑在任何 overlay 上**，给你 shell，shell 之上什么都没有：没有机器事实，没有策略，没有审批路径，还绕过了本地 agent 的身份。overlay 解决的是可达性，Tailscale 的节点身份是 reeve 会用的一种；上面跑什么仍是空白。
+- **厂商自己的远程模式**（Codex Remote SSH、Claude remote control）是把人经厂商自己的客户端连到人自己机器上厂商自己的 agent。它们不向第三方编排器描述机器，不跨厂商，也不为别家带策略。
+- **A2A、MCP、ACP、AHP** 定义的是 agent 之间的任务、工具、控制和会话。没有一个描述机器：它的事实、它所有者的策略、它上面装着的 agent。一个四种协议都会说的编排器，到设备面前仍然只是一个 shell。
+
+缺的是编排器和机器之间的一层——叫它设备层：知道一台机器是什么、可以做什么，放在机器上、在机器上强制执行，并且有一条通向机器上已装好那个 agent 的路。这就是 reeve。
+
+```mermaid
+flowchart LR
+    ORCH["Claude Code · Codex<br/>任何 MCP client"]
+    subgraph YOUR["你的机器"]
+        PROXY["reeve mcp serve<br/>十六个工具"]
+    end
+    subgraph TARGET["目标机"]
+        D["reeve serve<br/>卡片 · 机群 · 策略<br/>作业 · 审计日志"]
+        E["exec<br/>跑一条命令"]
+        A["codex · claude<br/>它们的登录、规则、审批"]
+        K[("系统钥匙串<br/>秘密")]
+    end
+    H(("你"))
+    ORCH -- "MCP over stdio" --> PROXY
+    PROXY -- "TLS，或 loopback<br/>每次调用都签名" --> D
+    D -- "策略门，审批" --> E
+    D -- "delegate，同一套门" --> A
+    D --- K
+    D -. "审批请求，作业事件" .-> PROXY
+    PROXY -.-> ORCH
+    ORCH -- "在自己的提示里批准" --- H
+```
+
+| 问题 | reeve 做的事 |
+|---|---|
+| 编排器不知道机器有什么，靠猜选目标 | 每台机器一张签名的卡片，实时探测：OS、工具链、装了哪些 agent、登没登录、GPU、负载、键盘前有没有人。`place` 按过滤器选，并给出选中的理由 |
+| shell 绕过了目标机上的 agent；它的登录、规则、审批要在编排器的提示词里重造 | `delegate` 把目标交给那个 agent，无头运行，用它自己的登录和规则；它的权限提示回到你的终端。任何编排器对任何 agent |
+| SSH key 全有或全无；远程运行要么无人监督要么不试 | 默认拒绝、四道门、绑定到方案哈希的审批，由目标机上的守护进程强制执行，外加哈希链审计日志 |
+| 每台机器的 env 文件里都复制了 API key，还会出现在对话记录里 | 秘密放在目标机的系统钥匙串，由 profile 按名引用，永不作为工具参数、卡片、事件或日志行出现 |
+| 一个厂商中继，或者某个 overlay 是前提条件 | 任何能连到机器的 IP 网络。网络自带身份就用它（Tailscale 节点身份、mTLS），否则一次性配对、token 密封送达。没有中继 |
+| 每台机器手工安装、登录、升级 | 一行安装；`doctor` 指出缺什么，`setup` 经审批装上厂商的 agent；minisign 签名的自升级把正在跑的作业带过重启；`upgrade --rollback` 可以撤销 |
+
+## 适合谁
+
+- 一台装着 Claude Code 或 Codex 的笔记本，和一台 GPU 机或构建机：该用，但不想把 shell 直接交出去。
+- 一台 Mac 和一台 Windows：.NET SDK、测试和 Codex 的登录都在 Windows 上，活交给那个 Codex。
+- 同一网络里的家庭实验室或办公机群——局域网、WireGuard、Tailscale 或 VPC 子网——每台机器的所有者决定远程调用者能在上面跑什么。
+- 编排器是一个厂商的，目标机上的 agent 是另一家的：Claude Code 驱动 Codex，或者反过来。
+
+## 安装
+
+linux、darwin、windows 的二进制，amd64 和 arm64，都在 [releases 页](https://github.com/EdwardShen125/reeve/releases)，带校验和、一份签名的 `manifest.json`，以及能从它们自升级的 `reeve`。macOS 和 Linux，一行：
+
+```sh
+curl -fsSL https://github.com/EdwardShen125/reeve/releases/latest/download/install.sh | sh
+```
+
+Windows，PowerShell 5.1 或更新：
+
+```powershell
+powershell -NoProfile -ExecutionPolicy Bypass -Command "iex (iwr -UseBasicParsing https://github.com/EdwardShen125/reeve/releases/latest/download/install.ps1).Content"
+```
+
+脚本的行为：装了 `minisign` 时用脚本里钉死的发布密钥验证 manifest 的 minisign 签名（没装则用 manifest 校验归档的 sha256，并说明）；把那一个二进制装到 `~/.reeve/bin`（Windows 是 `%LOCALAPPDATA%\reeve\bin`）；目录不在 `PATH` 上时打印 `PATH` 那一行；然后打印下一步：`reeve doctor`、`reeve service install`、`reeve setup`。`REEVE_VERSION=v0.9.1` 装指定版本而不是最新；`REEVE_INSTALL_DIR` 指定目录。Homebrew，或 Windows 上的 Scoop：
+
+```sh
+brew install --cask EdwardShen125/homebrew-tap/reeve
+```
+
+```powershell
+scoop bucket add reeve https://github.com/EdwardShen125/scoop-bucket; scoop install reeve
+```
+
+或者从源码（这种构建不带发布密钥，所以 `reeve upgrade` 会拒绝；release 里带了）：
+
+```sh
+go install github.com/EdwardShen125/reeve/cmd/reeve@latest
+```
+
+什么跑在哪里：
+
+| | macOS | Linux | Windows |
+|---|---|---|---|
+| 二进制 | amd64、arm64 | amd64、arm64 | amd64、arm64 |
+| 秘密 | 登录钥匙串 | Secret Service（`secret-tool`），否则密封文件 | Credential Manager |
+| 作为服务 | LaunchAgent | systemd 用户单元 | 登录任务 |
+| 身份 | Tailscale 节点身份、mTLS，或配对 | 同左 | 同左 |
+| 真机跑过 | 安装、升级、回滚、一次 delegate 作业 | 安装；CI 和容器里的测试 | CI 里的安装脚本和服务测试（schtasks 走桩）；升级交接还没在真机上跑过 |
+
+Agent：Codex（`codex-cli` 0.144.6：跑过真实的 delegate 作业）和 Claude Code（2.1.296：检测到、读到登录态、真机上一次以 `auth_required` 结束的 delegate 作业；turn 协议按厂商文档的形态验证）。
+
+五分钟，一台机器：
+
+```sh
+mkdir -p ~/reeve/config
+cat > ~/reeve/config/reeve.yaml <<'EOF'
+policy:
+  repos:
+    allow: [home://src]                 # exec 可以在哪些根目录下跑
+  commands:
+    allow: ["go test*", "go version"]  # 预先批准；其他命令会问你
+EOF
+
+reeve probe                    # 这台机器签名的卡片，JSON
+reeve serve &                  # 守护进程：网络上 127.0.0.1:4747，所有者走 ~/reeve/run/control.sock
+                               # （reeve service install 会让 launchd 或 systemd 替你保活）
+reeve hello                    # 控制端点上的 reeve.hello：你在这是所有者
+reeve list                     # 这个守护进程看到的机群
+reeve doctor                   # 这里哪里不对，每条带精确修法；有新版本时也告诉你
+reeve policy explain --cmd "go test ./..." --cwd home://src   # allowed、needs approval 或 refused：在任何东西运行之前
+reeve exec --cwd home://src -- 'go test ./...'   # 已预批准，所以直接跑；commands.allow 之外的命令在这里问你
+reeve jobs                     # 都有记录；`reeve job <id> --events` 看全过程
+```
+
+`home://src` 是你家目录下的一个目录；换成你有的。没有那两行，每个 exec 方案都会以 `repos.allow` 被拒，`doctor` 会这么说；`reeve policy explain` 在任何东西运行之前给出裁决，每个键都在 [PROTOCOL.md](PROTOCOL.md)。
+
+## 它长什么样
+
+一台机器，一分钟：卡片、一个预批准 `git` 的策略、一次必须在终端问你的 `exec`，以及之后的审计链。由 [`docs/demo.tape`](docs/demo.tape) 用 [VHS](https://cassidoo.co/vhs) 录制。
+
+![reeve 在一台机器上：reeve probe 打印卡片，reeve serve 启动，reeve policy explain 说 allowed，reeve exec 跑 git --version 不问，reeve exec sw_vers 问 Allow? [y/N]，答 y 后运行，reeve jobs 列出两条，reeve audit verify 说 chain intact](docs/demo.gif)
+
+一台 Mac 上的 Claude Code，同一网络里一台装着 .NET 9 和 Codex 的 Windows。工具调用的形态；`exec` 假定代码树已经在目标机上，不在的话先 `push`，或者用带 `sync` 的 `delegate`：
+
+```
+你:             在 Windows 机上跑 dotnet test
+claude code:    place({filter:{all:[{field:"os",op:"eq",value:"windows"}]}})
+                -> win11-pro  (dotnet 9.0.3, codex logged in, human idle 20m)
+                exec({target:"win11-pro", cmd:"dotnet test", cwd:"home://src/api"})
+                -> exit 1, 3 failed, 41s
+
+你:             让它过
+claude code:    delegate({target:"win11-pro", agent:"codex", repo:".", sync:"wip",
+                          task:"run dotnet test and make it pass"})
+                -> job j-8f2
+  win11-pro     codex: edit src/Api/RateLimiter.cs
+  win11-pro     codex: approval requested: `dotnet tool restore` (egress)
+claude code:    win11-pro 上的 Codex 想访问网络来还原 .NET 工具。允许吗？
+                [y] 一次   [a] 本作业   [n] 拒绝          <- Claude Code 自己的提示
+你:             y
+  win11-pro     codex: 212/212 passed
+                -> diff +37/-12, TestResults.trx, 41k tokens, 6m12s
+```
+
+同一个作业画成时序——要紧的是权限提示去了哪里、答案从哪里来：
+
+```mermaid
+sequenceDiagram
+    autonumber
+    participant O as 编排器
+    participant P as reeve 代理
+    participant D as reeve 守护进程
+    participant A as 目标机上的 codex
+    participant Y as 你
+    O->>P: delegate(target, agent, task, sync)
+    P->>D: JSON-RPC，用调用者的节点密钥签名
+    D->>D: 门 1–3：已配对、调用面上有 delegate、策略允许
+    D->>A: 无头启动，用它自己的登录
+    A-->>D: 事件：编辑、工具调用、输出
+    D-->>O: job_events，已归一化
+    A->>D: 请求权限：dotnet tool restore（出网）
+    D-->>O: approval_required，带方案的哈希
+    O->>Y: win11-pro 上的 Codex 想访问网络。允许吗？
+    Y->>O: 一次
+    O->>P: approve(jobId, requestId, option)
+    P->>D: approvals.decide，已签名
+    D->>A: 允许，一次
+    A-->>D: 212/212 通过、diff、TestResults.trx
+    D-->>O: 作业完成，产物作为 resources
+```
+
+## 十条命令连起两台机器
+
+一台 `192.168.1.20` 上的目标机负责干活，另一台是 Claude Code 或 Codex 所在的机器。`--home` 指定数据根（`$REEVE_HOME`，否则 `~/reeve`）。
+
+在目标机上：
+
+```sh
+reeve serve --home ~/reeve --listen 192.168.1.20:4747   # 不是 loopback，所以是 TLS：证书的密钥就是节点密钥
+reeve hello --home ~/reeve                               # 这台节点的 id（ed19:…），走控制 socket
+reeve pending list --home ~/reeve                        # 等调用方发起之后（下一块）：id、节点 id、调用面
+reeve pending approve p-1a2b3c4d5e6 --surface exec,delegate,transfer --home ~/reeve   # 所有者拍板；--owner 让这个节点成为所有者
+```
+
+在调用方：
+
+```sh
+reeve serve --home ~/reeve &                             # 代理和一次性命令通过控制 socket 找到这个守护进程
+reeve pair request --to https://192.168.1.20:4747 --surface exec,delegate,transfer --home ~/reeve
+```
+
+`pair request` 打印配对 id、目标机通过自签证书出示的节点 id（批准前拿它和目标机上的 `reeve hello` 对一下）、精确的 approve 命令，然后等待；批准后打印 `paired with <name> (<nodeId>)`，并把凭据存进 `~/reeve/identity/pairings.json`：token 是密封给调用方的 X25519 密钥送达的，从未明文。回到调用方：
+
+```sh
+reeve hello https://192.168.1.20:4747 --home ~/reeve      # 通过存下的凭据钉到已配对的节点 id
+reeve list https://192.168.1.20:4747 --home ~/reeve         # 目标机的机群视图，走存下的凭据
+reeve setup --home ~/reeve                                # claude mcp add / codex mcp add，通过厂商自己的 CLI
+reeve exec --home ~/reeve --cwd home://src -- 'go version'   # 本地路径过一遍门，当作检查
+```
+
+在调用方的某个项目里启动 Claude Code 或 Codex：它会拉起 `reeve mcp serve --home ~/reeve`，agent 就看到下面这十六个工具。`target` 指向别的节点的调用，带着调用方为它持有的凭据去那儿（bearer 加调用方节点密钥下的签名，服务端钉到它的节点 id）。别的节点上的审批是那边所有者的调用面：那个节点用 `--owner` 配对了调用方时才有效，拒绝时会说明。
+
+作业需要秘密和 profile 时：在目标机上 `reeve secret set LLAM_KEY < ~/.llam.key`（走 stdin，进系统钥匙串，永不打印），或者从一台被那个节点批准为所有者的机器上用 `--target mac-studio`；`reeve profile set gateway gw.yaml` 把一个 profile（模型、提供商、env）放在 `reeve.yaml` 旁边，reeve 从不改写它；`reeve agent configure gateway` 在每个 agent 一次验证调用之后把它设为机器默认。
+
+## 命令
+
+每个命令都接受 `--home`（数据根；`$REEVE_HOME`，否则 `~/reeve`）；表里列的是其余 flag。
+
+| 命令 | 做什么 |
+|---|---|
+| `serve [--listen IP:4747] [--log-level debug\|info\|warn\|error]` | 守护进程：给所有者的控制 socket、网络监听（loopback 或可信网络上明文，其余 TLS），一行启动信息写明传输、地址、节点 id 和证书指纹 |
+| `probe` | 这台机器签名的卡片，JSON，然后退出 |
+| `hello [target] [--pinned-node ed19:…]` | `reeve.hello`；默认走控制 socket 找本机守护进程；`https://` 目标钉到一个节点 id，或首次通过自签叶子证书见面（有存下的凭据时，以配对的身份再调用） |
+| `list [target]` | 一个守护进程看到的机群：自己和它的对等节点 |
+| `exec [--cwd DIR] [--env KEY=VALUE]... [--timeout-sec N] [--egress] -- <command>` | 在本机过门跑一条命令；在终端问你（或从 `reeve approvals` + `reeve approve`）；以作业的退出码退出 |
+| `jobs [state]` | 记录在案的作业，最新的在前 |
+| `job <jobId> [--events]` | 一条作业记录，带 `--events` 时是它的事件，每行一个 JSON |
+| `approvals` | 等人决定的审批请求 |
+| `approve <jobId> <requestId> [--option ID\|cancel]` | 用它提供的一个选项作答，或取消 |
+| `audit verify` | 校验哈希链；指出第一条不成立的行 |
+| `policy explain --cmd "…" [--cwd DIR] [--timeout-sec N] [--egress]` 或 `--delegate AGENT [--repo REPO]` | 对一条命令或一个 delegate 方案，策略会怎么判，在任何东西运行之前 |
+| `pair request --to URL --surface exec[,delegate\|transfer] [--name NAME] [--no-wait] [--pinned-node ed19:…]` | 请一台目标机与本机配对；打印 id 和 approve 命令，然后等待并存下凭据（`--no-wait` 立即返回） |
+| `pair poll --to URL --pairing ID [--pinned-node ed19:…]` | 取回早先请求的 token，或得知它仍在等待、已被拒 |
+| `pending list` | 等决定或等领取的配对请求 |
+| `pending approve <pairingId> --surface exec[,…] [--owner]` | 批准，并给出授予的调用面 |
+| `pending deny <pairingId>` | 拒绝；调用方的 poll 听到 `denied` |
+| `pairings` | 与本机配对过的节点 |
+| `revoke <nodeId>` | 解除一个配对；它的 token 和密钥一起失效 |
+| `secret set NAME [--target T]` · `secret rm NAME [--target T]` · `secret ls [--target T]` | profile 引用的秘密：从 stdin 来，进目标机的系统钥匙串，永不打印；`--target` 需要那个节点已批准本机为所有者 |
+| `profile list` · `profile set <name> <file>` | 放在 `reeve.yaml` 旁边的 profile（模型、提供商、env、按名引用的秘密），永不含值 |
+| `agent configure <profile> [--target T] [--no-verify] [--wait\|--no-wait]` | 机器的默认 agent profile，每个 agent 一次验证调用后切换，失败则回滚 |
+| `agent login AGENT [--target T]` | codex：设备登录的 URL 和码，直到结束；claude：setup-token 的发现（它的登录需要粘贴一个码） |
+| `setup [AGENT] [--target T] [--dry-run] [--scope user\|project] [--wait\|--no-wait]` | 带 AGENT：经门在目标机上跑厂商的官方安装器，必定审批，重新探测卡片；不带：把 reeve 注册进它找到的 Claude Code 和 Codex，通过 `claude mcp add` 和 `codex mcp add`（`--scope` 是 Claude Code 的；Codex 只有一个 scope） |
+| `doctor [--target T]` | 发现，每条带精确修法：agent 缺失或未登录、profile 的端点不响应、非 loopback 监听上的明文、按名引用的秘密未设置、没有允许的 exec 根；签名 manifest 指向更新版本时 `reeve outdated`，修法 `reeve upgrade`（`upgrade.check`，默认开；拉取失败不算发现） |
+| `service install\|uninstall\|status [--home H] [--listen ADDR]` | 把守护进程注册到用户的服务管理器（macOS LaunchAgent、Linux systemd 用户单元、Windows 登录任务），按用户，不需要管理员：单元以 `serve --home <H>` 运行安装它的那个 reeve；`status` 运行中退出 0，已注册未运行 1，未注册 3。在 launchd 或 systemd 下，自升级停下来等管理器重启，而不是自己启动新守护进程 |
+| `upgrade [VERSION] [--target T] [--wait]` | 签名的 release，用二进制里钉死的密钥验证，一次 `upgrade` 类审批，然后替换和重启；事件流跨重启续上 |
+| `upgrade --rollback` | 把 `reeve.prev` 放回去并以它重启；所有者自己的机器 |
+| `mcp serve` | stdin 和 stdout 上的 MCP 面，Claude Code 和 Codex 就是这么拉起它的 |
+| `release-manifest --dir dist [--url-base URL]` | 在 GoReleaser 的 dist 上写一个 release 的 `manifest.json`，并打印 `minisign -S` 那一行 |
+| `version` | 版本 |
+
+## 工作原理
+
+- **卡片。** `reeve probe` 为每台机器产出一张签名的卡片：OS、工具链、装了的 agent 及其认证状态、GPU、负载、键盘前有没有人。卡片在你的网络上提供，合并成机群视图；过期的卡片标为 stale。
+- **Place。** 编排器用结构化过滤器 `{all:[{field:"os",op:"eq",value:"windows"}]}` 要一台机器，拿到目标加选它的理由。
+- **exec。** 在目标机上跑命令；结构化结果；受策略约束。构建、测试、一个 GPU 作业。这是日常路径。
+- **delegate。** 把目标交给目标机上已有的 agent，无头，用它自己的登录和规则。它的事件流归一化后回来；它的权限提示回到编排器背后的人。任何厂商的 agent，来自任何厂商的编排器。
+- **文件。** 把一个仓库连同未提交改动作为 bundle 推过去，或把一个目录作为内容寻址的块；把作业的产物拉回来；或者让目标机自己去取大文件。manifest 先行：文件、字节和秘密命中，然后才是字节。
+- **策略。** 由目标机上的守护进程强制执行，而不是靠提示词：允许的仓库、命令、目录、时长、出网，然后是一个方案需不需要人。[安全](#安全)有那几道门。
+- **Profile。** 从编排器把一台机器的 agent 换到另一个模型或端点：一组命名的运行时覆盖，在 agent 启动时应用，一次真实调用验证，失败回滚。厂商自己的配置文件永不被编辑；秘密按名引用，从不进 reeve 的文件。
+- **Doctor。** 卡片已经知道缺什么；`doctor` 说该跑什么，`setup` 经审批跑厂商的官方安装器并重新探测，`agent login` 把厂商的设备码登录送回你在的地方。
+
+谁能调用，按网络：
+
+```mermaid
+flowchart TD
+    N["一个调用到达 reeve serve"] --> L{"loopback，<br/>或可信网络？"}
+    L -- "是" --> P["明文，按配置"]
+    L -- "否" --> T["TLS：证书的密钥就是节点密钥"]
+    P --> I{"网络<br/>带身份吗？"}
+    T --> I
+    I -- "Tailscale 节点身份、mTLS" --> K["身份就是网络的"]
+    I -- "普通局域网、VPC 子网" --> PA["配对：所有者批准一次，<br/>token 密封给调用方的密钥"]
+    PA --> S["每个请求都签名，RFC 9421，新 nonce"]
+    K --> G["四道门，然后是作业"]
+    S --> G
+```
+
+一个 release 是一份 minisign 签名、覆盖各归档哈希的 manifest，用二进制里钉死的密钥验证；旧二进制留作 `reeve.prev`。自升级画成时序：
+
+```mermaid
+sequenceDiagram
+    autonumber
+    participant Y as 你
+    participant O as 旧 reeve
+    participant R as releases
+    participant N as 新 reeve
+    Y->>O: reeve upgrade
+    O->>R: GET manifest.json 及其签名
+    O->>O: 用钉死的密钥验证，给归档算哈希
+    O-->>Y: upgrade 类审批：版本、哈希
+    Y->>O: 允许
+    O->>N: 装在自己旁边，必须打印出新版本
+    O->>N: 交接：正在跑的作业，经 env 或 marker
+    O->>O: 停下，保留 reeve.prev
+    N->>N: serve，事件流续上
+    N-->>Y: reeve X.Y.Z 正在服务
+    Note over O,N: 自检失败则旧二进制继续服务，reeve upgrade --rollback 把 reeve.prev 放回去
+```
+
+## 工具
+
+公开接口是 MCP：十六个工具，各有声明的 schema 和注解，全部已发布。
+
+| 工具 | 做什么 |
+|---|---|
+| `describe` | 一台机器的卡片 |
+| `place` | 匹配结构化过滤器的机器，每台带理由 |
+| `exec` | 在目标机上跑命令；可能停下等审批 |
+| `delegate` | 把目标交给目标机上的 agent；可能停下等审批 |
+| `job_events` | 按游标取作业事件；`waitMs` 长轮询；终态时给完整作业 |
+| `approve` | 用它提供的选项之一答一个审批 |
+| `push` | 把本地目录送到目标机（仅本地代理） |
+| `pull` | 把作业产物取到本机（仅本地代理） |
+| `fetch` | 让目标机自己下载一个 URL，校验哈希 |
+| `doctor` | 机器上哪里不对，以及精确修法 |
+| `setup` | 经审批在目标机上装厂商的 agent；重新探测 |
+| `agent_login` | 目标机上厂商的设备登录，URL 和码作为事件 |
+| `profile_set` | 在目标机上定义或更新一个 profile |
+| `agent_configure` | 把目标机的 agent 切到一个 profile，经验证 |
+| `upgrade` | 把目标机上的 reeve 升到签名的 release；自检失败则撤销替换 |
+| `upgrade_rollback` | 把目标机上的前一个二进制放回去并以它重启 |
+
+秘密只能从 CLI 设置，从不经过工具：工具参数会进对话记录。产物也是 MCP resources，没有本地磁盘的 client 也能读它们。底层是 JSON-RPC 2.0 over HTTP，用 A2A 的任务词汇和 ACP 的权限形态；这一层是内部的，可能变。
+
+## 安全
+
+一个远程执行守护进程是僵尸网络的原始材料，所以默认值就是产品：默认拒绝，每个调用在目标机上过四道门。审批绑定到精确方案的哈希，决定必须点名请求提供的选项之一，没有 skip-permissions 的后路。
+
+```mermaid
+flowchart TD
+    C["来自编排器的调用"] --> G1{"门 1 · 配对<br/>这个身份认识吗？"}
+    G1 -- "不" --> R1["拒绝：配对规则"]
+    G1 -- "是" --> G2{"门 2 · 调用面<br/>这个调用者能调什么？"}
+    G2 -- "没有这个方法" --> R2["拒绝：调用面规则"]
+    G2 -- "有" --> G3{"门 3 · 节点策略<br/>仓库 · 命令 · 目录 · 出网 · 时长"}
+    G3 -- "不在允许清单" --> R3["拒绝：策略规则"]
+    G3 -- "允许" --> RUN["存下的方案运行"]
+    G3 -- "需要人" --> G4{"门 4 · 审批<br/>展示的是精确方案的哈希"}
+    G4 -- "方案变了重新问" --> G4
+    G4 -- "拒绝或取消" --> R4["不运行：决定记录在案"]
+    G4 -- "允许，它提供的选项之一" --> RUN
+    RUN --> A["审计行，然后作业终态"]
+```
+
+- **重试不是第二次运行。** `exec.run`、`delegate`、`approvals.decide` 和 `transfer.finalize` 要求 `Idempotency-Key`；同一 key 同一 body 重放第一次的答案，不同 body 是冲突。
+- **审批绑定方案。** 运行的是存下来的方案；参数变了就重新问。
+- **Manifest 先行的传输。** 文件、字节和秘密模式命中（`.env`、`id_*`、`.npmrc` 默认排除）在任何东西移动之前先展示。
+- **卡片跟随调用者。** 没有配对、也没有被识别的网络身份，看到的是忙或不可用，不是工具链；配对的调用者看到完整的签名卡片；profile 和端点只给所有者。
+- **没有云中继；没有厂商登录 token。** `delegate` 的工作在目标机自己的 agent 登录下运行。你交给 reeve 的提供商 API key 住在目标机的系统钥匙串，从不出现在卡片、事件、日志或工具参数里。
+- **厂商文件不碰。** 模型和端点的改动是在 agent 启动时应用的运行时覆盖，一次真实调用验证，失败回滚。
+- **配对的调用者给每个请求签名。** RFC 9421 消息签名加新 nonce；偷到的 token 没有节点的密钥没用。在带身份的网络上，配对省掉。
+- **审计日志是哈希链。** `reeve audit verify` 对任何被改、被删、被重排的行都会失败，而且这一行写在作业终态之前。
+- **更新是签名的。** Release manifest 带二进制里钉死的密钥；资产校验哈希；保留前一个二进制用于回滚。
+
+[THREAT_MODEL.md](THREAT_MODEL.md) 列了每种攻击、什么挡住它、今天什么是残余。漏洞请经仓库的 Security tab（Report a vulnerability）私下报告，不要开 issue；[SECURITY.md](.github/SECURITY.md) 说了报告该带什么。
+
+## 为什么不是 X
+
+| 邻居 | 它做什么 | 为什么不是这个 |
+|---|---|---|
+| SSH，跑在 Tailscale 或任何 overlay 上 | 一个可达的 shell | 绕过本地 agent 的知识、登录和审批 |
+| Codex Remote SSH、Claude remote control | 厂商自己的 agent 在你自己的机器上，给厂商自己的 client | 解决的是人到远程 agent，不是 agent 到设备；没有跨厂商路径，没有机群事实 |
+| OpenClaw 节点 | 成熟的设备节点，带四道门审批 | 只对 OpenClaw 自己的 gateway 开放 |
+| ahpd（Agent Host Protocol） | 自托管的主机跑 Claude、Codex、Copilot，带用户和权限 | 单主机会话视图；主机选择明确留给应用 |
+| AI Commander | 主机 agent 加中继：远程 shell、分离作业、文件传输 | SaaS 中继，只有 shell，机器码就是凭据；没有卡片，没有策略 |
+| A2A、MCP、ACP、AHP | 任务、工具、agent 控制、会话的线协议 | Reeve 说它们；没有一个描述机器 |
+
+OpenAI 和微软都在为自家 agent 造这个的厂商锁定版。留白的仍是 agent 到设备的路径和机器事实。
+
+## 发布一个版本
+
+发布密钥是所有者离线保管的 minisign 密钥；它的 key line 钉在二进制里，所以没有它的构建拒绝升级（`no release key pinned`）。当前的 key line：
+
+```
+RWRGFipeO5jWuG3AsCaGSp1t21grrUJHKW+l1REz1lUcufcItYaI19ys
+```
+
+发版是在 tag 上 `make release`，私钥在 `~/.minisign/reeve-release.key`：六个目标、校验和、覆盖归档的 `manifest.json` 及其 minisign 签名、`install.sh` 和 `install.ps1`，再把 Homebrew cask 和 Scoop manifest 推到各自的仓库；[ARCHITECTURE.md](ARCHITECTURE.md) 有步骤和每一步拒绝什么。任何人都能核对的：
+
+```
+minisign -Vm manifest.json -P <the key line>
+```
+
+私钥从不进仓库或二进制。一个归档只装这一个二进制；旁边多了任何东西 `upgrade` 都拒绝。
+
+## 契约
+
+用户在每个版本都可以依赖的：
+
+- 卡片是实时探测的、带版本的。过期的卡片标为 stale，从不被默默信任。
+- 卡片的签名只在签名者的密钥被钉死时才呈现为已验证；未验证的签名被丢弃，从不当作已验证的转发。
+- 被拒绝的动作点名拒绝它的规则。
+- 审批绑定到展示的精确方案。参数变了就是新的审批。
+- 结果完整回来：摘要在作业上，过程作为事件，字节作为带校验和的产物。
+- Reeve 从不编辑厂商的配置文件；模型或端点的切换是经验证的运行时覆盖。
+- `delegate` 的工作在目标机自己的 agent 身份下运行。Reeve 从不持有厂商登录 token；你给它的提供商 API key 住在目标机的钥匙串。
+- 任何能连到机器的 IP 网络都行。网络有身份就用网络的，否则用一次性配对、token 密封给调用方的密钥。两种情况下都没有云中继。
+- 公开接口是 MCP：十六个带声明 schema 和注解的工具，产物作为 resources。底下的 `reeve.*` RPC 是内部的，次版本之间可能变。
+
+## 路线图
+
+已落地：卡片、placement、带审批路由的 exec 和 delegate、manifest 先行的传输、带签名请求的配对、TLS 监听、profile 和系统钥匙串里的秘密、doctor、setup 和设备登录、带交接和回滚的签名自升级、租约，以及作为 launchd、systemd 或登录任务服务的守护进程；[PROTOCOL.md](PROTOCOL.md) 第 7 节的每个 `reeve.*` 方法都已实现，每道门一个测试。
+
+未完成：
+
+- https 上的静态对等节点，钉到节点 id。今天 `discovery.static` 通过明文 `http://` 拉卡片，所以只在可信明文网络里 TLS-only 监听才进 `list` 和 `place`；配对过的节点按名字总能到达。
+- 静态列表之外的机群发现（mDNS、Tailscale 节点）。
+- 真机 Windows 上的升级交接：CI 在那里编译并测试了这些文件，重启在 macOS 和 Linux 上跑过。
+
+## 许可证
+
+MIT

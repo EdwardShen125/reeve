@@ -1,5 +1,7 @@
 # reeve
 
+**English** | [简体中文](README.zh-CN.md)
+
 **Your coding agent, on every machine you own.**
 
 Reeve is the MCP server that lets Claude Code, Codex or any MCP client run work on your other machines — a command, or a goal handed to the agent already installed there — with the policy enforced on the machine itself. Any network, no cloud relay.
