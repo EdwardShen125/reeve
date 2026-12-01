@@ -112,8 +112,13 @@ func TestDefinitionArgsAndValidation(t *testing.T) {
 	if got := manual("systemctl", []string{"--user", "daemon-reload"}, "", exit, "/u", "hint").Error(); !strings.Contains(got, "failed: exit status 5") {
 		t.Fatalf("manual error without stderr: %s", got)
 	}
-	// commandLine quotes a word with a space and spells the rest bare.
-	if got, want := commandLine("launchctl", "bootstrap", "gui/501", "/Users/x y/p"), "launchctl bootstrap gui/501 '/Users/x y/p'"; got != want {
+	// commandLine quotes a word with a space and spells the rest bare (a
+	// single quote for a shell, a double quote for cmd.exe and schtasks).
+	q := "'"
+	if runtime.GOOS == "windows" {
+		q = `"`
+	}
+	if got, want := commandLine("launchctl", "bootstrap", "gui/501", "/Users/x y/p"), "launchctl bootstrap gui/501 "+q+"/Users/x y/p"+q; got != want {
 		t.Fatalf("commandLine %q, want %q", got, want)
 	}
 	// awaitRunning polls the status until the daemon runs, then answers
