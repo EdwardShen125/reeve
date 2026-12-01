@@ -2,13 +2,60 @@
 
 **Your coding agent can use your other computers.**
 
-Reeve is the device layer for AI agents on machines you own, on any network that already reaches them: a LAN, WireGuard, Tailscale, ZeroTier, Nebula, a VPC subnet. It tells an orchestrating agent what each machine can do and is allowed to do, then runs work there: as a plain command, or as a goal handed to the agent already installed on that machine.
+Reeve is the device layer for AI agents on machines you own: one Go binary per machine that tells an orchestrating agent what the machine **is** (a signed, live-probed card), what it **may do** (the owner's policy, enforced on the machine), and runs the work there — a plain command, or a goal handed to the agent already installed on that machine, under its own login and approval flow. Any MCP client on the calling side, any vendor's agent on the target, any network that reaches the machine, no cloud relay.
 
 [![CI](https://github.com/EdwardShen125/reeve/actions/workflows/ci.yml/badge.svg)](https://github.com/EdwardShen125/reeve/actions/workflows/ci.yml) [![Release](https://img.shields.io/github/v/release/EdwardShen125/reeve)](https://github.com/EdwardShen125/reeve/releases) MIT · one Go binary, no cgo · macOS, Linux, Windows
 
-Quick links: [Install](#install) · [Two machines in ten commands](#two-machines-in-ten-commands) · [Verbs](#verbs) · [Tools](#tools) · [Security](#security) · [Why not X](#why-not-x) · [Publishing a release](#publishing-a-release) · [Roadmap](#roadmap) · [DESIGN.md](DESIGN.md) · [PROTOCOL.md](PROTOCOL.md) · [ARCHITECTURE.md](ARCHITECTURE.md) · [THREAT_MODEL.md](THREAT_MODEL.md)
+Sixteen MCP tools, all shipped · Claude Code, Codex or any MCP client calls; Codex or Claude Code executes · one line to install, a service manager keeps it up, it upgrades itself from a signed release · 839 tests, run on all three OSes in CI.
+
+Quick links: [The problem](#the-problem) · [Install](#install) · [Two machines in ten commands](#two-machines-in-ten-commands) · [Verbs](#verbs) · [Tools](#tools) · [Security](#security) · [Why not X](#why-not-x) · [Publishing a release](#publishing-a-release) · [Roadmap](#roadmap) · [DESIGN.md](DESIGN.md) · [PROTOCOL.md](PROTOCOL.md) · [ARCHITECTURE.md](ARCHITECTURE.md) · [THREAT_MODEL.md](THREAT_MODEL.md)
 
 Pre-release. Everything below is in the binary at `HEAD`; the roadmap lists what is not.
+
+## The problem
+
+You have a laptop, a Linux build box, a Windows machine with the .NET SDK on it, maybe a GPU workstation, and a coding agent on one of them. The other machines are reachable: a LAN, a WireGuard or Tailscale overlay, a VPC subnet. The agent can get a shell on any of them. That is where it stops working well, for four reasons.
+
+**The agent does not know what a machine has.** Which machine has the .NET SDK, where Codex is installed and logged in, whether the GPU is busy, whether somebody is at the keyboard. A written inventory goes stale, so the agent probes by shell every time or asks you, and picks a target by guesswork.
+
+**A shell runs around the agent that is already there.** The Codex or Claude Code installed on the target has what a remote run needs: the owner's login, the project's rules files, its own approval policy. An SSH session uses none of it. The orchestrator has to re-create those rules in its own prompts and permissions, and the result is a weaker agent than the one sitting idle on the machine.
+
+**Remote work has no policy layer.** An SSH key is all-or-nothing. Nothing on the target decides which repositories, commands, directories or network destinations a remote caller may use, nothing asks the human behind the orchestrator when a plan needs it, and nothing keeps a record the owner can verify. Remote runs therefore tend to be either unsupervised, with permissions skipped, or not attempted.
+
+**Keeping machines usable is manual work.** Install and log into the agent on each machine by hand, copy API keys into env files, upgrade each copy when the vendor ships, and learn about the breakage from a failed run.
+
+Why the tools at hand stop short:
+
+- **SSH, over any overlay**, gives the shell and nothing above it: no machine facts, no policy, no approval path, and it bypasses the local agent's identity. The overlay solves reachability, and Tailscale's peer identity is one reeve uses; what runs over it is still the open part.
+- **The vendors' remote modes** (Codex Remote SSH, Claude remote control) connect a human to the vendor's own agent on the human's own machine, through the vendor's own client. They do not describe the machine to a third-party orchestrator, do not cross vendors, and carry no policy for one.
+- **A2A, MCP, ACP, AHP** define tasks, tools, control and sessions between agents. None of them describes a machine: its facts, its owner's policy, the agent installed on it. An orchestrator speaking all four still reaches a device as a shell.
+
+What is missing is the device layer: the knowledge of what a machine is and may do, living on the machine and enforced there, with a path to the agent already installed on it. That is reeve.
+
+```
+ your machine                                the target
+ ┌─────────────────────────────┐             ┌─────────────────────────────────────┐
+ │ Claude Code · Codex · any   │             │ reeve serve                         │
+ │ MCP client                  │             │  card (signed) · fleet · policy     │
+ │   │ MCP over stdio          │  TLS, or    │  jobs · audit log (hash-chained)    │
+ │   ▼                         │  loopback   │     │               │               │
+ │ reeve mcp serve             │────────────▶│     ▼               ▼               │
+ │   16 tools                  │ every call  │  exec ──gates──▶ codex · claude     │
+ └─────────────────────────────┘ signed      │  (policy, approval) (own login,     │
+      │ approvals and events                ◀│                      own rules)     │
+      ▼                                      │  secrets: the OS keychain           │
+  your terminal                              └─────────────────────────────────────┘
+```
+
+
+| The problem | What reeve does |
+|---|---|
+| The orchestrator does not know what a machine has, and picks a target by guesswork | A signed card per machine, live-probed: OS, toolchains, which agents are installed and logged in, GPU, load, whether a human is at the keyboard. `place` selects by filter and returns the reason |
+| A shell bypasses the agent on the target; its login, rules and approvals are rebuilt in the orchestrator's prompts | `delegate` hands the goal to that agent, headless, under its own login and rules; its permission prompts come back to your terminal. Any orchestrator to any agent |
+| An SSH key is all-or-nothing; remote runs are unsupervised or not attempted | Default deny, four gates, an approval bound to the plan's hash, enforced by the daemon on the target, and a hash-chained audit log |
+| API keys copied into env files on every machine, and they surface in transcripts | Secrets in the target's OS keychain, named by profiles, never a tool argument, a card, an event or a log line |
+| A vendor relay, or one overlay as a prerequisite | Any IP network that reaches the machine. Identity from the network when it carries one (Tailscale peer identity, mTLS), otherwise a one-time pairing whose token arrives sealed. No relay |
+| Install, login and upgrades by hand on each machine | One line to install; `doctor` names what is missing and `setup` installs the vendor's agent with approval; a minisign-signed self-update hands the running job across the restart; `upgrade --rollback` undoes it |
 
 ## Install
 
@@ -24,7 +71,7 @@ Windows, PowerShell 5.1 or newer:
 powershell -NoProfile -ExecutionPolicy Bypass -Command "iex (iwr -UseBasicParsing https://github.com/EdwardShen125/reeve/releases/latest/download/install.ps1).Content"
 ```
 
-The script verifies the manifest's minisign signature against the release key pinned in it when `minisign` is installed (otherwise it checks the archive's sha256 against the manifest and says so), installs the one binary to `~/.reeve/bin` (`%LOCALAPPDATA%\reeve\bin` on Windows), prints the `PATH` line when the directory is not on `PATH`, and the next steps: `reeve doctor`, `reeve service install`, `reeve setup`. `REEVE_VERSION=v0.9.0` installs a version instead of the latest; `REEVE_INSTALL_DIR` chooses the directory. Homebrew and Scoop once the taps are public: `brew install --cask EdwardShen125/homebrew-tap/reeve`; `scoop bucket add reeve https://github.com/EdwardShen125/scoop-bucket && scoop install reeve`.
+The script verifies the manifest's minisign signature against the release key pinned in it when `minisign` is installed (otherwise it checks the archive's sha256 against the manifest and says so), installs the one binary to `~/.reeve/bin` (`%LOCALAPPDATA%\reeve\bin` on Windows), prints the `PATH` line when the directory is not on `PATH`, and the next steps: `reeve doctor`, `reeve service install`, `reeve setup`. `REEVE_VERSION=v0.9.0` installs a version instead of the latest; `REEVE_INSTALL_DIR` chooses the directory. Homebrew and Scoop: `brew install --cask EdwardShen125/homebrew-tap/reeve`; `scoop bucket add reeve https://github.com/EdwardShen125/scoop-bucket && scoop install reeve`.
 
 Or from source:
 
@@ -47,10 +94,6 @@ reeve jobs                     # on record; `reeve job <id> --events` for the st
 ```
 
 The shipped policy denies every exec plan: `doctor` names the first thing to allow. `make test race lint` is what CI runs.
-
-## The gap
-
-Vendors solved *human to remote agent*: Codex Remote SSH, Claude's remote control, the phone apps. Nobody solved *agent to device*. An orchestrator that SSHes into a Windows box bypasses the Codex living there (its login, its settings, its rules files, its approval flow) and has to model the machine's quirks itself. Reeve puts that knowledge back where it executes.
 
 ## What it looks like
 
@@ -225,8 +268,8 @@ RWRGFipeO5jWuG3AsCaGSp1t21grrUJHKW+l1REz1lUcufcItYaI19ys
 A release is one command on a tag, with the private key at `~/.minisign/reeve-release.key` and a GitHub login (`GITHUB_TOKEN`, or `gh auth token`); `REEVE_RELEASE_KEY`, `MINISIG_KEY` and `RELEASE_NOTES` (a notes file; GitHub's notes otherwise) override the defaults:
 
 ```sh
-git tag -a v0.9.0 -m 'reeve 0.9.0' && git push origin v0.9.0
-make release
+git tag -a vX.Y.Z -m 'reeve X.Y.Z' && git push origin vX.Y.Z
+make release RELEASE_NOTES=notes.md
 ```
 
 It refuses off a tag, on a dirty tree, without the key or without a login, then `goreleaser release --clean` builds the six targets, the archives and `checksums.txt`, and pushes the Homebrew cask and the Scoop manifest; `reeve release-manifest --dir dist` writes `dist/manifest.json` over the archives; `minisign -S` signs it under the release key; `gh release create` publishes the release with the archives, `checksums.txt`, `manifest.json`, `manifest.json.minisig`, `install.sh` and `install.ps1`. What anyone can check:
@@ -253,14 +296,13 @@ What users may rely on, in every version:
 
 ## Roadmap
 
-Landed: cards, placement, exec and delegate with approval routing, manifest-first transfer, pairing with signed requests, TLS listeners, profiles and secrets in the OS keychain, doctor, setup and the device login, and the signed self-update with its handoff and rollback; every `reeve.*` method of [PROTOCOL.md](PROTOCOL.md) section 7 is served, with a test per gate.
+Landed: cards, placement, exec and delegate with approval routing, manifest-first transfer, pairing with signed requests, TLS listeners, profiles and secrets in the OS keychain, doctor, setup and the device login, the signed self-update with its handoff and rollback, leases, and the daemon as a launchd, systemd or logon-task service; every `reeve.*` method of [PROTOCOL.md](PROTOCOL.md) section 7 is served, with a test per gate.
 
 Open:
 
 - Static peers over https, pinned to the node id. Today `discovery.static` pulls cards over plain `http://`, so a TLS-only listener is in `list` and `place` only through a trusted plaintext network; a paired node is reached by name regardless.
 - Fleet discovery beyond the static list (mDNS, Tailscale peers).
 - The upgrade handoff on a real Windows machine: CI compiles and tests the files there, and the restart has run on macOS and Linux.
-- The public flip at 1.0.
 
 ## License
 
