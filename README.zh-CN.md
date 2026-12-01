@@ -10,7 +10,7 @@ Reeve 是一个 MCP server：让 Claude Code、Codex 或任何 MCP client 在你
 
 每台机器一个 Go 二进制。它告诉编排器（调用 reeve 的 agent）这台机器**是什么**（一张签名、实时探测的卡片）、**可以做什么**（机器所有者的策略，在本地强制执行），并在目标机自己的登录态和审批流程下把活干了。
 
-[![Go Report Card](https://goreportcard.com/badge/github.com/EdwardShen125/reeve)](https://goreportcard.com/report/github.com/EdwardShen125/reeve) [![CI](https://github.com/EdwardShen125/reeve/actions/workflows/ci.yml/badge.svg)](https://github.com/EdwardShen125/reeve/actions/workflows/ci.yml) [![Release](https://img.shields.io/github/v/release/EdwardShen125/reeve)](https://github.com/EdwardShen125/reeve/releases) MIT · 单个 Go 二进制，无 cgo · macOS、Linux、Windows
+[![CI](https://github.com/EdwardShen125/reeve/actions/workflows/ci.yml/badge.svg)](https://github.com/EdwardShen125/reeve/actions/workflows/ci.yml) [![Release](https://img.shields.io/github/v/release/EdwardShen125/reeve)](https://github.com/EdwardShen125/reeve/releases) MIT · 单个 Go 二进制，无 cgo · macOS、Linux、Windows
 
 十六个 MCP 工具，全部已发布 · Claude Code、Codex 或任何 MCP client 发起调用；Codex 或 Claude Code 执行 · 一行安装，服务管理器保活，从签名 release 自升级 · 839 个测试，CI 在三种 OS 上跑。
 

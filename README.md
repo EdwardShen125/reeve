@@ -8,7 +8,7 @@ Reeve is the MCP server that lets Claude Code, Codex or any MCP client run work 
 
 One Go binary per machine. It tells an orchestrating agent what the machine **is** (a signed, live-probed card), what it **may do** (the owner's policy, enforced on the machine), and runs the work there under the target's own login and approval flow.
 
-[![Go Report Card](https://goreportcard.com/badge/github.com/EdwardShen125/reeve)](https://goreportcard.com/report/github.com/EdwardShen125/reeve) [![CI](https://github.com/EdwardShen125/reeve/actions/workflows/ci.yml/badge.svg)](https://github.com/EdwardShen125/reeve/actions/workflows/ci.yml) [![Release](https://img.shields.io/github/v/release/EdwardShen125/reeve)](https://github.com/EdwardShen125/reeve/releases) MIT · one Go binary, no cgo · macOS, Linux, Windows
+[![CI](https://github.com/EdwardShen125/reeve/actions/workflows/ci.yml/badge.svg)](https://github.com/EdwardShen125/reeve/actions/workflows/ci.yml) [![Release](https://img.shields.io/github/v/release/EdwardShen125/reeve)](https://github.com/EdwardShen125/reeve/releases) MIT · one Go binary, no cgo · macOS, Linux, Windows
 
 Sixteen MCP tools, all shipped · Claude Code, Codex or any MCP client calls; Codex or Claude Code executes · one line to install, a service manager keeps it up, it upgrades itself from a signed release · 839 tests, run on all three OSes in CI.
 
