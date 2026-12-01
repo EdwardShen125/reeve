@@ -10,9 +10,10 @@ One Go binary per machine. It tells an orchestrating agent what the machine **is
 
 [![CI](https://github.com/EdwardShen125/reeve/actions/workflows/ci.yml/badge.svg)](https://github.com/EdwardShen125/reeve/actions/workflows/ci.yml) [![Release](https://img.shields.io/github/v/release/EdwardShen125/reeve)](https://github.com/EdwardShen125/reeve/releases) MIT · one Go binary, no cgo · macOS, Linux, Windows
 
-Sixteen MCP tools, all shipped · Claude Code, Codex or any MCP client calls; Codex or Claude Code executes · one line to install, a service manager keeps it up, it upgrades itself from a signed release · 839 tests, run on all three OSes in CI.
+**16** MCP tools, all shipped · **839** tests, run on **3** OSes in CI · **1** Go binary, no cgo · installs in one line, upgrades itself from a signed release
 
-Quick links: [The problem](#the-problem) · [Who it is for](#who-it-is-for) · [Install](#install) · [Two machines in ten commands](#two-machines-in-ten-commands) · [Verbs](#verbs) · [Tools](#tools) · [Security](#security) · [Why not X](#why-not-x) · [Contracts](#contracts) · [Publishing a release](#publishing-a-release) · [Roadmap](#roadmap) · [Contributing](CONTRIBUTING.md) · [DESIGN.md](DESIGN.md) · [PROTOCOL.md](PROTOCOL.md) · [ARCHITECTURE.md](ARCHITECTURE.md) · [THREAT_MODEL.md](THREAT_MODEL.md)
+Quick links: [The problem](#the-problem) · [Who&nbsp;it&nbsp;is&nbsp;for](#who-it-is-for) · [Install](#install) · [Two&nbsp;machines&nbsp;in&nbsp;ten&nbsp;commands](#two-machines-in-ten-commands) · [Verbs](#verbs) · [Tools](#tools) · [Security](#security) · [Why&nbsp;not&nbsp;X](#why-not-x) · [Contracts](#contracts) · [Roadmap](#roadmap)  
+Docs: [CONTRIBUTING.md](CONTRIBUTING.md) · [DESIGN.md](DESIGN.md) · [PROTOCOL.md](PROTOCOL.md) · [ARCHITECTURE.md](ARCHITECTURE.md) · [THREAT_MODEL.md](THREAT_MODEL.md) · [Publishing&nbsp;a&nbsp;release](#publishing-a-release)
 
 Pre-release. Everything below is in the binary at `HEAD`; the roadmap lists what is not.
 
@@ -37,26 +38,26 @@ Why the tools at hand stop short:
 What is missing is a layer between the orchestrator and the machine — call it the device layer: the knowledge of what a machine is and may do, living on the machine and enforced there, with a path to the agent already installed on it. That is what reeve is.
 
 ```mermaid
-flowchart LR
+flowchart TD
     ORCH["Claude Code · Codex<br/>any MCP client"]
+    H(("you"))
     subgraph YOUR["your machine"]
         PROXY["reeve mcp serve<br/>the sixteen tools"]
     end
     subgraph TARGET["the target"]
         D["reeve serve<br/>card · fleet · policy<br/>jobs · audit log"]
+        K[("OS keychain<br/>secrets")]
         E["exec<br/>a command"]
         A["codex · claude<br/>their login, rules, approvals"]
-        K[("OS keychain<br/>secrets")]
     end
-    H(("you"))
+    ORCH -- "approves at its prompt" --- H
     ORCH -- "MCP over stdio" --> PROXY
     PROXY -- "TLS, or loopback<br/>every call signed" --> D
+    D --- K
     D -- "policy gates, approval" --> E
     D -- "delegate, the same gates" --> A
-    D --- K
     D -. "approval requests, job events" .-> PROXY
     PROXY -.-> ORCH
-    ORCH -- "approves at its prompt" --- H
 ```
 
 | The problem | What reeve does |
@@ -77,7 +78,11 @@ flowchart LR
 
 ## Install
 
-Binaries for linux, darwin and windows, amd64 and arm64, are on the [releases page](https://github.com/EdwardShen125/reeve/releases) with checksums, a signed `manifest.json`, and a `reeve` that upgrades itself from them. macOS and Linux, one line:
+Binaries for linux, darwin and windows, amd64 and arm64, are on the [releases page](https://github.com/EdwardShen125/reeve/releases) with checksums, a signed `manifest.json`, and a `reeve` that upgrades itself from them.
+
+### One line
+
+macOS and Linux:
 
 ```sh
 curl -fsSL https://github.com/EdwardShen125/reeve/releases/latest/download/install.sh | sh
@@ -89,7 +94,9 @@ Windows, PowerShell 5.1 or newer:
 powershell -NoProfile -ExecutionPolicy Bypass -Command "iex (iwr -UseBasicParsing https://github.com/EdwardShen125/reeve/releases/latest/download/install.ps1).Content"
 ```
 
-The script verifies the manifest's minisign signature against the release key pinned in it when `minisign` is installed (otherwise it checks the archive's sha256 against the manifest and says so), installs the one binary to `~/.reeve/bin` (`%LOCALAPPDATA%\reeve\bin` on Windows), prints the `PATH` line when the directory is not on `PATH`, and the next steps: `reeve doctor`, `reeve service install`, `reeve setup`. `REEVE_VERSION=v0.9.1` installs a version instead of the latest; `REEVE_INSTALL_DIR` chooses the directory. Homebrew, or Scoop on Windows:
+The script verifies the manifest's minisign signature against the release key pinned in it when `minisign` is installed (otherwise it checks the archive's sha256 against the manifest and says so), installs the one binary to `~/.reeve/bin` (`%LOCALAPPDATA%\reeve\bin` on Windows), prints the `PATH` line when the directory is not on `PATH`, and the next steps: `reeve doctor`, `reeve service install`, `reeve setup`. `REEVE_VERSION=v0.9.1` installs a version instead of the latest; `REEVE_INSTALL_DIR` chooses the directory.
+
+### Homebrew or Scoop
 
 ```sh
 brew install --cask EdwardShen125/homebrew-tap/reeve
@@ -99,13 +106,15 @@ brew install --cask EdwardShen125/homebrew-tap/reeve
 scoop bucket add reeve https://github.com/EdwardShen125/scoop-bucket; scoop install reeve
 ```
 
-Or from source (the build carries no release key, so `reeve upgrade` refuses from it; the releases carry the key):
+### From source
+
+The build carries no release key, so `reeve upgrade` refuses from it; the releases carry the key:
 
 ```sh
 go install github.com/EdwardShen125/reeve/cmd/reeve@latest
 ```
 
-What runs where:
+### What runs where
 
 | | macOS | Linux | Windows |
 |---|---|---|---|
@@ -117,7 +126,7 @@ What runs where:
 
 Agents: Codex (`codex-cli` 0.144.6: a real delegate job ran) and Claude Code (2.1.296: detected, its login state read, a delegate job ending `auth_required` on a real machine; the turn protocol against the vendor's documented shape).
 
-Five minutes, one machine:
+### Five minutes, one machine
 
 ```sh
 mkdir -p ~/reeve/config
@@ -129,10 +138,13 @@ policy:
     allow: ["go test*", "go version"]  # pre-approved; anything else asks you
 EOF
 
-reeve serve &                  # the daemon: 127.0.0.1:4747 on the network, ~/reeve/run/control.sock for the owner
-                               # (reeve service install has launchd or systemd keep it running instead)
-reeve setup                    # registers reeve in the Claude Code and Codex it finds, through their own CLIs
-reeve doctor                   # what is wrong here, each finding with the exact fix; a newer release when there is one
+# the daemon: 127.0.0.1:4747 on the network, ~/reeve/run/control.sock for the owner;
+# reeve service install has launchd or systemd keep it running instead
+reeve serve &
+# registers reeve in the Claude Code and Codex it finds, through their own CLIs
+reeve setup
+# what is wrong here, each finding with the exact fix; a newer release when there is one
+reeve doctor
 ```
 
 Then open Claude Code or Codex in any project and ask it to run `go version` on this machine in `home://src`. It calls `exec`; `go version` is pre-approved, so the job runs and the output comes back in the agent's answer. Ask for `uname -a` and `exec` answers `approval_required`: the agent shows you the request — the command, the directory, the options — and waits for your word; say *allow once*, it calls `approve`, and the job runs. What ran is on record: `reeve jobs`, `reeve job <id> --events`, `reeve audit verify`.
@@ -143,8 +155,10 @@ The same gates from the terminal, for when no agent is around — the CLI is the
 
 ```sh
 reeve probe                                                    # this machine's signed card, as JSON
-reeve policy explain --cmd "go test ./..." --cwd home://src    # allowed, needs approval, or refused: before anything runs
-reeve exec --cwd home://src -- 'go test ./...'                 # asks at the terminal; exits with the job's code
+# allowed, needs approval, or refused: before anything runs
+reeve policy explain --cmd "go test ./..." --cwd home://src
+# asks at the terminal; exits with the job's code
+reeve exec --cwd home://src -- 'go test ./...'
 ```
 
 ## What it looks like
@@ -181,25 +195,22 @@ The same job as a sequence — the part that matters is where the permission pro
 sequenceDiagram
     autonumber
     participant O as orchestrator
-    participant P as reeve proxy
     participant D as reeve daemon
     participant A as codex on the target
     participant Y as you
-    O->>P: delegate(target, agent, task, sync)
-    P->>D: JSON-RPC, signed under the caller's node key
+    O->>D: delegate(target, agent,<br/>task, sync), JSON-RPC<br/>signed under the caller's node key
     D->>D: gates 1–3: paired, delegate on the surface, policy allows
-    D->>A: start headless, under its own login
-    A-->>D: events: edits, tool calls, output
-    D-->>O: job_events, normalized
-    A->>D: permission requested: dotnet tool restore (egress)
-    D-->>O: approval_required, with the plan's hash
-    O->>Y: Codex on win11-pro wants network access. Allow?
+    D->>A: start headless,<br/>under its own login
+    A-->>D: events: edits,<br/>tool calls, output
+    D-->>O: job_events,<br/>normalized
+    A->>D: permission requested:<br/>dotnet tool restore (egress)
+    D-->>O: approval_required,<br/>with the plan's hash
+    O->>Y: Codex on win11-pro<br/>wants network access.<br/>Allow?
     Y->>O: once
-    O->>P: approve(jobId, requestId, option)
-    P->>D: approvals.decide, signed
+    O->>D: approve(jobId,<br/>requestId, option), signed
     D->>A: allowed, once
-    A-->>D: 212/212 passed, diff, TestResults.trx
-    D-->>O: job completed, artifacts as resources
+    A-->>D: 212/212 passed, diff,<br/>TestResults.trx
+    D-->>O: job completed,<br/>artifacts as resources
 ```
 
 ## Two machines in ten commands
@@ -209,26 +220,35 @@ A target at `192.168.1.20` that will run the work, and the machine where Claude 
 On the target:
 
 ```sh
-reeve serve --home ~/reeve --listen 192.168.1.20:4747   # not loopback, so TLS: the certificate's key is the node key
-reeve hello --home ~/reeve                               # this node's id (ed19:…) over the control socket
-reeve pending list --home ~/reeve                        # once the caller has asked (next block): id, node id, surfaces
-reeve pending approve p-1a2b3c4d5e6 --surface exec,delegate,transfer --home ~/reeve   # the owner decides; --owner makes the node an owner
+# not loopback, so TLS: the certificate's key is the node key
+reeve serve --home ~/reeve --listen 192.168.1.20:4747
+# this node's id (ed19:…) over the control socket
+reeve hello --home ~/reeve
+# once the caller has asked (next block): id, node id, surfaces
+reeve pending list --home ~/reeve
+# the owner decides; --owner makes the node an owner
+reeve pending approve p-1a2b3c4d5e6 --surface exec,delegate,transfer --home ~/reeve
 ```
 
 On the caller:
 
 ```sh
-reeve serve --home ~/reeve &                             # the proxy and the one-shot verbs reach this daemon over its control socket
+# the proxy and the one-shot verbs reach this daemon over its control socket
+reeve serve --home ~/reeve &
 reeve pair request --to https://192.168.1.20:4747 --surface exec,delegate,transfer --home ~/reeve
 ```
 
 `pair request` prints the pairing id, the node id the target presented over its self-signed certificate (compare it with `reeve hello` on that machine before approving), the exact approve command, and then waits; once approved it prints `paired with <name> (<nodeId>)` and stores the credential in `~/reeve/identity/pairings.json`: the token arrived sealed to the caller's X25519 key, never in the clear. Back on the caller:
 
 ```sh
-reeve hello https://192.168.1.20:4747 --home ~/reeve      # pinned to the paired node id through the stored credential
-reeve list https://192.168.1.20:4747 --home ~/reeve         # the target's fleet view, through the stored credential
-reeve setup --home ~/reeve                                # claude mcp add / codex mcp add, through the vendors' own CLIs
-reeve exec --home ~/reeve --cwd home://src -- 'go version'   # the CLI fallback, through the gates, as a check
+# pinned to the paired node id through the stored credential
+reeve hello https://192.168.1.20:4747 --home ~/reeve
+# the target's fleet view, through the stored credential
+reeve list https://192.168.1.20:4747 --home ~/reeve
+# claude mcp add / codex mcp add, through the vendors' own CLIs
+reeve setup --home ~/reeve
+# the CLI fallback, through the gates, as a check
+reeve exec --home ~/reeve --cwd home://src -- 'go version'
 ```
 
 Start Claude Code or Codex in a project on the caller: it launches `reeve mcp serve --home ~/reeve`, and the agent sees the sixteen tools below. A call whose `target` names another node goes there with the credential the caller holds for it (bearer plus a signature under the caller's node key, the server pinned to its node id). An approval on another node is the owner's surface there: it works when that node paired the caller with `--owner`, and the refusal says so.
@@ -239,12 +259,19 @@ Secrets and profiles, when a job needs them: `reeve secret set LLAM_KEY < ~/.lla
 
 Day to day an MCP client calls the tools in [Tools](#tools); the CLI is the fallback — `exec` when no agent is around — and the owner's tools: pairing, approvals from another terminal, `service`, `upgrade`. Every verb takes `--home` (the data root; `$REEVE_HOME`, else `~/reeve`); the table lists the other flags.
 
+### The daemon and the fleet
+
 | Verb | Does |
 |---|---|
 | `serve [--listen IP:4747] [--log-level debug\|info\|warn\|error]` | the daemon: the control socket for the owner, the network listener (plaintext on loopback or a trusted network, TLS elsewhere), one start-up line naming the transport, the address, the node id and the certificate fingerprint |
 | `probe` | this machine's signed card, as JSON, then exit |
 | `hello [target] [--pinned-node ed19:…]` | `reeve.hello`; by default this machine's daemon over the control socket; an `https://` target is pinned to a node id, or met for the first time over a self-signed leaf (and with a stored credential, called again as the paired principal) |
 | `list [target]` | the fleet a daemon sees: itself and its peers |
+
+### Jobs and approvals
+
+| Verb | Does |
+|---|---|
 | `exec [--cwd DIR] [--env KEY=VALUE]... [--timeout-sec N] [--egress] -- <command>` | run a command on this machine through the gates; asks at the terminal (or from `reeve approvals` + `reeve approve`); exits with the job's code |
 | `jobs [state]` | jobs on record, newest first |
 | `job <jobId> [--events]` | a job record, and with `--events` its events, one JSON line each |
@@ -252,6 +279,11 @@ Day to day an MCP client calls the tools in [Tools](#tools); the CLI is the fall
 | `approve <jobId> <requestId> [--option ID\|cancel]` | answer one with an option it offered, or cancel |
 | `audit verify` | check the hash chain; name the first line that does not hold |
 | `policy explain --cmd "…" [--cwd DIR] [--timeout-sec N] [--egress]` or `--delegate AGENT [--repo REPO]` | what the policy would do with a command or a delegate plan, before anything runs |
+
+### Pairing
+
+| Verb | Does |
+|---|---|
 | `pair request --to URL --surface exec[,delegate\|transfer] [--name NAME] [--no-wait] [--pinned-node ed19:…]` | ask a target to pair with this machine; prints the id and the approve command, then waits and stores the credential (`--no-wait` returns at once) |
 | `pair poll --to URL --pairing ID [--pinned-node ed19:…]` | collect the token of a request made earlier, or hear that it is still pending or denied |
 | `pending list` | pairing requests waiting for a decision or for their pickup |
@@ -259,12 +291,22 @@ Day to day an MCP client calls the tools in [Tools](#tools); the CLI is the fall
 | `pending deny <pairingId>` | deny; the caller's poll hears `denied` |
 | `pairings` | the nodes paired with this machine |
 | `revoke <nodeId>` | drop a pairing; its token and key stop working together |
+
+### Secrets, profiles, agents
+
+| Verb | Does |
+|---|---|
 | `secret set NAME [--target T]` · `secret rm NAME [--target T]` · `secret ls [--target T]` | a secret a profile names: from stdin, in the target's OS keychain, never printed; `--target` needs that node to have approved this machine as an owner |
 | `profile list` · `profile set <name> <file>` | the profiles kept beside `reeve.yaml` (model, provider, env, named secrets), never a value |
 | `agent configure <profile> [--target T] [--no-verify] [--wait\|--no-wait]` | the machine's default agent profile, switched after one verify call per agent, rolled back on a failure |
 | `agent login AGENT [--target T]` | codex: the device login's URL and code, then the end; claude: the setup-token finding (its login needs a pasted code) |
 | `setup [AGENT] [--target T] [--dry-run] [--scope user\|project] [--wait\|--no-wait]` | with an AGENT: the vendor's official installer on the target through the gates, approval always, the card re-probed; without: register reeve into the Claude Code and Codex it finds, through `claude mcp add` and `codex mcp add` (`--scope` is Claude Code's; Codex has one scope) |
 | `doctor [--target T]` | the findings, each with the exact fix: an agent missing or logged out, a profile's endpoint not answering, plaintext on a non-loopback listen, a named secret not set, no exec root allowed; `reeve outdated` with fix `reeve upgrade` when the signed manifest names a newer release (`upgrade.check`, on by default; a fetch that fails is not a finding) |
+
+### Service and upgrades
+
+| Verb | Does |
+|---|---|
 | `service install\|uninstall\|status [--home H] [--listen ADDR]` | register the daemon with the user's service manager (a LaunchAgent on macOS, a systemd user unit on Linux, a logon task on Windows), per user, no administrator: the unit runs the reeve that installed it as `serve --home <H>`; `status` exits 0 running, 1 registered and not running, 3 not registered. Under launchd or systemd a self-update stops for the manager's restart instead of starting the new daemon itself |
 | `upgrade [VERSION] [--target T] [--wait]` | the signed release, verified against the key pinned in the binary, one approval of kind `upgrade`, then the swap and the restart; the stream resumes across the restart |
 | `upgrade --rollback` | put `reeve.prev` back and restart as it; the owner's own machine |
@@ -309,16 +351,16 @@ sequenceDiagram
     participant R as releases
     participant N as new reeve
     Y->>O: reeve upgrade
-    O->>R: GET manifest.json and its signature
+    O->>R: GET manifest.json<br/>and its signature
     O->>O: verify against the pinned key, hash the archive
-    O-->>Y: approval of kind upgrade: the version, the hash
+    O-->>Y: approval of kind upgrade:<br/>the version, the hash
     Y->>O: allow
-    O->>N: install beside itself, must print the new version
-    O->>N: the handoff: the running job, by env or by the marker
+    O->>N: install beside itself,<br/>it must print the new version
+    O->>N: the handoff: the running job,<br/>by env or by the marker
     O->>O: stop, reeve.prev kept
     N->>N: serve, the event stream resumes
     N-->>Y: reeve X.Y.Z is serving
-    Note over O,N: a failed self-check leaves the old binary serving, and reeve upgrade --rollback puts reeve.prev back
+    Note over O,N: a failed self-check leaves the old binary serving,<br/>and reeve upgrade --rollback puts reeve.prev back
 ```
 
 ## Tools
@@ -353,15 +395,15 @@ A remote-exec daemon is a botnet primitive, so the defaults are the product: def
 ```mermaid
 flowchart TD
     C["a call from an orchestrator"] --> G1{"gate 1 · pairing<br/>is this principal known?"}
-    G1 -- "no" --> R1["refused: the pairing rule"]
+    G1 -- "no: the pairing rule" --> R["refused,<br/>the rule named"]
     G1 -- "yes" --> G2{"gate 2 · command surface<br/>what may this caller call?"}
-    G2 -- "not this method" --> R2["refused: the surface rule"]
-    G2 -- "yes" --> G3{"gate 3 · node policy<br/>repos · commands · directories · egress · duration"}
-    G3 -- "outside the allowlists" --> R3["refused: the policy rule"]
+    G2 -- "not this method: the surface rule" --> R
+    G2 -- "yes" --> G3{"gate 3 · node policy<br/>repos · commands · dirs<br/>egress · duration"}
+    G3 -- "outside the allowlists: the policy rule" --> R
     G3 -- "allowed" --> RUN["the stored plan runs"]
-    G3 -- "needs a human" --> G4{"gate 4 · approval<br/>the exact plan's hash is shown"}
+    G3 -- "needs a human" --> G4{"gate 4 · approval<br/>the exact plan's hash"}
     G4 -- "a changed plan re-asks" --> G4
-    G4 -- "deny or cancel" --> R4["not run: the decision is on record"]
+    G4 -- "deny or cancel: on record" --> R
     G4 -- "allow, an option it offered" --> RUN
     RUN --> A["the audit row, then the job's end"]
 ```
