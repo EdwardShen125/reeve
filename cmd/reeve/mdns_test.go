@@ -51,7 +51,7 @@ func (f *fakeMDNS) Browse(ctx context.Context, _, _ string, entries chan<- *zero
 	return nil
 }
 
-func (f *fakeMDNS) RegisterProxy(instance, _, _ string, port int, host string, ips, text []string, _ []net.Interface) (discover.Registrar, error) {
+func (f *fakeMDNS) RegisterProxy(instance, _, _ string, port int, host string, ips, text []string, _ []net.Interface) (discover.Advertisement, error) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	e := zeroconf.NewServiceEntry(instance, discover.Service, "local.")
@@ -75,9 +75,18 @@ const selfID = "ed19:0000000000000001"
 // record is what a browser sees from a node: SRV, TXT and A in one packet.
 func record(name, node string, ip net.IP) *zeroconf.ServiceEntry {
 	in := discover.Instance{Name: name, NodeID: node, Proto: wire.ProtocolVersion, Ver: "0.0.0-test", Addrs: []net.IP{ip}, Port: 4747}
-	s := zeroconf.NewServiceEntry(name, discover.Service, "local.")
+	s := zeroconf.NewServiceEntry(in.Label(), discover.Service, "local.")
 	s.Port, s.AddrIPv4, s.Text = 4747, []net.IP{ip}, in.TXT()
 	return s
+}
+
+// run is mdnsRun with the listener's facts filled in and f as the socket.
+func run(t *testing.T, ctx context.Context, cfg *config.Config, addr string, secure bool, peers *fleet.Fleet, f *fakeMDNS, log *slog.Logger) {
+	t.Helper()
+	prev := mdnsResolver
+	mdnsResolver = f
+	t.Cleanup(func() { mdnsResolver = prev })
+	mdnsRun(ctx, mdnsOptions{cfg: cfg, self: selfID, peers: peers, log: log, addr: addr, secure: secure})
 }
 
 func TestMDNSRunAdvertisesWhenOthersCanReachIt(t *testing.T) {
@@ -88,15 +97,27 @@ func TestMDNSRunAdvertisesWhenOthersCanReachIt(t *testing.T) {
 	peers := fleet.New(fleet.Options{Self: selfID, SelfName: "mac-studio", Log: quietLog()})
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
-	mdnsRun(ctx, cfg, cfg.Listen, selfID, peers, quietLog(), f)
+	run(t, ctx, cfg, cfg.Listen, true, peers, f, quietLog())
 
+	deadline := time.Now().Add(3 * time.Second)
+	for time.Now().Before(deadline) {
+		f.mu.Lock()
+		n := len(f.register)
+		f.mu.Unlock()
+		if n == 1 {
+			break
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
 	f.mu.Lock()
 	reg, ips := f.register, f.ips
 	f.mu.Unlock()
 	if len(reg) != 1 {
 		t.Fatalf("registered %d times, want once", len(reg))
 	}
-	if reg[0].Instance != "mac-studio" || reg[0].Port != 4747 || reg[0].HostName != "mac-studio.reeve.local." ||
+	// The instance label carries the node id's first digits, so two
+	// machines with one name do not collide on the wire.
+	if reg[0].Instance != "mac-studio-000000" || reg[0].Port != 4747 || reg[0].HostName != "mac-studio-000000.reeve.local." ||
 		strings.Join(ips[0], ",") != "192.168.1.20" ||
 		strings.Join(reg[0].Text, "|") != "node="+selfID+"|proto="+wire.ProtocolVersion+"|name=mac-studio|ver=0.0.0-dev" {
 		t.Fatalf("advertised %+v %v %v", reg[0], ips, reg[0].Text)
@@ -107,7 +128,7 @@ func TestMDNSRunAdvertisesWhenOthersCanReachIt(t *testing.T) {
 	f.mu.Lock()
 	f.records = []*zeroconf.ServiceEntry{record("laptop", other, net.IPv4(192, 168, 1, 30)), record("mac-studio", selfID, net.IPv4(192, 168, 1, 20))}
 	f.mu.Unlock()
-	deadline := time.Now().Add(3 * time.Second)
+	deadline = time.Now().Add(3 * time.Second)
 	for time.Now().Before(deadline) {
 		if p := peers.Peers(); len(p) == 1 && p[0] == "https://192.168.1.30:4747" {
 			break
@@ -138,7 +159,7 @@ func TestMDNSRunStaysQuietOnLoopbackAndWhenOff(t *testing.T) {
 	peers := fleet.New(fleet.Options{Self: selfID, SelfName: "mac-studio", Log: quietLog()})
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
-	mdnsRun(ctx, cfg, "127.0.0.1:4747", selfID, peers, quietLog(), f)
+	run(t, ctx, cfg, "127.0.0.1:4747", true, peers, f, quietLog())
 	time.Sleep(50 * time.Millisecond)
 	f.mu.Lock()
 	n := len(f.register)
@@ -146,8 +167,18 @@ func TestMDNSRunStaysQuietOnLoopbackAndWhenOff(t *testing.T) {
 	if n != 0 {
 		t.Fatalf("a loopback listener was advertised %d times", n)
 	}
+	// A plaintext listener on a trusted network is not advertised: a
+	// record is a promise of TLS.
+	run(t, ctx, cfg, "192.168.1.20:4747", false, peers, f, quietLog())
+	time.Sleep(50 * time.Millisecond)
+	f.mu.Lock()
+	n = len(f.register)
+	f.mu.Unlock()
+	if n != 0 {
+		t.Fatalf("a plaintext listener was advertised %d times", n)
+	}
 	cfg.Discovery.MDNS = false
-	mdnsRun(ctx, cfg, "192.168.1.20:4747", selfID, peers, quietLog(), f)
+	run(t, ctx, cfg, "192.168.1.20:4747", true, peers, f, quietLog())
 	time.Sleep(50 * time.Millisecond)
 	f.mu.Lock()
 	n = len(f.register)
@@ -220,5 +251,37 @@ func TestPairRequestResolvesANameThroughTheDaemon(t *testing.T) {
 	err = root.ExecuteContext(context.Background())
 	if err == nil || !strings.Contains(err.Error(), "knows no node by that name") {
 		t.Fatalf("unknown name: %v", err)
+	}
+}
+
+// A --to that names two cached nodes is refused with both addresses, and
+// the node id is the way out.
+func TestPairRequestRefusesAnAmbiguousName(t *testing.T) {
+	now := time.Now().UTC()
+	fl := fleet.New(fleet.Options{})
+	for addr, id := range map[string]string{"https://10.0.0.5:4747": "ed19:0a0b0c0d0e0f1011", "https://10.0.0.6:4747": "ed19:0a0b0c0d0e0f1022"} {
+		peer := card.Build(card.BuildInput{NodeID: id, Name: "mac-studio", Now: now})
+		v := card.StrangerView(peer)
+		if err := fl.Put(addr, wire.Card{Schema: v.Schema, NodeID: v.NodeID, Name: v.Name, OS: v.OS, Presence: v.Presence, Trimmed: v.Trimmed}, now); err != nil {
+			t.Fatal(err)
+		}
+	}
+	home := startDaemonWithFleet(t, fl)
+	var out, errOut bytes.Buffer
+	root := newRootCmd(&out)
+	root.SetErr(&errOut)
+	root.SetArgs([]string{"pair", "request", "--to", "mac-studio", "--home", home, "--no-wait"})
+	err := root.ExecuteContext(context.Background())
+	if err == nil || !strings.Contains(err.Error(), "more than one node") || !strings.Contains(err.Error(), "10.0.0.6") {
+		t.Fatalf("an ambiguous name was not refused with both: %v\n%s%s", err, out.String(), errOut.String())
+	}
+	out.Reset()
+	errOut.Reset()
+	root = newRootCmd(&out)
+	root.SetErr(&errOut)
+	root.SetArgs([]string{"pair", "request", "--to", "ed19:0a0b0c0d0e0f1022", "--home", home, "--no-wait"})
+	err = root.ExecuteContext(context.Background())
+	if err == nil || !strings.Contains(err.Error(), "10.0.0.6:4747") {
+		t.Fatalf("the node id did not resolve: %v\n%s%s", err, out.String(), errOut.String())
 	}
 }

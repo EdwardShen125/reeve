@@ -1,7 +1,9 @@
 package discover
 
 import (
+	"bytes"
 	"context"
+	"errors"
 	"io"
 	"log/slog"
 	"net"
@@ -25,13 +27,13 @@ func TestInstanceRecord(t *testing.T) {
 			"plain",
 			Instance{Name: "mac-studio", NodeID: "ed19:0123456789abcdef", Proto: "1", Ver: "0.9.1", Port: 4747},
 			[]string{"node=ed19:0123456789abcdef", "proto=1", "name=mac-studio", "ver=0.9.1"},
-			"mac-studio", "mac-studio.reeve.local.",
+			"mac-studio-012345", "mac-studio-012345.reeve.local.",
 		},
 		{
 			"folds what a label cannot carry",
 			Instance{Name: "win 11.pro", NodeID: "ed19:0123456789abcdef", Proto: "1", Port: 4747},
 			[]string{"node=ed19:0123456789abcdef", "proto=1", "name=win 11.pro", "ver="},
-			"win-11-pro", "win-11-pro.reeve.local.",
+			"win-11-pro-012345", "win-11-pro-012345.reeve.local.",
 		},
 		{
 			"empty name is the node id",
@@ -53,8 +55,17 @@ func TestInstanceRecord(t *testing.T) {
 			}
 		})
 	}
+	// Two nodes with one name get labels that differ where the name does.
+	a := Instance{Name: "mac-studio", NodeID: "ed19:0123456789abcdef"}
+	b := Instance{Name: "mac-studio", NodeID: "ed19:fedcba9876543210"}
+	if a.Label() == b.Label() {
+		t.Fatalf("two same-named nodes share the label %q", a.Label())
+	}
 	if got := (Instance{Name: "x", NodeID: "ed19:0123456789abcdef", Addr: net.IPv4(192, 168, 1, 20), Port: 4747}).Peer(); got != "https://192.168.1.20:4747" {
 		t.Fatalf("Peer() = %q", got)
+	}
+	if got := Printable("a\x1b[2Jb\x00"); got != "a [2Jb " {
+		t.Fatalf("Printable() = %q", got)
 	}
 }
 
@@ -76,8 +87,8 @@ func TestParseTXT(t *testing.T) {
 		{"another protocol", []string{"node=ed19:0123456789abcdef", "proto=8"}, 4747, lan, "", "protocol"},
 		{"no address", good, 4747, nil, "", "no IPv4"},
 		{"v6 only", good, 4747, net.ParseIP("fe80::1"), "", "no IPv4"},
+		{"loopback", good, 4747, net.IPv4(127, 0, 0, 1), "", "not one another machine"},
 		{"no port", good, 0, lan, "", "port"},
-		{"no ver is fine", []string{"node=ed19:0123456789abcdef", "proto=7", "name=x"}, 4747, lan, "x", ""},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
@@ -100,8 +111,9 @@ func TestParseTXT(t *testing.T) {
 			}
 		})
 	}
-	if _, err := ParseTXT([]string{"node=ed19:0123456789abcdef", "proto=7", "ver=$(rm -rf)"}, "x", 4747, lan, "7"); err != nil {
-		t.Fatal(err)
+	in, err := ParseTXT([]string{"node=ed19:0123456789abcdef", "proto=7", "ver=$(rm -rf)"}, "x", 4747, lan, "7")
+	if err != nil || in.Ver != "" {
+		t.Fatalf("a ver that is not a version: %+v %v", in, err)
 	}
 }
 
@@ -122,11 +134,14 @@ func TestPickIPv4(t *testing.T) {
 }
 
 // fakeResolver stands in for the multicast socket: what the advertiser
-// asked for, and the records a browser sees.
+// asked for, and the records a browser sees; the first failN registrations
+// fail, and browseErr makes every browse fail.
 type fakeResolver struct {
-	mu       sync.Mutex
-	register []*registered
-	browses  int
+	mu        sync.Mutex
+	register  []*registered
+	browses   int
+	failN     int
+	browseErr error
 	// records is closed after they are delivered, as zeroconf does when
 	// its socket fails.
 	records []*zeroconf.ServiceEntry
@@ -142,8 +157,11 @@ type registered struct {
 func (f *fakeResolver) Browse(ctx context.Context, _, _ string, entries chan<- *zeroconf.ServiceEntry) error {
 	f.mu.Lock()
 	f.browses++
-	recs := f.records
+	recs, berr := f.records, f.browseErr
 	f.mu.Unlock()
+	if berr != nil {
+		return berr
+	}
 	go func() {
 		defer close(entries)
 		for _, r := range recs {
@@ -157,11 +175,14 @@ func (f *fakeResolver) Browse(ctx context.Context, _, _ string, entries chan<- *
 	return nil
 }
 
-func (f *fakeResolver) RegisterProxy(instance, _, _ string, port int, host string, ips, text []string, _ []net.Interface) (Registrar, error) {
+func (f *fakeResolver) RegisterProxy(instance, _, _ string, port int, host string, ips, text []string, _ []net.Interface) (Advertisement, error) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
-	reg := &registered{instance: instance, host: host, port: port, ips: ips, text: text}
-	f.register = append(f.register, reg)
+	f.register = append(f.register, &registered{instance: instance, host: host, port: port, ips: ips, text: text})
+	if len(f.register) <= f.failN {
+		return nil, errors.New("no multicast interface")
+	}
+	reg := f.register[len(f.register)-1]
 	return shutdownFunc{func() { f.mu.Lock(); reg.shutdown = true; f.mu.Unlock() }}, nil
 }
 
@@ -171,47 +192,80 @@ func (s shutdownFunc) Shutdown() { s.fn() }
 
 func quiet() *slog.Logger { return slog.New(slog.NewTextHandler(io.Discard, nil)) }
 
+func logging(buf *bytes.Buffer) *slog.Logger {
+	return slog.New(slog.NewTextHandler(buf, &slog.HandlerOptions{Level: slog.LevelDebug}))
+}
+
+// fastRetries shortens the retry waits for one test.
+func fastRetries(t *testing.T) {
+	t.Helper()
+	prev := RetryDelay
+	RetryDelay = 20 * time.Millisecond
+	t.Cleanup(func() { RetryDelay = prev })
+}
+
+func waitFor(t *testing.T, what string, cond func() bool) {
+	t.Helper()
+	deadline := time.Now().Add(5 * time.Second)
+	for time.Now().Before(deadline) {
+		if cond() {
+			return
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	t.Fatalf("%s did not happen", what)
+}
+
 func TestAdvertise(t *testing.T) {
 	f := &fakeResolver{}
 	in := Instance{Name: "mac-studio", NodeID: "ed19:0123456789abcdef", Proto: "7", Ver: "0.9.1", Addrs: []net.IP{net.IPv4(192, 168, 1, 20)}, Port: 4747}
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
-	stop, err := Advertise(ctx, f, in, quiet())
-	if err != nil {
-		t.Fatal(err)
-	}
+	errc := make(chan error, 1)
+	go func() { errc <- Advertise(ctx, f, in, quiet()) }()
+	waitFor(t, "the registration", func() bool { f.mu.Lock(); defer f.mu.Unlock(); return len(f.register) == 1 })
 	f.mu.Lock()
 	r := f.register[0]
 	f.mu.Unlock()
-	if r.instance != "mac-studio" || r.host != "mac-studio.reeve.local." || r.port != 4747 ||
+	if r.instance != "mac-studio-012345" || r.host != "mac-studio-012345.reeve.local." || r.port != 4747 ||
 		strings.Join(r.ips, ",") != "192.168.1.20" || strings.Join(r.text, "|") != strings.Join(in.TXT(), "|") {
 		t.Fatalf("registered %+v", r)
 	}
-	stop()
-	f.mu.Lock()
-	off := r.shutdown
-	f.mu.Unlock()
-	if !off {
-		t.Fatal("stop did not shut the advertisement down")
-	}
-	// A cancelled context shuts it down too.
-	stop2, err := Advertise(ctx, f, in, quiet())
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer stop2()
 	cancel()
-	deadline := time.Now().Add(2 * time.Second)
-	for time.Now().Before(deadline) {
-		f.mu.Lock()
-		off = f.register[len(f.register)-1].shutdown
-		f.mu.Unlock()
-		if off {
-			return
-		}
-		time.Sleep(10 * time.Millisecond)
+	if err := <-errc; err != context.Canceled {
+		t.Fatalf("Advertise returned %v", err)
 	}
-	t.Fatal("context cancellation did not shut the advertisement down")
+	if !r.shutdown {
+		t.Fatal("the goodbye records were not sent")
+	}
+	// No address: an error at once, nothing registered.
+	if err := Advertise(ctx, f, Instance{Name: "x", NodeID: "ed19:0123456789abcdef"}, quiet()); err == nil {
+		t.Fatal("advertised without an address")
+	}
+}
+
+// An interface that is not up at start is retried, with one warning.
+func TestAdvertiseRetriesUntilTheInterfaceIsUp(t *testing.T) {
+	fastRetries(t)
+	buf := &bytes.Buffer{}
+	f := &fakeResolver{failN: 2}
+	in := Instance{Name: "mac-studio", NodeID: "ed19:0123456789abcdef", Proto: "7", Addrs: []net.IP{net.IPv4(192, 168, 1, 20)}, Port: 4747}
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	errc := make(chan error, 1)
+	go func() { errc <- Advertise(ctx, f, in, logging(buf)) }()
+	waitFor(t, "the registration after retries", func() bool { f.mu.Lock(); defer f.mu.Unlock(); return len(f.register) == 3 })
+	cancel()
+	<-errc
+	if n := strings.Count(buf.String(), "not advertised; retrying"); n != 1 {
+		t.Fatalf("warnings = %d, want one:\n%s", n, buf)
+	}
+	if n := strings.Count(buf.String(), "still not advertised"); n != 1 {
+		t.Fatalf("debug lines = %d, want one:\n%s", n, buf)
+	}
+	if !strings.Contains(buf.String(), "advertised after retrying") {
+		t.Fatalf("no line says the advertisement landed:\n%s", buf)
+	}
 }
 
 func TestAddrsFor(t *testing.T) {
@@ -262,16 +316,7 @@ func TestBrowse(t *testing.T) {
 			mu.Unlock()
 		})
 	}()
-	deadline := time.Now().Add(3 * time.Second)
-	for time.Now().Before(deadline) {
-		mu.Lock()
-		n := len(got)
-		mu.Unlock()
-		if n > 0 {
-			break
-		}
-		time.Sleep(10 * time.Millisecond)
-	}
+	waitFor(t, "the record", func() bool { mu.Lock(); defer mu.Unlock(); return len(got) > 0 })
 	cancel()
 	if err := <-errc; err != context.Canceled {
 		t.Fatalf("Browse returned %v, want the context's error", err)
@@ -280,5 +325,27 @@ func TestBrowse(t *testing.T) {
 	defer mu.Unlock()
 	if len(got) != 1 || got[0].Name != "mac-studio" || got[0].Peer() != "https://192.168.1.20:4747" {
 		t.Fatalf("got %+v, want the one reeve record", got)
+	}
+}
+
+// A machine without a multicast interface warns once, then stays quiet.
+func TestBrowseWarnsOnce(t *testing.T) {
+	fastRetries(t)
+	buf := &bytes.Buffer{}
+	f := &fakeResolver{browseErr: errors.New("failed to join any of these interfaces")}
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	errc := make(chan error, 1)
+	go func() { errc <- Browse(ctx, f, "7", logging(buf), func(Instance) {}) }()
+	waitFor(t, "three attempts", func() bool { f.mu.Lock(); defer f.mu.Unlock(); return f.browses >= 3 })
+	cancel()
+	if err := <-errc; err != context.Canceled {
+		t.Fatalf("Browse returned %v", err)
+	}
+	if n := strings.Count(buf.String(), "level=WARN"); n != 1 {
+		t.Fatalf("warnings = %d, want one:\n%s", n, buf)
+	}
+	if n := strings.Count(buf.String(), "still failing"); n < 1 {
+		t.Fatalf("no debug line for the later failures:\n%s", buf)
 	}
 }

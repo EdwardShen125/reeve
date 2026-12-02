@@ -52,6 +52,12 @@ func newServeCmd() *cobra.Command {
 	cmd := &cobra.Command{
 		Use:   "serve",
 		Short: "Run the node daemon on this machine",
+		Long: "Run the node daemon on this machine.\n" +
+			"A listener other machines can reach over TLS is advertised on the local network (mDNS,\n" +
+			"_reeve._tcp; discovery.mdns turns it off) and the reeve nodes there are found, so `reeve list`\n" +
+			"shows them and `pair request --to` takes their names; discovery.static names the rest.\n" +
+			"Discovery only fills the list: nothing it finds may call anything until the owner pairs.\n",
+
 		RunE: func(cmd *cobra.Command, _ []string) error {
 			log := logger(logLevel)
 			cfg, root, err := loadConfig(home)
@@ -198,9 +204,12 @@ func newServeCmd() *cobra.Command {
 			go func() { _ = s.Run(cmd.Context()) }()
 			go peers.Run(cmd.Context(), daemon.DefaultRefreshInterval)
 			// Discovery on the network (PROTOCOL section 10): this
-			// listener is advertised when other machines can reach it,
-			// and the others are browsed for either way.
-			mdnsRun(cmd.Context(), cfg, cfg.Listen, identity.NodeID(key.Public()), peers, log, mdnsResolver)
+			// listener is advertised when other machines can reach it
+			// over TLS, and the others are browsed for either way.
+			mdnsRun(cmd.Context(), mdnsOptions{
+				cfg: cfg, self: identity.NodeID(key.Public()), peers: peers, log: log,
+				addr: ln.Addr().String(), secure: ln.transport == transportTLS,
+			})
 			if handed {
 				// The self-check once the endpoints are up: hello over
 				// this daemon's own control socket must answer the version

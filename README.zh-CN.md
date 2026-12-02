@@ -12,7 +12,7 @@ Reeve 是一个 MCP server：让 Claude Code、Codex 或任何 MCP client 在你
 
 [![CI](https://github.com/EdwardShen125/reeve/actions/workflows/ci.yml/badge.svg)](https://github.com/EdwardShen125/reeve/actions/workflows/ci.yml) [![Release](https://img.shields.io/github/v/release/EdwardShen125/reeve)](https://github.com/EdwardShen125/reeve/releases) MIT · 单个 Go 二进制，无 cgo · macOS、Linux、Windows
 
-**16** 个 MCP 工具，全部已发布 · **839** 个测试，CI 跑在 **3** 种 OS 上 · **1** 个 Go 二进制，无 cgo · 一行安装，从签名 release 自升级
+**16** 个 MCP 工具，全部已发布 · **859** 个测试，CI 跑在 **3** 种 OS 上 · **1** 个 Go 二进制，无 cgo · 一行安装，从签名 release 自升级
 
 快速导航：[问题所在](#问题所在) · [适合谁](#适合谁) · [安装](#安装) · [十一条命令连起两台机器](#十一条命令连起两台机器) · [命令](#命令) · [工具](#工具) · [安全](#安全) · [为什么不是&nbsp;X](#为什么不是-x) · [契约](#契约) · [路线图](#路线图)  
 文档：[CONTRIBUTING.md](CONTRIBUTING.md) · [DESIGN.md](DESIGN.md) · [PROTOCOL.md](PROTOCOL.md) · [ARCHITECTURE.md](ARCHITECTURE.md) · [THREAT_MODEL.md](THREAT_MODEL.md) · [发布一个版本](#发布一个版本)
@@ -237,7 +237,7 @@ reeve list --home ~/reeve                                # 目标机已经在这
 reeve pair request --to mac-studio --surface exec,delegate,transfer --home ~/reeve
 ```
 
-调用方什么都没配。目标机一开始监听非 loopback 地址就宣告了 `<name>._reeve._tcp`，TXT 记录里带着它的节点 id；调用方的守护进程从记录里取地址、用钉到那个节点 id 的 TLS 拉卡片，`--to` 直接写名字。`--to https://192.168.1.20:4747` 照旧可用；没有组播的网络上用 `discovery.static` 列出对等节点（mDNS 是 UDP 5353，访客网络和公司网常常屏蔽它）；`discovery.mdns: false` 关掉。发现只是叫出名字：陌生人对它看得到的只有名字和在线与否，配对仍然是目标机上所有者的决定。
+调用方什么都没配。目标机一开始在非 loopback 地址上以 TLS 监听，就宣告了 `<name>-<id>._reeve._tcp`，TXT 记录里带着它的节点 id；调用方的守护进程从记录里取地址、用钉到那个节点 id 的 TLS 拉卡片，`--to` 直接写名字。`--to https://192.168.1.20:4747` 照旧可用；没有组播的网络上用 `discovery.static` 列出对等节点（mDNS 是 UDP 5353，访客网络和公司网常常屏蔽它），跑明文的可信网络也靠它，明文监听从不宣告；`discovery.mdns: false` 关掉。发现只是叫出名字：mDNS 记录谁都能发，所以记录背后的卡片必须证明那个节点 id，两台机器共用一个名字时会被拒绝、要改写节点 id，陌生人对它看得到的只有名字和在线与否，配对仍然是目标机上所有者的决定。
 
 `pair request` 打印配对 id、目标机通过自签证书出示的节点 id（批准前拿它和目标机上的 `reeve hello` 对一下）、精确的 approve 命令，然后等待；批准后打印 `paired with <name> (<nodeId>)`，并把凭据存进 `~/reeve/identity/pairings.json`：token 是密封给调用方的 X25519 密钥送达的，从未明文。回到调用方：
 
@@ -261,10 +261,10 @@ reeve exec --home ~/reeve --cwd home://src -- 'go version'   # CLI 兜底路径�
 
 | 命令 | 做什么 |
 |---|---|
-| `serve [--listen IP:4747] [--log-level debug\|info\|warn\|error]` | 守护进程：给所有者的控制 socket、网络监听（loopback 或可信网络上明文，其余 TLS），一行启动信息写明传输、地址、节点 id 和证书指纹 |
+| `serve [--listen IP:4747] [--log-level debug\|info\|warn\|error]` | 守护进程：给所有者的控制 socket、网络监听（loopback 或可信网络上明文，其余 TLS），一行启动信息写明传输、地址、节点 id 和证书指纹；别的机器能连上的 TLS 监听会经 mDNS 宣告自己，每个守护进程都浏览其他的节点 |
 | `probe` | 这台机器签名的卡片，JSON，然后退出 |
 | `hello [target] [--pinned-node ed19:…]` | `reeve.hello`；默认走控制 socket 找本机守护进程；`https://` 目标钉到一个节点 id，或首次通过自签叶子证书见面（有存下的凭据时，以配对的身份再调用） |
-| `list [target]` | 一个守护进程看到的机群：自己和它的对等节点 |
+| `list [target]` | 一个守护进程看到的机群：自己、配置里的对等节点和 mDNS 找到的节点 |
 
 ### 作业与审批
 
@@ -282,7 +282,7 @@ reeve exec --home ~/reeve --cwd home://src -- 'go version'   # CLI 兜底路径�
 
 | 命令 | 做什么 |
 |---|---|
-| `pair request --to URL --surface exec[,delegate\|transfer] [--name NAME] [--no-wait] [--pinned-node ed19:…]` | 请一台目标机与本机配对；打印 id 和 approve 命令，然后等待并存下凭据（`--no-wait` 立即返回） |
+| `pair request --to URL\|名字\|节点id --surface exec[,delegate\|transfer] [--name NAME] [--no-wait] [--pinned-node ed19:…]` | 请一台目标机与本机配对；打印 id 和 approve 命令，然后等待并存下凭据（`--no-wait` 立即返回）；名字或节点 id 是守护进程找到的那台，钉到卡片带来的节点 id，两台共用一个名字会被拒绝 |
 | `pair poll --to URL --pairing ID [--pinned-node ed19:…]` | 取回早先请求的 token，或得知它仍在等待、已被拒 |
 | `pending list` | 等决定或等领取的配对请求 |
 | `pending approve <pairingId> --surface exec[,…] [--owner]` | 批准，并给出授予的调用面 |
@@ -414,6 +414,7 @@ flowchart TD
 - **厂商文件不碰。** 模型和端点的改动是在 agent 启动时应用的运行时覆盖，一次真实调用验证，失败回滚。
 - **配对的调用者给每个请求签名。** RFC 9421 消息签名加新 nonce；偷到的 token 没有节点的密钥没用。在带身份的网络上，配对省掉。
 - **审计日志是哈希链。** `reeve audit verify` 对任何被改、被删、被重排的行都会失败，而且这一行写在作业终态之前。
+- **发现的节点只是名字，不是信任。** mDNS 记录谁都能发：记录背后的卡片必须由记录里的节点 id 经 TLS 提供，记录能喂进的集合有上限、从未应答的节点一个 TTL 后被忘掉，明文监听从不宣告，发现不授予任何调用。
 - **更新是签名的。** Release manifest 带二进制里钉死的密钥；资产校验哈希；保留前一个二进制用于回滚。
 
 [THREAT_MODEL.md](THREAT_MODEL.md) 列了每种攻击、什么挡住它、今天什么是残余。漏洞请经仓库的 Security tab（Report a vulnerability）私下报告，不要开 issue；[SECURITY.md](.github/SECURITY.md) 说了报告该带什么。

@@ -62,10 +62,12 @@ type Fleet struct {
 	mu      sync.RWMutex
 	entries map[string]entry
 	// discovered are the mDNS peers: address to the node id the record
-	// pinned it to. Discovered peers refresh with the rest, but one that
-	// fails is retried on the slow cadence and never counts as the fleet
-	// failing: a laptop that left the LAN is not a misconfiguration.
-	discovered map[string]string
+	// pinned it to and when it was added. Discovered peers refresh with
+	// the rest, but one that fails is retried on the slow cadence and
+	// never counts as the fleet failing: a laptop that left the LAN is not
+	// a misconfiguration. One that never answered is forgotten after a
+	// TTL, so a forged record costs one dial, not one per tick forever.
+	discovered map[string]discoveredPeer
 	// discoveredFailing names the discovered peers already warned about,
 	// so a peer that stays away is logged once.
 	discoveredFailing map[string]bool
@@ -74,11 +76,42 @@ type Fleet struct {
 	// kick asks Run for a refresh now: a peer that just appeared is
 	// fetched at once, not on the next tick.
 	kick chan struct{}
+	// fullWarned says the limit warning went out.
+	fullWarned bool
 }
 
 type entry struct {
 	card      wire.Card
 	fetchedAt time.Time
+}
+
+// discoveredPeer is what the cache keeps about an mDNS peer besides its
+// pin: when it was added, and whether any card fetch from it ever
+// succeeded (a peer that never did is forgotten after one TTL).
+type discoveredPeer struct {
+	pin      string
+	addedAt  time.Time
+	answered bool
+}
+
+// MaxDiscovered bounds the peers the network may add: a record is
+// unauthenticated, so the set it feeds must be bounded.
+const MaxDiscovered = 64
+
+// claimsError is accept's refusal of a card that names this node: for a
+// discovered peer it means the record is this machine's own (or a
+// spoof of it), and the peer is forgotten rather than retried.
+type claimsError struct{ self string }
+
+func (e *claimsError) Error() string { return fmt.Sprintf("claims %q, which is this node", e.self) }
+
+// Peer is what the owner's CLI learns from Resolve: the address (a URL
+// base, as in Peers) a node was cached under, and what its card says.
+type Peer struct {
+	Addr   string
+	NodeID string
+	Name   string
+	Stale  bool
 }
 
 // New builds the cache; nil fields get defaults.
@@ -98,7 +131,7 @@ func New(opt Options) *Fleet {
 	return &Fleet{
 		opt:               opt,
 		entries:           map[string]entry{},
-		discovered:        map[string]string{},
+		discovered:        map[string]discoveredPeer{},
 		discoveredFailing: map[string]bool{},
 		clients:           map[string]*http.Client{},
 		kick:              make(chan struct{}, 1),
@@ -108,7 +141,8 @@ func New(opt Options) *Fleet {
 // Add registers a peer found on the network (mDNS), under its address and
 // pinned to the node id its record carried: the card is fetched over TLS
 // against that id and cached only when it names the same node. Reports
-// whether the address was new. Adding the same peer again is a no-op.
+// whether the address was new. Adding the same peer again is a no-op, and
+// past MaxDiscovered the record is dropped with one warning.
 func (f *Fleet) Add(peer, nodeID string) bool {
 	if !nodeIDRe.MatchString(nodeID) {
 		return false
@@ -116,10 +150,17 @@ func (f *Fleet) Add(peer, nodeID string) bool {
 	addr := BaseURL(peer)
 	f.mu.Lock()
 	_, known := f.discovered[addr]
-	if !known {
-		f.discovered[addr] = nodeID
+	warn := false
+	if !known && len(f.discovered) >= MaxDiscovered {
+		warn, f.fullWarned = !f.fullWarned, true
+		known = true // not taken
+	} else if !known {
+		f.discovered[addr] = discoveredPeer{pin: nodeID, addedAt: f.opt.Now()}
 	}
 	f.mu.Unlock()
+	if warn {
+		f.opt.Log.Warn("fleet: the discovered-peer limit is reached; ignoring further records", "limit", MaxDiscovered)
+	}
 	if known {
 		return false
 	}
@@ -130,7 +171,8 @@ func (f *Fleet) Add(peer, nodeID string) bool {
 	return true
 }
 
-// Peers lists every configured and discovered address, sorted.
+// Peers lists every configured and discovered address, sorted (the
+// start-up line and the tests read it).
 func (f *Fleet) Peers() []string {
 	f.mu.RLock()
 	defer f.mu.RUnlock()
@@ -145,18 +187,41 @@ func (f *Fleet) Peers() []string {
 	return slices.Compact(out)
 }
 
-// Addr is the address a target (name or node id) was cached under, so a
-// pair request can name a node it found through discovery instead of a URL.
-func (f *Fleet) Addr(target string) (string, bool) {
+// Resolve lists the cached nodes a target names, by name or node id, in
+// address order, with the stale hint applied: what `pair --to` by name
+// needs. Two may share a name (an mDNS name is unauthenticated), so the
+// caller refuses an ambiguous answer instead of taking the first; a node
+// id is always unambiguous.
+func (f *Fleet) Resolve(target string) []Peer {
 	f.mu.RLock()
 	defer f.mu.RUnlock()
+	now := f.opt.Now()
+	var out []Peer
 	for _, addr := range slices.Sorted(maps.Keys(f.entries)) {
 		e := f.entries[addr]
-		if e.card.Name == target || e.card.NodeID == target {
-			return addr, true
+		if e.card.Name != target && e.card.NodeID != target {
+			continue
+		}
+		c := e.serve(now)
+		out = append(out, Peer{Addr: addr, NodeID: c.NodeID, Name: c.Name, Stale: c.Stale})
+	}
+	return out
+}
+
+// forget drops a discovered peer from the refresh set; its card, if any,
+// stays and goes stale by its own clock.
+func (f *Fleet) forget(addr string) {
+	f.mu.Lock()
+	pin := f.discovered[addr].pin
+	delete(f.discovered, addr)
+	delete(f.discoveredFailing, addr)
+	if pin != "" {
+		if c, ok := f.clients[pin]; ok {
+			c.CloseIdleConnections()
+			delete(f.clients, pin)
 		}
 	}
-	return "", false
+	f.mu.Unlock()
 }
 
 // pinnedClient fetches from a node whose id is known: standard verification
@@ -223,14 +288,23 @@ func (f *Fleet) Refresh(ctx context.Context) error {
 			}
 		}(peer)
 	}
-	for addr, pin := range discovered {
+	for addr, dp := range discovered {
 		wg.Add(1)
-		go func(addr, pin string) {
+		go func(addr string, dp discoveredPeer) {
 			defer wg.Done()
-			if err := f.refreshDiscovered(ctx, addr, pin); err != nil {
+			err := f.refreshDiscovered(ctx, addr, dp)
+			var claims *claimsError
+			switch {
+			case err == nil:
+			case errors.As(err, &claims):
+				// The record names this node: it came from this machine
+				// (multicast loops back) or imitates it. Not a peer.
+				f.opt.Log.Info("fleet: a discovered record names this node; ignoring it", "peer", addr, "err", err.Error())
+				f.forget(addr)
+			default:
 				f.noteDiscoveredFailure(addr, err)
 			}
-		}(addr, pin)
+		}(addr, dp)
 	}
 	wg.Wait()
 	slices.SortFunc(failures, func(a, b failure) int { return strings.Compare(a.addr, b.addr) })
@@ -244,14 +318,18 @@ func (f *Fleet) Refresh(ctx context.Context) error {
 // refreshDiscovered fetches a discovered peer's card with the client pinned
 // to its node id and caches it only when the card names that node: the
 // record, the TLS leaf and the card must agree, so an mDNS record pointing
-// at another machine is refused here.
-func (f *Fleet) refreshDiscovered(ctx context.Context, addr, pin string) error {
-	c, err := f.fetchWith(ctx, f.pinnedClient(pin), addr)
+// at another machine is refused here. A peer that has never answered and
+// is older than a TTL is forgotten.
+func (f *Fleet) refreshDiscovered(ctx context.Context, addr string, dp discoveredPeer) error {
+	c, err := f.fetchWith(ctx, f.pinnedClient(dp.pin), addr)
 	if err != nil {
+		if f.expire(addr, dp) {
+			return nil // forgotten, not an outage
+		}
 		return err
 	}
-	if c.NodeID != pin {
-		return fmt.Errorf("card names %s, the record said %s", c.NodeID, pin)
+	if c.NodeID != dp.pin {
+		return fmt.Errorf("card names %s, the record said %s", c.NodeID, dp.pin)
 	}
 	accepted, err := f.accept(c)
 	if err != nil {
@@ -260,11 +338,27 @@ func (f *Fleet) refreshDiscovered(ctx context.Context, addr, pin string) error {
 	f.mu.Lock()
 	recovered := f.discoveredFailing[addr]
 	delete(f.discoveredFailing, addr)
+	if d, ok := f.discovered[addr]; ok {
+		d.answered = true
+		f.discovered[addr] = d
+	}
 	f.mu.Unlock()
 	if recovered {
 		f.opt.Log.Info("fleet: a discovered peer answers again", "peer", addr)
 	}
 	return f.put(addr, accepted, f.opt.Now())
+}
+
+// expire forgets a discovered peer that has never answered once it is a
+// TTL old, and says whether it did: a record nobody vouches for gets one
+// TTL of dials, no more.
+func (f *Fleet) expire(addr string, dp discoveredPeer) bool {
+	if dp.answered || f.opt.Now().Sub(dp.addedAt) <= wire.CardTTL {
+		return false
+	}
+	f.forget(addr)
+	f.opt.Log.Debug("fleet: a discovered peer never answered; forgotten", "peer", addr)
+	return true
 }
 
 // noteDiscoveredFailure warns once per outage and logs at debug while it
@@ -287,6 +381,7 @@ func (f *Fleet) fetch(ctx context.Context, peer string) (wire.Card, error) {
 	return f.fetchWith(ctx, f.opt.Client, peer)
 }
 
+// fetchWith is fetch with the client the caller pins.
 func (f *Fleet) fetchWith(ctx context.Context, client *http.Client, peer string) (wire.Card, error) {
 	ctx, cancel := context.WithTimeout(ctx, FetchTimeout)
 	defer cancel()
@@ -342,7 +437,7 @@ func (f *Fleet) accept(c wire.Card) (wire.Card, error) {
 	}
 	for _, self := range []string{f.opt.Self, f.opt.SelfName} {
 		if self != "" && (c.NodeID == self || c.Name == self) {
-			return wire.Card{}, fmt.Errorf("claims %q, which is this node", self)
+			return wire.Card{}, &claimsError{self: self}
 		}
 	}
 	if c.Sig == nil {

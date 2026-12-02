@@ -13,7 +13,7 @@ func newListCmd() *cobra.Command {
 	var home string
 	cmd := &cobra.Command{
 		Use:   "list [target]",
-		Short: "List the machines a daemon sees: itself and its peers",
+		Short: "List the machines a daemon sees: itself, its configured peers and the nodes mDNS found",
 		Args:  cobra.MaximumNArgs(1),
 		RunE: func(cmd *cobra.Command, args []string) error {
 			c, root, err := clientFor(arg(args), home)

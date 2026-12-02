@@ -72,17 +72,19 @@ func newPairRequestCmd() *cobra.Command {
 	var surfaces []string
 	var noWait bool
 	cmd := &cobra.Command{
-		Use:   "request --to <url> --surface exec[,transfer]",
+		Use:   "request --to <url|name|node-id> --surface exec[,transfer]",
 		Short: "Ask a target to pair with this machine and wait for the owner's decision",
 		Long: "Ask a target to pair with this machine: the request is signed with the local node key,\n" +
 			"the owner approves it on the target with the command printed here, and the sealed\n" +
 			"token is collected and stored under identity/pairings.json (0600; the OS keychain\n" +
 			"replaces that file in M5). Ctrl-C leaves the request pending; `reeve pair poll`\n" +
-			"collects the token later.",
+			"collects the token later. --to may name a node the daemon found (`reeve list`): the\n" +
+			"https target is then pinned to the node id its card carried, and a name two nodes\n" +
+			"carry is refused, so name the node id.",
 		Args: cobra.NoArgs,
 		RunE: func(cmd *cobra.Command, _ []string) error {
 			if to == "" {
-				return errors.New("give --to, the target's http(s) URL")
+				return errors.New("give --to, the target's URL, name or node id")
 			}
 			surfs, err := parseSurfaces(surfaces)
 			if err != nil {
@@ -167,8 +169,13 @@ func resolveTo(cmd *cobra.Command, home, to, pinned string) (string, string, err
 	}
 	if err := c.Call(cmd.Context(), "reeve.fleet.resolve", map[string]any{"target": to}, &r); err != nil {
 		var we *wire.Error
-		if errors.As(err, &we) && we.Data != nil && we.Data.Reason == "not_found" {
-			return "", "", fmt.Errorf("--to %q is not a URL, and the daemon here knows no node by that name; `reeve list` shows the nodes it found", to)
+		if errors.As(err, &we) && we.Data != nil {
+			switch we.Data.Reason {
+			case "not_found":
+				return "", "", fmt.Errorf("--to %q is not a URL, and the daemon here knows no node by that name; `reeve list` shows the nodes it found", to)
+			case "ambiguous":
+				return "", "", fmt.Errorf("--to %q names more than one node here (%s); name the node id, `reeve list` shows them", to, we.Message)
+			}
 		}
 		return "", "", explain(err, root)
 	}

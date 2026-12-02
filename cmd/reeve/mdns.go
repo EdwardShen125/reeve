@@ -16,41 +16,66 @@ import (
 // fake. nil is zeroconf.
 var mdnsResolver discover.Resolver
 
-// mdnsRun is discovery on the network (PROTOCOL section 10): a daemon that
-// listens for other machines advertises itself under `_reeve._tcp`, and
-// every daemon browses and feeds the fleet cache with what it sees. Both
-// are off with discovery.mdns: false. A record is only a name and an
-// address with a node id: the card is then fetched over TLS pinned to that
-// id, and nothing here grants a call.
-func mdnsRun(ctx context.Context, cfg *config.Config, listen, self string, peers *fleet.Fleet, log *slog.Logger, r discover.Resolver) {
+// mdnsOptions is what discovery on the network needs from serve.
+type mdnsOptions struct {
+	cfg   *config.Config
+	self  string // this node's id
+	peers *fleet.Fleet
+	log   *slog.Logger
+	// addr is the listener's concrete address, host:port (the bound one
+	// when the configured one had port 0), and secure says it speaks TLS.
+	addr   string
+	secure bool
+}
+
+// mdnsRun is discovery on the network (PROTOCOL section 10): a daemon
+// that listens for other machines over TLS advertises itself under
+// `_reeve._tcp`, and every daemon browses and feeds the fleet cache with
+// what it sees. Both are off with discovery.mdns: false. A record is only
+// a name and an address with a node id: the card is then fetched over TLS
+// pinned to that id, and nothing here grants a call. A listener in
+// plaintext (a trusted network) is not advertised: a record is a promise
+// of TLS, and the static list serves that network.
+func mdnsRun(ctx context.Context, o mdnsOptions) {
+	cfg, log := o.cfg, o.log
 	if !cfg.Discovery.MDNS {
 		return
 	}
-	host, ports, err := net.SplitHostPort(listen)
+	host, ports, err := net.SplitHostPort(o.addr)
 	if err != nil {
-		log.Warn("mdns: off, the listen address is not host:port", "listen", listen)
+		log.Warn("mdns: off, the listen address is not host:port", "listen", o.addr)
 		return
 	}
 	port, _ := strconv.Atoi(ports)
-	if addrs := discover.AddrsFor(host); len(addrs) > 0 {
-		in := discover.Instance{Name: cfg.Node.Name, NodeID: self, Proto: wire.ProtocolVersion, Ver: version, Addrs: addrs, Port: port}
-		stop, err := discover.Advertise(ctx, r, in, log)
-		if err != nil {
-			log.Warn("mdns: not advertised", "err", err.Error())
-		} else {
-			go func() { <-ctx.Done(); stop() }()
-		}
+	switch {
+	case !o.secure:
+		log.Info("mdns: not advertised, this listener speaks plaintext (a trusted network; discovery.static names it); browsing for the others", "listen", o.addr)
+	case discover.AddrsFor(host) == nil:
+		// Loopback, a hostname or an IPv6 address: nothing to put in the
+		// record, which carries IPv4 only.
+		log.Info("mdns: not advertised, the listen address has no IPv4 to put in a record; browsing for the others", "listen", o.addr)
+	default:
+		addrs := discover.AddrsFor(host)
+		in := discover.Instance{Name: cfg.Node.Name, NodeID: o.self, Proto: wire.ProtocolVersion, Ver: version, Addrs: addrs, Port: port}
+		go func() {
+			// Advertise returns when ctx ends; until then it retries
+			// a registration that failed (no interface yet).
+			if err := discover.Advertise(ctx, mdnsResolver, in, log); err != nil && ctx.Err() == nil {
+				log.Warn("mdns: advertisement stopped", "err", err.Error())
+			}
+		}()
 	}
 	go func() {
-		if err := discover.Browse(ctx, r, wire.ProtocolVersion, log, func(in discover.Instance) {
+		err := discover.Browse(ctx, mdnsResolver, wire.ProtocolVersion, log, func(in discover.Instance) {
 			// This machine's own announcement comes back on multicast.
-			if in.NodeID == self || in.Name == cfg.Node.Name {
+			if in.NodeID == o.self {
 				return
 			}
-			if peers.Add(in.Peer(), in.NodeID) {
+			if o.peers.Add(in.Peer(), in.NodeID) {
 				log.Info("mdns: discovered", "name", in.Name, "addr", in.Peer())
 			}
-		}); err != nil && ctx.Err() == nil {
+		})
+		if err != nil && ctx.Err() == nil {
 			log.Warn("mdns: browsing stopped", "err", err.Error())
 		}
 	}()

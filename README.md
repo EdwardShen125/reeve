@@ -10,7 +10,7 @@ One Go binary per machine. It tells an orchestrating agent what the machine **is
 
 [![CI](https://github.com/EdwardShen125/reeve/actions/workflows/ci.yml/badge.svg)](https://github.com/EdwardShen125/reeve/actions/workflows/ci.yml) [![Release](https://img.shields.io/github/v/release/EdwardShen125/reeve)](https://github.com/EdwardShen125/reeve/releases) MIT · one Go binary, no cgo · macOS, Linux, Windows
 
-**16** MCP tools, all shipped · **839** tests, run on **3** OSes in CI · **1** Go binary, no cgo · installs in one line, upgrades itself from a signed release
+**16** MCP tools, all shipped · **859** tests, run on **3** OSes in CI · **1** Go binary, no cgo · installs in one line, upgrades itself from a signed release
 
 Quick links: [The problem](#the-problem) · [Who&nbsp;it&nbsp;is&nbsp;for](#who-it-is-for) · [Install](#install) · [Two&nbsp;machines&nbsp;in&nbsp;eleven&nbsp;commands](#two-machines-in-eleven-commands) · [Verbs](#verbs) · [Tools](#tools) · [Security](#security) · [Why&nbsp;not&nbsp;X](#why-not-x) · [Contracts](#contracts) · [Roadmap](#roadmap)  
 Docs: [CONTRIBUTING.md](CONTRIBUTING.md) · [DESIGN.md](DESIGN.md) · [PROTOCOL.md](PROTOCOL.md) · [ARCHITECTURE.md](ARCHITECTURE.md) · [THREAT_MODEL.md](THREAT_MODEL.md) · [Publishing&nbsp;a&nbsp;release](#publishing-a-release)
@@ -239,7 +239,7 @@ reeve list --home ~/reeve                   # the target is already here: it ann
 reeve pair request --to mac-studio --surface exec,delegate,transfer --home ~/reeve
 ```
 
-Nothing was configured on the caller. The target advertised `<name>._reeve._tcp` the moment it listened on a non-loopback address, with its node id in the TXT record; the caller's daemon took the address from the record, fetched the card over TLS pinned to that node id, and `--to` takes the name. `--to https://192.168.1.20:4747` still works, `discovery.static` lists peers on a network without multicast (mDNS is UDP 5353; guest and corporate networks often block it), and `discovery.mdns: false` turns it off. Discovery only names a node: what a stranger sees of it is name and availability, and pairing is still the owner's decision on the target.
+Nothing was configured on the caller. The target advertised `<name>-<id>._reeve._tcp` the moment it listened on a non-loopback address over TLS, with its node id in the TXT record; the caller's daemon took the address from the record, fetched the card over TLS pinned to that node id, and `--to` takes the name. `--to https://192.168.1.20:4747` still works, `discovery.static` lists peers on a network without multicast (mDNS is UDP 5353; guest and corporate networks often block it) or on one that runs plaintext, which is never advertised, and `discovery.mdns: false` turns it off. Discovery only names a node: an mDNS record is anyone's to send, so the card behind it has to prove the node id, a name two nodes share is refused until you name the node id, what a stranger sees of it is name and availability, and pairing is still the owner's decision on the target.
 
 `pair request` prints the pairing id, the node id the target presented over its self-signed certificate (compare it with `reeve hello` on that machine before approving), the exact approve command, and then waits; once approved it prints `paired with <name> (<nodeId>)` and stores the credential in `~/reeve/identity/pairings.json`: the token arrived sealed to the caller's X25519 key, never in the clear. Back on the caller:
 
@@ -266,10 +266,10 @@ Day to day an MCP client calls the tools in [Tools](#tools); the CLI is the fall
 
 | Verb | Does |
 |---|---|
-| `serve [--listen IP:4747] [--log-level debug\|info\|warn\|error]` | the daemon: the control socket for the owner, the network listener (plaintext on loopback or a trusted network, TLS elsewhere), one start-up line naming the transport, the address, the node id and the certificate fingerprint |
+| `serve [--listen IP:4747] [--log-level debug\|info\|warn\|error]` | the daemon: the control socket for the owner, the network listener (plaintext on loopback or a trusted network, TLS elsewhere), one start-up line naming the transport, the address, the node id and the certificate fingerprint; a TLS listener other machines can reach advertises itself over mDNS, and every daemon browses for the others |
 | `probe` | this machine's signed card, as JSON, then exit |
 | `hello [target] [--pinned-node ed19:…]` | `reeve.hello`; by default this machine's daemon over the control socket; an `https://` target is pinned to a node id, or met for the first time over a self-signed leaf (and with a stored credential, called again as the paired principal) |
-| `list [target]` | the fleet a daemon sees: itself and its peers |
+| `list [target]` | the fleet a daemon sees: itself, its configured peers and the nodes mDNS found |
 
 ### Jobs and approvals
 
@@ -287,7 +287,7 @@ Day to day an MCP client calls the tools in [Tools](#tools); the CLI is the fall
 
 | Verb | Does |
 |---|---|
-| `pair request --to URL --surface exec[,delegate\|transfer] [--name NAME] [--no-wait] [--pinned-node ed19:…]` | ask a target to pair with this machine; prints the id and the approve command, then waits and stores the credential (`--no-wait` returns at once) |
+| `pair request --to URL\|name\|node-id --surface exec[,delegate\|transfer] [--name NAME] [--no-wait] [--pinned-node ed19:…]` | ask a target to pair with this machine; prints the id and the approve command, then waits and stores the credential (`--no-wait` returns at once); a name or node id is the one the daemon found, pinned to the node id its card carried, and a name two nodes carry is refused |
 | `pair poll --to URL --pairing ID [--pinned-node ed19:…]` | collect the token of a request made earlier, or hear that it is still pending or denied |
 | `pending list` | pairing requests waiting for a decision or for their pickup |
 | `pending approve <pairingId> --surface exec[,…] [--owner]` | approve with the surfaces to grant |
@@ -419,6 +419,7 @@ flowchart TD
 - **Vendor files stay untouched.** Model and endpoint changes are runtime overrides applied when the agent starts, verified by a live call, rolled back on failure.
 - **Paired callers sign every request.** RFC 9421 message signatures with a fresh nonce; a stolen token is useless without the node's key. On a network that carries identity, pairing is skipped.
 - **The audit log is hash-chained.** `reeve audit verify` fails on any edited, removed or reordered row, and the row is written before the job's end is.
+- **A discovered node is a name, not a trust.** An mDNS record is anyone's to send: the card behind it must be served over TLS by the node id in the record, the set a record feeds is capped and a peer that never answered is forgotten after one TTL, a plaintext listener is never advertised, and discovery grants no call.
 - **Updates are signed.** Release manifests carry a key pinned in the binary; assets are hash-verified; the previous binary is kept for rollback.
 
 [THREAT_MODEL.md](THREAT_MODEL.md) lists each attack with what stops it and what is residual today. Report a vulnerability privately through the repository's Security tab (Report a vulnerability), never in an issue; [SECURITY.md](.github/SECURITY.md) says what a report should carry.

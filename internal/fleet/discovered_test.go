@@ -5,6 +5,7 @@ import (
 	"context"
 	"crypto/ed25519"
 	"crypto/tls"
+	"fmt"
 	"io"
 	"log"
 	"log/slog"
@@ -16,6 +17,7 @@ import (
 	"time"
 
 	"github.com/EdwardShen125/reeve/internal/identity"
+	"github.com/EdwardShen125/reeve/internal/wire"
 )
 
 // serveCardTLS serves a card the way a non-loopback listener does: TLS with
@@ -68,14 +70,14 @@ func TestAddDiscoveredPeer(t *testing.T) {
 	if len(cards) != 1 || cards[0].Name != "mac-studio" || cards[0].NodeID != nodeID {
 		t.Fatalf("cards = %+v", cards)
 	}
-	if a, ok := f.Addr("mac-studio"); !ok || a != addr {
-		t.Fatalf("Addr(name) = %q %v", a, ok)
+	if r := f.Resolve("mac-studio"); len(r) != 1 || r[0].Addr != addr || r[0].NodeID != nodeID {
+		t.Fatalf("Resolve(name) = %+v", r)
 	}
-	if a, ok := f.Addr(nodeID); !ok || a != addr {
-		t.Fatalf("Addr(nodeID) = %q %v", a, ok)
+	if r := f.Resolve(nodeID); len(r) != 1 || r[0].Addr != addr {
+		t.Fatalf("Resolve(nodeID) = %+v", r)
 	}
-	if _, ok := f.Addr("nobody"); ok {
-		t.Fatal("Addr found a node that is not there")
+	if r := f.Resolve("nobody"); len(r) != 0 {
+		t.Fatalf("Resolve found a node that is not there: %+v", r)
 	}
 	if strings.Contains(buf.String(), "not answering") {
 		t.Fatalf("a healthy peer logged a failure: %s", buf)
@@ -89,11 +91,8 @@ func TestAddDiscoveredPeer(t *testing.T) {
 		t.Fatal("Add did not take the second address")
 	}
 	_ = f.Refresh(context.Background())
-	if _, ok := f.Addr(nodeID); !ok {
-		t.Fatal("the pinned peer lost its card")
-	}
-	if a, _ := f.Addr(nodeID); a != addr {
-		t.Fatalf("the other key's server was cached: %s", a)
+	if r := f.Resolve(nodeID); len(r) != 1 || r[0].Addr != addr {
+		t.Fatalf("the pinned peer lost its card, or the other key's server was cached: %+v", r)
 	}
 	// A record that claims one node but is answered by another is refused.
 	liar := peerCard("liar", now)
@@ -155,11 +154,97 @@ func TestAddKicksTheRefreshLoop(t *testing.T) {
 	}
 	deadline := time.Now().Add(2 * time.Second)
 	for time.Now().Before(deadline) {
-		if _, ok := f.Addr("laptop"); ok {
+		if len(f.Resolve("laptop")) == 1 {
 			return
 		}
 		time.Sleep(10 * time.Millisecond)
 	}
 	_ = s
 	t.Fatal("the new peer was not fetched until the next tick")
+}
+
+// Two nodes may share a name (an mDNS name is unauthenticated): resolve
+// lists both, and the caller refuses the ambiguity.
+func TestResolveListsEveryNodeOfAName(t *testing.T) {
+	now := time.Now().UTC()
+	a := peerCard("mac-studio", now)
+	a.NodeID = "ed19:0a0b0c0d0e0f1011"
+	b := peerCard("mac-studio", now)
+	b.NodeID = "ed19:0a0b0c0d0e0f1022"
+	f := New(Options{Log: slog.New(slog.NewTextHandler(io.Discard, nil))})
+	for addr, c := range map[string]wire.Card{"https://10.0.0.2:4747": trimmedOf(b), "https://10.0.0.1:4747": trimmedOf(a)} {
+		if err := f.Put(addr, c, now); err != nil {
+			t.Fatal(err)
+		}
+	}
+	r := f.Resolve("mac-studio")
+	if len(r) != 2 || r[0].Addr != "https://10.0.0.1:4747" || r[1].Addr != "https://10.0.0.2:4747" {
+		t.Fatalf("Resolve = %+v, want both in address order", r)
+	}
+	if r := f.Resolve("ed19:0a0b0c0d0e0f1022"); len(r) != 1 {
+		t.Fatalf("a node id is unambiguous: %+v", r)
+	}
+}
+
+// The set a record feeds is bounded, and a record nobody vouches for is
+// forgotten after one TTL without an answer.
+func TestDiscoveredSetIsBoundedAndExpires(t *testing.T) {
+	buf := &bytes.Buffer{}
+	clock := time.Now()
+	f := New(Options{Log: slog.New(slog.NewTextHandler(buf, nil)), Now: func() time.Time { return clock }})
+	for i := 0; i < MaxDiscovered; i++ {
+		if !f.Add(fmt.Sprintf("https://127.0.0.1:%d", i+1), fmt.Sprintf("ed19:%016x", i+1)) { // closed ports: refused at once
+			t.Fatalf("Add refused peer %d below the limit", i)
+		}
+	}
+	if f.Add("https://127.0.0.1:65", "ed19:00000000000000ff") || f.Add("https://127.0.0.1:66", "ed19:00000000000000fe") {
+		t.Fatal("Add took a peer past the limit")
+	}
+	if n := strings.Count(buf.String(), "limit is reached"); n != 1 {
+		t.Fatalf("limit warnings = %d, want one:\n%s", n, buf)
+	}
+	if n := len(f.Peers()); n != MaxDiscovered {
+		t.Fatalf("peers = %d", n)
+	}
+	// Nobody answers (nothing listens there): inside a TTL they are retried
+	// (one warning each, once), and on the first refresh past a TTL they
+	// are forgotten.
+	_ = f.Refresh(context.Background())
+	clock = clock.Add(wire.CardTTL - time.Second)
+	_ = f.Refresh(context.Background())
+	if n := len(f.Peers()); n != MaxDiscovered {
+		t.Fatalf("peers inside the TTL = %d", n)
+	}
+	before := strings.Count(buf.String(), "not answering")
+	clock = clock.Add(2 * time.Second)
+	_ = f.Refresh(context.Background())
+	if n := len(f.Peers()); n != 0 {
+		t.Fatalf("peers past a TTL without an answer = %d, want 0", n)
+	}
+	if strings.Count(buf.String(), "not answering") != before {
+		t.Fatalf("a forgotten peer was warned about again:\n%s", buf)
+	}
+	if n := strings.Count(buf.String(), "level=WARN"); n > MaxDiscovered+1 {
+		t.Fatalf("warnings = %d, want at most one per peer plus the limit:\n%s", n, buf)
+	}
+}
+
+// A record that names this node is this machine's own announcement coming
+// back, or an imitation: not a peer, forgotten without an outage warning.
+func TestDiscoveredRecordNamingThisNodeIsForgotten(t *testing.T) {
+	key := ed25519.NewKeyFromSeed(bytes.Repeat([]byte{7}, ed25519.SeedSize))
+	nodeID := identity.NodeID(key.Public())
+	peer := peerCard("mac-studio", time.Now())
+	peer.NodeID = nodeID
+	_, addr := serveCardTLS(t, key, trimmedOf(peer))
+	buf := &bytes.Buffer{}
+	f := New(Options{SelfName: "mac-studio", Log: slog.New(slog.NewTextHandler(buf, nil))})
+	f.Add(addr, nodeID)
+	_ = f.Refresh(context.Background())
+	if n := len(f.Peers()); n != 0 {
+		t.Fatalf("the peer is still there: %v", f.Peers())
+	}
+	if strings.Contains(buf.String(), "not answering") || !strings.Contains(buf.String(), "names this node") {
+		t.Fatalf("wrong log:\n%s", buf)
+	}
 }
