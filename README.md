@@ -12,7 +12,7 @@ One Go binary per machine. It tells an orchestrating agent what the machine **is
 
 **16** MCP tools, all shipped · **859** tests, run on **3** OSes in CI · **1** Go binary, no cgo · installs in one line, upgrades itself from a signed release
 
-Quick links: [The problem](#the-problem) · [Who&nbsp;it&nbsp;is&nbsp;for](#who-it-is-for) · [Install](#install) · [Two&nbsp;machines&nbsp;in&nbsp;eleven&nbsp;commands](#two-machines-in-eleven-commands) · [Verbs](#verbs) · [Tools](#tools) · [Security](#security) · [Why&nbsp;not&nbsp;X](#why-not-x) · [Contracts](#contracts) · [Roadmap](#roadmap)  
+Quick links: [The problem](#the-problem) · [Who&nbsp;it&nbsp;is&nbsp;for](#who-it-is-for) · [Install](#install) · [Two&nbsp;machines&nbsp;in&nbsp;five&nbsp;commands](#two-machines-in-five-commands) · [Verbs](#verbs) · [Tools](#tools) · [Security](#security) · [Why&nbsp;not&nbsp;X](#why-not-x) · [Contracts](#contracts) · [Roadmap](#roadmap)  
 Docs: [CONTRIBUTING.md](CONTRIBUTING.md) · [DESIGN.md](DESIGN.md) · [PROTOCOL.md](PROTOCOL.md) · [ARCHITECTURE.md](ARCHITECTURE.md) · [THREAT_MODEL.md](THREAT_MODEL.md) · [Publishing&nbsp;a&nbsp;release](#publishing-a-release)
 
 Pre-release. Everything below is in the binary at `HEAD`; the roadmap lists what is not.
@@ -213,48 +213,40 @@ sequenceDiagram
     D-->>O: job completed,<br/>artifacts as resources
 ```
 
-## Two machines in eleven commands
+## Two machines in five commands
 
-A target at `192.168.1.20` that will run the work, and the machine where Claude Code or Codex runs. `--home` names the data root (`$REEVE_HOME`, else `~/reeve`).
+The machine that will run the work (here `mac-studio`, its hostname; `node.name` in `reeve.yaml` when two share one), and the machine where Claude Code or Codex runs; both installed with the line above. The commands use the default data root, `~/reeve` (`--home` names another).
 
-On the target:
+On the target, one command:
 
 ```sh
-# not loopback, so TLS: the certificate's key is the node key
-reeve serve --home ~/reeve --listen 192.168.1.20:4747
-# this node's id (ed19:…) over the control socket
-reeve hello --home ~/reeve
-# once the caller has asked (next block): id, node id, surfaces
-reeve pending list --home ~/reeve
-# the owner decides; --owner makes the node an owner
-reeve pending approve p-1a2b3c4d5e6 --surface exec,delegate,transfer --home ~/reeve
+reeve serve --listen 0.0.0.0:4747        # beyond loopback: TLS, and announced on the LAN (mDNS)
 ```
 
 On the caller:
 
 ```sh
-# the proxy and the one-shot verbs reach this daemon over its control socket
-reeve serve --home ~/reeve &
-reeve list --home ~/reeve                   # the target is already here: it announced itself (mDNS)
-reeve pair request --to mac-studio --surface exec,delegate,transfer --home ~/reeve
+reeve serve &                            # loopback is enough here
+reeve pair request --to mac-studio --surface exec,delegate,transfer
 ```
 
-Nothing was configured on the caller. The target advertised `<name>-<id>._reeve._tcp` the moment it listened on a non-loopback address over TLS, with its node id in the TXT record; the caller's daemon took the address from the record, fetched the card over TLS pinned to that node id, and `--to` takes the name. `--to https://192.168.1.20:4747` still works, `discovery.static` lists peers on a network without multicast (mDNS is UDP 5353; guest and corporate networks often block it) or on one that runs plaintext, which is never advertised, and `discovery.mdns: false` turns it off. Discovery only names a node: an mDNS record is anyone's to send, so the card behind it has to prove the node id, a name two nodes share is refused until you name the node id, what a stranger sees of it is name and availability, and pairing is still the owner's decision on the target.
-
-`pair request` prints the pairing id, the node id the target presented over its self-signed certificate (compare it with `reeve hello` on that machine before approving), the exact approve command, and then waits; once approved it prints `paired with <name> (<nodeId>)` and stores the credential in `~/reeve/identity/pairings.json`: the token arrived sealed to the caller's X25519 key, never in the clear. Back on the caller:
+`pair request` found the target by name, nothing configured: the target announced itself the moment it listened, and the caller's daemon took its address from the record, then fetched the card over TLS pinned to the node id in it. It prints the pairing id, the target's node id (`reeve hello` on the target confirms it), the exact approve command, and waits. Run that line on the target:
 
 ```sh
-# pinned to the paired node id through the stored credential
-reeve hello https://192.168.1.20:4747 --home ~/reeve
-# the target's fleet view, through the stored credential
-reeve list https://192.168.1.20:4747 --home ~/reeve
-# claude mcp add / codex mcp add, through the vendors' own CLIs
-reeve setup --home ~/reeve
-# the CLI fallback, through the gates, as a check
-reeve exec --home ~/reeve --cwd home://src -- 'go version'
+reeve pending approve p-1a2b3c4d5e6 --surface exec,delegate,transfer
 ```
 
-Start Claude Code or Codex in a project on the caller: it launches `reeve mcp serve --home ~/reeve`, and the agent sees the sixteen tools below. A call whose `target` names another node goes there with the credential the caller holds for it (bearer plus a signature under the caller's node key, the server pinned to its node id). An approval on another node is the owner's surface there: it works when that node paired the caller with `--owner`, and the refusal says so.
+`pair request` prints `paired with mac-studio (ed19:…)` and stores the credential. One command left, on the caller:
+
+```sh
+reeve setup                              # registers reeve in the Claude Code or Codex it finds
+```
+
+Open Claude Code or Codex in a project on the caller and ask it to run `go version` on `mac-studio` (which carries the same two policy lines as [Five minutes, one machine](#five-minutes-one-machine)): it calls `exec` there with the credential the caller holds, through the target's policy. An approval on another node is the owner's surface there: it works when that node paired the caller with `--owner`, and the refusal says so. The CLI fallback runs on this machine only (`reeve exec --cwd home://src -- 'go version'`); another machine is the agent's `target`.
+
+**When the LAN has no multicast** (guest and corporate networks often block UDP 5353), give the address instead of the name: `reeve pair request --to https://192.168.1.20:4747 --surface exec,delegate,transfer`, the address `reeve serve` printed on the target; over TLS the node id is printed on first contact, to compare with `reeve hello` there before approving. Once paired, `reeve list` shows the node by name and everything above is the same. Nodes that speak plaintext (a trusted network) are never advertised: the caller's `reeve.yaml` lists them under `discovery.static`.
+
+Discovery only names a node. An mDNS record is anyone's to send, so the card behind it has to prove the node id; a name two nodes share is refused until you name the node id; `discovery.mdns: false` turns it off. [Security](#security) has the rest.
 
 Secrets and profiles, when a job needs them: `reeve secret set LLAM_KEY < ~/.llam.key` on the target (stdin, the OS keychain, never printed), or `--target mac-studio` from a machine that node approved as an owner; `reeve profile set gateway gw.yaml` keeps a profile (model, provider, env) beside `reeve.yaml`, which reeve never rewrites; `reeve agent configure gateway` makes it the machine default after one verify call per agent.
 
@@ -292,7 +284,7 @@ Day to day an MCP client calls the tools in [Tools](#tools); the CLI is the fall
 | `pending list` | pairing requests waiting for a decision or for their pickup |
 | `pending approve <pairingId> --surface exec[,…] [--owner]` | approve with the surfaces to grant |
 | `pending deny <pairingId>` | deny; the caller's poll hears `denied` |
-| `pairings` | the nodes paired with this machine |
+| `pairings` | the nodes allowed to call this machine, what `pending approve` granted; the credentials this machine holds for others are in `identity/pairings.json` |
 | `revoke <nodeId>` | drop a pairing; its token and key stop working together |
 
 ### Secrets, profiles, agents

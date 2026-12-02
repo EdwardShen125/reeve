@@ -129,7 +129,9 @@ func newPairRequestCmd() *cobra.Command {
 			out := cmd.OutOrStdout()
 			fmt.Fprintf(out, "pairing request %s pending on %s (this node %s)\n", id, to, keys.nodeID)
 			fmt.Fprint(out, serverCheck(cmd.Context(), c, to, pinned))
-			fmt.Fprintf(out, "on the target, run:\n\n  %s\n\n", approveCommand(id, surfs, home))
+			// The target's data root is the target's; this machine's
+			// --home does not belong on a command run over there.
+			fmt.Fprintf(out, "on the target, run:\n\n  %s\n\n", approveCommand(id, surfs, ""))
 			if noWait {
 				fmt.Fprintf(out, "collect the token later: reeve pair poll --to %s --pairing %s%s\n", to, id, homeFlag(home))
 				return nil

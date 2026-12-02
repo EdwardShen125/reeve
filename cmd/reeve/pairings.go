@@ -25,7 +25,7 @@ func newPairingsCmd() *cobra.Command {
 	var home string
 	cmd := &cobra.Command{
 		Use:   "pairings",
-		Short: "List the nodes paired with this machine",
+		Short: "List the nodes allowed to call this machine (what pending approve granted); the credentials this machine holds for others are in identity/pairings.json",
 		Args:  cobra.NoArgs,
 		RunE: func(cmd *cobra.Command, _ []string) error {
 			c, root, err := clientFor("", home)
