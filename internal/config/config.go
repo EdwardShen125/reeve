@@ -323,6 +323,17 @@ type Transfer struct {
 	// SensitiveExtra adds globs to the default sensitive deny list the
 	// target checks every manifest path against (.env, *.pem, .ssh/...).
 	SensitiveExtra []string `yaml:"sensitiveExtra"`
+	// PullTTL is how long a pull's snapshot stays under the data root for
+	// a resumed download (default 24h; a push's landed files and a job's
+	// own artifacts are not snapshots and keep their own retention).
+	PullTTL Duration `yaml:"pullTTL"`
+	// StoreMaxBytes caps the bytes the transfer store holds in pull
+	// snapshots (default 20GiB); over it the sweep drops the least
+	// recently read snapshot first, never a push in flight.
+	StoreMaxBytes ByteSize `yaml:"storeMaxBytes"`
+	// MaxFiles caps the files one pull names, a glob's matches included
+	// (default 4096).
+	MaxFiles int `yaml:"maxFiles"`
 }
 
 // Resources reserves cores and GPUs (0 = no reservation).
@@ -380,7 +391,7 @@ func Default() *Config {
 			Durations:         Durations{MaxSec: 3600},
 			Egress:            EgressAsk,
 			ExecApproval:      ExecApprovalOnRisk,
-			Transfer:          Transfer{MaxBytes: 10 << 30, ConfirmBytes: 50 << 20, SecretScan: true, MaxFileBytes: 50 << 20},
+			Transfer:          Transfer{MaxBytes: 10 << 30, ConfirmBytes: 50 << 20, SecretScan: true, MaxFileBytes: 50 << 20, PullTTL: DefaultPullTTL, StoreMaxBytes: 20 << 30, MaxFiles: 4096},
 			Configure:         ConfigureApproval,
 			Pairing:           Pairing{PendingTTL: DefaultPendingTTL},
 		},
@@ -530,6 +541,15 @@ func (c *Config) Validate() error {
 	}
 	if p.Transfer.MaxFileBytes <= 0 {
 		return errors.New("config: policy.transfer.maxFileBytes must be positive")
+	}
+	if p.Transfer.PullTTL <= 0 {
+		return fmt.Errorf("config: policy.transfer.pullTTL must be positive, got %s", time.Duration(p.Transfer.PullTTL))
+	}
+	if p.Transfer.StoreMaxBytes <= 0 {
+		return errors.New("config: policy.transfer.storeMaxBytes must be positive")
+	}
+	if p.Transfer.MaxFiles <= 0 {
+		return errors.New("config: policy.transfer.maxFiles must be positive")
 	}
 	for _, n := range c.Owner.Nodes {
 		if !nodeIDRe.MatchString(n) {
@@ -729,6 +749,10 @@ const (
 	DefaultPendingTTL = Duration(time.Hour)
 	MinPendingTTL     = Duration(time.Minute)
 )
+
+// A pull's snapshot is kept for a resumed download this long (PROTOCOL
+// section 15).
+const DefaultPullTTL = Duration(24 * time.Hour)
 
 // nodeIDRe is an ed19 node id: the prefix and the first 8 bytes in hex.
 var nodeIDRe = regexp.MustCompile(`^ed19:[0-9a-f]{16}$`)

@@ -71,11 +71,16 @@ const (
 )
 
 // Default limits: 10 GiB per transfer, 50 MiB per file, a confirmation
-// asked over 50 MiB or over any excluded file (policy.transfer).
+// asked over 50 MiB or over any excluded file (policy.transfer); a pull's
+// snapshot kept a day for a resumed download, 20 GiB of snapshots in the
+// store, 4096 files one pull may name.
 const (
-	DefaultMaxBytes     = 10 << 30
-	DefaultMaxFileBytes = 50 << 20
-	DefaultConfirmBytes = 50 << 20
+	DefaultMaxBytes      = 10 << 30
+	DefaultMaxFileBytes  = 50 << 20
+	DefaultConfirmBytes  = 50 << 20
+	DefaultPullTTL       = 24 * time.Hour
+	DefaultStoreMaxBytes = 20 << 30
+	DefaultMaxFiles      = 4096
 )
 
 // Dir is the store's directory under a data root.
@@ -92,6 +97,17 @@ type Config struct {
 	// ConfirmBytes is the totalBytes over which a manifest opens
 	// confirming (policy.transfer.confirmBytes).
 	ConfirmBytes int64
+	// PullTTL is how long a pull's snapshot is kept for a resumed
+	// download (policy.transfer.pullTTL); DefaultPullTTL when zero.
+	PullTTL time.Duration
+	// StoreMaxBytes caps the bytes the store holds in pull snapshots
+	// (policy.transfer.storeMaxBytes); over it the sweep drops the least
+	// recently read snapshot first. DefaultStoreMaxBytes when zero.
+	StoreMaxBytes int64
+	// MaxFiles caps the files one pull names, a glob's matches included
+	// (policy.transfer.maxFiles); DefaultMaxFiles when zero. A push's
+	// manifest is bounded by the request body instead.
+	MaxFiles int
 	// Now is the clock; time.Now when nil.
 	Now func() time.Time
 }
@@ -105,6 +121,15 @@ func (c Config) withDefaults() Config {
 	}
 	if c.ConfirmBytes <= 0 {
 		c.ConfirmBytes = DefaultConfirmBytes
+	}
+	if c.PullTTL <= 0 {
+		c.PullTTL = DefaultPullTTL
+	}
+	if c.StoreMaxBytes <= 0 {
+		c.StoreMaxBytes = DefaultStoreMaxBytes
+	}
+	if c.MaxFiles <= 0 {
+		c.MaxFiles = DefaultMaxFiles
 	}
 	if c.Now == nil {
 		c.Now = time.Now
@@ -143,6 +168,11 @@ type Record struct {
 	Manifest  Manifest `json:"manifest"`
 	// Source is the real directory a pull's paths are relative to.
 	Source string `json:"source,omitempty"`
+	// Snapshot is set when a pull's bytes are a copy under the transfer's
+	// own directory (Source then names it), made while they were hashed:
+	// what a download reads is exactly what the manifest describes,
+	// whatever the files under the original root do afterwards.
+	Snapshot bool `json:"snapshot,omitempty"`
 	// ReceivedBytes and ReceivedChunks count what a push has stored so
 	// far, including the chunks that were already in the store when the
 	// manifest arrived.
@@ -209,6 +239,9 @@ type Store struct {
 	mu  sync.Mutex
 	dir string
 	cfg Config
+	// access is when a download last read a transfer (Touch), for the
+	// order the byte cap drops snapshots in; in memory only.
+	access map[string]time.Time
 }
 
 // Open is a store over <home>/transfers with the given limits. The

@@ -8,6 +8,7 @@ import (
 	"strconv"
 	"strings"
 	"testing"
+	"time"
 
 	"go.yaml.in/yaml/v3"
 )
@@ -37,6 +38,9 @@ func defaultsAre(t *testing.T, c *Config) {
 	}
 	if c.Policy.Transfer.MaxBytes != 10<<30 || c.Policy.Transfer.ConfirmBytes != 50<<20 {
 		t.Errorf("transfer defaults %+v", c.Policy.Transfer)
+	}
+	if c.Policy.Transfer.PullTTL != Duration(24*time.Hour) || c.Policy.Transfer.StoreMaxBytes != 20<<30 || c.Policy.Transfer.MaxFiles != 4096 {
+		t.Errorf("transfer retention defaults %+v", c.Policy.Transfer)
 	}
 	if c.Network.Trusted || c.Network.TLS != "auto" || c.Node.Name == "" {
 		t.Errorf("node/network defaults %+v %+v", c.Node, c.Network)
@@ -206,6 +210,38 @@ func TestLoadRejectsNonPositiveApprovalWindow(t *testing.T) {
 	}
 	if c, err := Load(write(t, "policy:\n  approvalWindowSec: 60\n")); err != nil || c.Policy.ApprovalWindowSec != 60 {
 		t.Fatalf("a positive window: %+v %v", c, err)
+	}
+}
+
+// policy.transfer's retention keys (PROTOCOL section 15): pullTTL is how
+// long a pull's snapshot stays for a resumed download, storeMaxBytes caps
+// the snapshots the store holds, maxFiles caps the files one pull names.
+// Each is read from the file with its unit, defaults when unset, and a
+// zero or negative value is refused by the key's name.
+func TestTransferRetentionKeys(t *testing.T) {
+	c, err := Load(write(t, "policy:\n  transfer:\n    pullTTL: 6h\n    storeMaxBytes: 5GiB\n    maxFiles: 100\n"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if c.Policy.Transfer.PullTTL != Duration(6*time.Hour) || c.Policy.Transfer.StoreMaxBytes != 5<<30 || c.Policy.Transfer.MaxFiles != 100 {
+		t.Fatalf("transfer retention from file: %+v", c.Policy.Transfer)
+	}
+	for body, key := range map[string]string{
+		"policy:\n  transfer:\n    pullTTL: 0s\n":      "duration", // the Duration parser's refusal, as pendingTTL's
+		"policy:\n  transfer:\n    pullTTL: 3600\n":    "duration",
+		"policy:\n  transfer:\n    storeMaxBytes: 0\n": "storeMaxBytes",
+		"policy:\n  transfer:\n    maxFiles: 0\n":      "maxFiles",
+		"policy:\n  transfer:\n    maxFiles: -1\n":     "maxFiles",
+	} {
+		if _, err := Load(write(t, body)); err == nil || !strings.Contains(err.Error(), key) {
+			t.Errorf("accepted %q (%v), want an error naming %s", body, err, key)
+		}
+	}
+	// A Config built by hand with a zero value is refused at validation.
+	hand := Default()
+	hand.Policy.Transfer.StoreMaxBytes = 0
+	if err := hand.defaultsAndValidate(); err == nil || !strings.Contains(err.Error(), "storeMaxBytes") {
+		t.Errorf("hand-built config with no storeMaxBytes: %v", err)
 	}
 }
 

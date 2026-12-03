@@ -159,6 +159,45 @@ func TestPullReadsOnDemand(t *testing.T) {
 	}
 }
 
+// OpenSeekable answers a pull's file as the one on-disk file behind it,
+// seekable for a Range-serving handler, and a push's file as none: its
+// bytes span chunks, so the caller streams them. A path outside the
+// manifest is refused as OpenFile refuses it.
+func TestOpenSeekableServesAPullsFile(t *testing.T) {
+	s, _, _ := newStore(t, Config{})
+	root := t.TempDir()
+	writeFile(t, root, "out/a.txt", "alpha", 0o644)
+	rec, e := s.BeginPull("local", root, []string{"out/a.txt"}, nil)
+	if e != nil {
+		t.Fatal(e)
+	}
+	f, file, e := s.OpenSeekable(rec.TransferID, "out/a.txt")
+	if e != nil || file == nil || f.SHA256 != hash("alpha") || f.Size != 5 {
+		t.Fatalf("seekable: %+v %v %v", f, file, e)
+	}
+	buf := make([]byte, 2)
+	if _, err := file.ReadAt(buf, 3); err != nil || string(buf) != "ha" {
+		t.Fatalf("read at 3: %v %q", err, buf)
+	}
+	_ = file.Close()
+	push, e := s.Begin(DirectionPush, "local", manifestFor(t, map[string]string{"a.txt": "alpha"}, "a.txt"))
+	if e != nil {
+		t.Fatal(e)
+	}
+	if _, e := s.PutChunk(push.TransferID, 0, strings.NewReader("alpha"), hash("alpha")); e != nil {
+		t.Fatal(e)
+	}
+	if _, e := s.Commit(push.TransferID); e != nil {
+		t.Fatal(e)
+	}
+	if f, file, e := s.OpenSeekable(push.TransferID, "a.txt"); e != nil || file != nil || f.Path != "a.txt" {
+		t.Fatalf("a push's file is streamed, not seekable: %+v %v %v", f, file, e)
+	}
+	if _, _, e := s.OpenSeekable(rec.TransferID, "nope.txt"); e == nil || e.Code != wire.CodeInvalidParams {
+		t.Fatalf("unknown path: %v", e)
+	}
+}
+
 func TestWalkListsFilesUnderRoot(t *testing.T) {
 	root := t.TempDir()
 	writeFile(t, root, "a.txt", "a", 0o644)

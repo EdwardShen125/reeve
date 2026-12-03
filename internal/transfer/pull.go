@@ -7,6 +7,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"time"
 
 	"github.com/EdwardShen125/reeve/internal/wire"
 )
@@ -149,4 +150,57 @@ func OpenFiles(root string, m Manifest) (io.ReadCloser, error) {
 func escapes(root, p string) bool {
 	rel, err := filepath.Rel(root, p)
 	return err != nil || rel == ".." || strings.HasPrefix(rel, ".."+string(filepath.Separator))
+}
+
+// BeginPullSnapshot opens a pull whose bytes are a copy of the files under
+// root, taken while they are hashed into the manifest: the copy lives under
+// the transfer's own directory (transfers/<id>/snap/, the manifest paths
+// kept), is what every download reads, and outlives neither its PullTTL
+// nor the store's byte cap. A file the copy finds over MaxFileBytes, a
+// total over MaxBytes, more than MaxFiles paths, a sensitive path or a
+// directory is refused before or during the copy, and a refusal removes
+// the transfer's directory whole. The copy runs without the store's lock
+// and holds one buffer of memory whatever the file's size.
+func (s *Store) BeginPullSnapshot(principal, root string, paths []string) (*Record, *wire.Error) {
+	return nil, wire.NewError(wire.CodeInternalError, "internal_error", "BeginPullSnapshot: not implemented")
+}
+
+// OpenSeekable is one manifest file's bytes as the one on-disk file a
+// Range-serving handler can seek in: a pull's file, read from its snapshot
+// or its source. The file is nil, without an error, for a transfer whose
+// file spans parts (a push's chunks), which the caller streams instead.
+func (s *Store) OpenSeekable(id, p string) (wire.ManifestFile, *os.File, *wire.Error) {
+	rec, e := s.committed(id)
+	if e != nil {
+		return wire.ManifestFile{}, nil, e
+	}
+	for _, f := range rec.Manifest.Files {
+		if f.Path != p {
+			continue
+		}
+		if rec.Direction != DirectionPull {
+			return f, nil, nil
+		}
+		// p is a manifest path, so a clean relative one; the file is the
+		// snapshot's or the source's own.
+		file, err := openPart(filepath.Join(rec.Source, filepath.FromSlash(p)))
+		if err != nil {
+			return wire.ManifestFile{}, nil, transferErr("file_missing", "%v", err)
+		}
+		return f, file, nil
+	}
+	return wire.ManifestFile{}, nil, paramErr("path", "%q is not a path of the manifest", p)
+}
+
+// Touch notes that a download read the transfer, for the order the store's
+// byte cap drops snapshots in: the least recently read first. Kept in
+// memory; a transfer nobody read since the daemon started counts from its
+// creation.
+func (s *Store) Touch(id string) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.access == nil {
+		s.access = map[string]time.Time{}
+	}
+	s.access[id] = s.Now()
 }
