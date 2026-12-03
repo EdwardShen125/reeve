@@ -7,7 +7,10 @@ import (
 	"github.com/EdwardShen125/reeve/internal/wire"
 )
 
-var _ mcpface.ResourcesBackend = (*Backend)(nil)
+var (
+	_ mcpface.ResourcesBackend = (*Backend)(nil)
+	_ mcpface.FilesBackend     = (*Backend)(nil)
+)
 
 // Artifacts is reeve.resources.list (PROTOCOL section 8.4): the caller's
 // jobs when jobID is empty, asked of the local daemon without the
@@ -76,6 +79,66 @@ func checkPage(jobID, name string, offset int64, page *mcpface.ArtifactPage) err
 		return wire.Errf(wire.CodeInternalError, "internal_error", "the daemon's page of %s/%s is at %d, not the %d asked for", jobID, name, page.Offset, offset)
 	case page.NextOffset != 0 && page.NextOffset <= page.Offset:
 		return wire.Errf(wire.CodeInternalError, "internal_error", "the daemon's page of %s/%s at %d names the next page at %d", jobID, name, page.Offset, page.NextOffset)
+	}
+	return nil
+}
+
+// FileTemplates is the two node-scoped file templates: the proxy reaches
+// many daemons, and the uri names the node to read on.
+func (b *Backend) FileTemplates() []string {
+	return []string{mcpface.ResourceNodeHomeTemplate, mcpface.ResourceNodeFileTemplate}
+}
+
+// FilePage is reeve.resources.file (PROTOCOL section 8.4): one page of a
+// file on the node the target names, from that node's daemon, starting
+// at offset. The target resolves as a transfer tool's does; the url is
+// dropped as ArtifactPage drops it, and a daemon page off the contract
+// is an internal_error rather than a half answer.
+func (b *Backend) FilePage(ctx context.Context, _ wire.Principal, target, path string, offset int64) (mcpface.FilePage, error) {
+	c, err := b.transferTarget(ctx, target)
+	if err != nil {
+		return mcpface.FilePage{}, err
+	}
+	var page mcpface.FilePage
+	// url false: the page's signed download would only be dropped below,
+	// and the node would copy the file for it.
+	if err := b.callOn(ctx, c, "reeve.resources.file", struct {
+		Path   string `json:"path"`
+		Offset int64  `json:"offset"`
+		URL    bool   `json:"url"`
+	}{path, offset, false}, &page); err != nil {
+		return mcpface.FilePage{}, err
+	}
+	if err := checkFilePage(path, offset, &page); err != nil {
+		return mcpface.FilePage{}, err
+	}
+	page.URL = ""
+	return page, nil
+}
+
+// checkFilePage is checkPage for a file: text or blob, never both, at
+// most InlineMax; the page asked for, inside the file; a next page after
+// this one or none. Empty bytes are only an empty file's page, at the 0
+// offset: a page inside a file carries bytes. Anything else is the
+// daemon's fault, so an internal_error.
+func checkFilePage(path string, offset int64, page *mcpface.FilePage) error {
+	text, size := page.Text != "", len(page.Blob)
+	if text {
+		size = len(page.Text)
+	}
+	switch {
+	case text && len(page.Blob) > 0:
+		return wire.Errf(wire.CodeInternalError, "internal_error", "the daemon's page of %s at %d carries both text and blob", path, page.Offset)
+	case size == 0 && page.Size > 0:
+		return wire.Errf(wire.CodeInternalError, "internal_error", "the daemon's page of %s at %d carries neither text nor blob for a %d-byte file", path, page.Offset, page.Size)
+	case page.Offset+int64(size) > page.Size:
+		return wire.Errf(wire.CodeInternalError, "internal_error", "the daemon's page of %s ends at %d, past the %d bytes of the file", path, page.Offset+int64(size), page.Size)
+	case int64(size) > mcpface.InlineMax:
+		return wire.Errf(wire.CodeInternalError, "internal_error", "the daemon's page of %s at %d is %d bytes, over the %d a page may carry", path, page.Offset, size, mcpface.InlineMax)
+	case page.Offset != offset:
+		return wire.Errf(wire.CodeInternalError, "internal_error", "the daemon's page of %s is at %d, not the %d asked for", path, page.Offset, offset)
+	case page.NextOffset != 0 && page.NextOffset <= page.Offset:
+		return wire.Errf(wire.CodeInternalError, "internal_error", "the daemon's page of %s at %d names the next page at %d", path, page.Offset, page.NextOffset)
 	}
 	return nil
 }

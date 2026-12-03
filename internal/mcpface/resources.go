@@ -8,6 +8,7 @@ import (
 	"net/url"
 	"path"
 	"regexp"
+	"slices"
 	"strings"
 
 	"github.com/modelcontextprotocol/go-sdk/jsonrpc"
@@ -16,16 +17,22 @@ import (
 	"github.com/EdwardShen125/reeve/internal/wire"
 )
 
-// Resources are a job's artifacts read without a local proxy (PROTOCOL
-// section 8.4). MCP 2026-07-28 has no resource containers, and a
-// resources/read answer carries text or blob contents only, so the two
-// are spelled as what it has: one resource, reeve://jobs, that reads as
-// the caller's jobs which left artifacts and the artifacts each one left;
-// and one template, reeve://job/{jobId}/artifact/{+name}, that reads an
-// artifact one page at a time, a page being at most InlineMax bytes. The
-// paging facts ride the answer's _meta.reeve: size, offset, sha256 of the
-// whole artifact, nextOffset while a page remains, and url when the
-// backend has a signed download for a client that can fetch over HTTP.
+// Resources are a job's artifacts, and one file on a node by its path,
+// read without a local proxy (PROTOCOL section 8.4). MCP 2026-07-28 has
+// no resource containers, and a resources/read answer carries text or
+// blob contents only, so the two are spelled as what it has: one
+// resource, reeve://jobs, that reads as the caller's jobs which left
+// artifacts and the artifacts each one left; one template,
+// reeve://job/{jobId}/artifact/{+name}, that reads an artifact one page
+// at a time; and the file templates, reeve://home{+path} and
+// reeve://file{+path} on a daemon and reeve://node/{target}/… on a
+// proxy, that read one file on a node one page at a time, a page being
+// at most InlineMax bytes. The paging facts ride the answer's
+// _meta.reeve: size, offset, the nextOffset while a page remains, and
+// url when the backend has a signed download for a client that can
+// fetch over HTTP; an artifact's page also carries the sha256 of the
+// whole artifact, a file's the sha256 of the page alone, since a file
+// on disk has none to claim.
 
 const (
 	// ResourceJobsURI is the resource that reads as the caller's jobs
@@ -34,6 +41,15 @@ const (
 	// ResourceArtifactTemplate reads one artifact of a job: name is the
 	// artifact's path under the job directory, slashes included.
 	ResourceArtifactTemplate = "reeve://job/{jobId}/artifact/{+name}"
+	// ResourceHomeTemplate reads one file under the daemon's home: path is
+	// the file's path under it, leading slash included (reeve://home/logs/a.log
+	// is home://logs/a.log). ResourceFileTemplate reads one file by its
+	// absolute path (reeve://file/var/log/a.log is /var/log/a.log). The
+	// node-scoped forms name the node first, for a proxy that reaches many.
+	ResourceHomeTemplate     = "reeve://home{+path}"
+	ResourceFileTemplate     = "reeve://file{+path}"
+	ResourceNodeHomeTemplate = "reeve://node/{target}/home{+path}"
+	ResourceNodeFileTemplate = "reeve://node/{target}/file{+path}"
 	// InlineMax is the most one resources/read answer carries inline.
 	InlineMax = 1 << 20
 	// resourceJSON is what reeve://jobs and the job list read as.
@@ -75,7 +91,7 @@ type ArtifactPage struct {
 
 // ResourcesBackend is the optional half of a Backend that serves a job's
 // artifacts as resources (PROTOCOL section 8.4). A face over a Backend
-// without it lists no resources.
+// without it lists no artifact resource.
 type ResourcesBackend interface {
 	// Artifacts answers the jobs which left artifacts, the most recent
 	// first, or only jobID's when it names one. A job without artifacts
@@ -86,23 +102,82 @@ type ResourcesBackend interface {
 	ArtifactPage(ctx context.Context, p wire.Principal, jobID, name string, offset int64) (ArtifactPage, error)
 }
 
+// FilePage is one page of a file on a node: Text when its bytes are text,
+// Blob otherwise, never both and never more than InlineMax; Size as the
+// file was when read; PageSHA256 of the bytes carried; URL a signed
+// download of the whole file when the backend has one.
+type FilePage struct {
+	Size       int64  `json:"size"`
+	Offset     int64  `json:"offset"`
+	NextOffset int64  `json:"nextOffset,omitempty"`
+	PageSHA256 string `json:"pageSha256,omitempty"`
+	MIMEType   string `json:"mimeType,omitempty"`
+	Text       string `json:"text,omitempty"`
+	Blob       []byte `json:"blob,omitempty"`
+	URL        string `json:"url,omitempty"`
+}
+
+// FilesBackend is the optional half of a Backend that serves one file on
+// a node as a resource, read a page at a time under the pull's policy
+// (PROTOCOL section 8.4). Templates says which of the four file templates
+// the backend serves: the two local ones on a daemon, the two node-scoped
+// ones on a proxy. A face over a Backend without the half lists none.
+type FilesBackend interface {
+	// FileTemplates is the URITemplates the backend serves, in the order
+	// they are listed.
+	FileTemplates() []string
+	// FilePage answers the page of the file at path, spelled as a pull's
+	// paths entry (home://…, ~/… or an absolute path; a relative one is
+	// under the home), that starts at offset: at most InlineMax bytes,
+	// read from the file as it is. target names the node on a proxy and is
+	// empty on a daemon.
+	FilePage(ctx context.Context, p wire.Principal, target, path string, offset int64) (FilePage, error)
+}
+
 var jobIDRE = regexp.MustCompile(`^[A-Za-z0-9_-]{1,128}$`)
 
-// addResources registers the two resources when the backend has the half.
+// fileResourceDescription is what every file template says of itself.
+const fileResourceDescription = "One file on the node by its path, a page of at most 1 MiB: text when the bytes are text, blob otherwise, read under the pull's policy (PROTOCOL 8.4). _meta.reeve carries size, offset, nextOffset and url, a signed download for the whole file while it is under transfer.maxFileBytes; page with _meta.reeve.offset in the request. The file is read as it is: a file being written moves under the paging, and pull is the way to fetch a whole file verified against its manifest."
+
+// fileTemplates are the four file templates the face knows, by the name
+// and title each is listed under. A backend naming anything else is
+// skipped.
+var fileTemplates = map[string][2]string{
+	ResourceHomeTemplate:     {"home_file", "A file under the node's home"},
+	ResourceFileTemplate:     {"file", "A file on the node by its absolute path"},
+	ResourceNodeHomeTemplate: {"node_home_file", "A file under a node's home"},
+	ResourceNodeFileTemplate: {"node_file", "A file on a node by its absolute path"},
+}
+
+// addResources registers the resources when the backend has the halves:
+// the jobs resource and the artifact template with the resources half,
+// and the file templates the files half names, each known one.
 func (f *face) addResources(s *mcp.Server) {
-	if _, ok := f.backend.(ResourcesBackend); !ok {
-		return
+	if _, ok := f.backend.(ResourcesBackend); ok {
+		s.AddResource(&mcp.Resource{
+			URI: ResourceJobsURI, Name: "jobs", Title: "Jobs with artifacts",
+			Description: "The caller's jobs that left artifacts, the most recent first, each artifact with the uri it is read by (PROTOCOL 8.4).",
+			MIMEType:    resourceJSON,
+		}, f.jobsResource)
+		s.AddResourceTemplate(&mcp.ResourceTemplate{
+			URITemplate: ResourceArtifactTemplate, Name: "artifact", Title: "A job's artifact",
+			Description: "One artifact of a job (PROTOCOL 8.4), a page of at most 1 MiB: text when the bytes are text, blob otherwise. _meta.reeve carries size, offset and nextOffset; page with _meta.reeve.offset in the request.",
+			MIMEType:    "application/octet-stream",
+		}, f.artifactResource)
 	}
-	s.AddResource(&mcp.Resource{
-		URI: ResourceJobsURI, Name: "jobs", Title: "Jobs with artifacts",
-		Description: "The caller's jobs that left artifacts, the most recent first, each artifact with the uri it is read by (PROTOCOL 8.4).",
-		MIMEType:    resourceJSON,
-	}, f.jobsResource)
-	s.AddResourceTemplate(&mcp.ResourceTemplate{
-		URITemplate: ResourceArtifactTemplate, Name: "artifact", Title: "A job's artifact",
-		Description: "One artifact of a job (PROTOCOL 8.4), a page of at most 1 MiB: text when the bytes are text, blob otherwise. _meta.reeve carries size, offset and nextOffset; page with _meta.reeve.offset in the request.",
-		MIMEType:    "application/octet-stream",
-	}, f.artifactResource)
+	if files, ok := f.backend.(FilesBackend); ok {
+		for _, tmpl := range files.FileTemplates() {
+			names, known := fileTemplates[tmpl]
+			if !known {
+				continue
+			}
+			s.AddResourceTemplate(&mcp.ResourceTemplate{
+				URITemplate: tmpl, Name: names[0], Title: names[1],
+				Description: fileResourceDescription,
+				MIMEType:    "application/octet-stream",
+			}, f.fileResource)
+		}
+	}
 }
 
 // artifactURI is the resource an artifact is read by: each segment of its
@@ -143,6 +218,54 @@ func validArtifactName(name string) bool {
 		return false
 	}
 	return path.Clean("/"+name) == "/"+name
+}
+
+// parseFileURI is the node and the path a file resource read asks for.
+// The path is {+path} unescaped, and names one file: a leading slash
+// included (else the template matched a longer word, as reeve://homex
+// matches reeve://home{+path}), no NUL, no backslash, no ".." segment and
+// no glob character, which pull expands, not this. A node form carries a
+// target first, by jobIDRE's rule. The path reaches the backend the way
+// a pull's paths entry is spelled: home:// under the home, or the
+// absolute path itself; a relative spelling never does.
+func parseFileURI(uri string) (target, path string, err error) {
+	rest, node := "", false
+	switch {
+	case strings.HasPrefix(uri, "reeve://home"), strings.HasPrefix(uri, "reeve://file"):
+		rest = uri[len("reeve://"):]
+	case strings.HasPrefix(uri, "reeve://node/"):
+		rest, node = uri[len("reeve://node/"):], true
+	default:
+		return "", "", wire.Errf(wire.CodeInvalidParams, "uri", "%q is not a file resource", uri)
+	}
+	if node {
+		target, rest, _ = strings.Cut(rest, "/")
+		if !jobIDRE.MatchString(target) {
+			return "", "", wire.Errf(wire.CodeInvalidParams, "target", "target %q is not a node name or id", target)
+		}
+	}
+	if len(rest) < len("home") || (rest[:4] != "home" && rest[:4] != "file") {
+		return "", "", wire.Errf(wire.CodeInvalidParams, "uri", "%q is not a file resource", uri)
+	}
+	kind, raw := rest[:4], rest[4:]
+	if path, err = url.PathUnescape(raw); err != nil {
+		return "", "", wire.Errf(wire.CodeInvalidParams, "path", "%q is not a path: %v", raw, err)
+	}
+	// A relative spelling never reaches the backend: the leading slash is
+	// what makes home a word of its own and the path a path.
+	if !strings.HasPrefix(path, "/") {
+		return "", "", wire.Errf(wire.CodeInvalidParams, "path", "%q names no file", path)
+	}
+	if strings.ContainsAny(path, "\x00\\") || slices.Contains(strings.Split(path, "/"), "..") {
+		return "", "", wire.Errf(wire.CodeInvalidParams, "path", "%q is not a clean path: no NUL, no backslash, no .. segment", path)
+	}
+	if strings.ContainsAny(path, "*?[") {
+		return "", "", wire.Errf(wire.CodeInvalidParams, "path", "a file resource names one file; pull expands a glob: %q", path)
+	}
+	if kind == "home" {
+		path = "home://" + strings.TrimPrefix(path, "/")
+	}
+	return target, path, nil
 }
 
 // requestOffset is _meta.reeve.offset: absent or null is the first page; a
@@ -247,6 +370,54 @@ func (f *face) artifactResource(ctx context.Context, req *mcp.ReadResourceReques
 	// which the last page of a file starting at 0 can never be.
 	if page.NextOffset > 0 {
 		reeve["nextOffset"] = page.NextOffset
+	}
+	if page.URL != "" {
+		reeve["url"] = page.URL
+	}
+	return &mcp.ReadResourceResult{
+		Contents: []*mcp.ResourceContents{c},
+		Meta:     mcp.Meta{"reeve": reeve},
+	}, nil
+}
+
+// fileResource is one page of a file on a node: artifactResource's twin,
+// with the page's own sha256 and no whole-file one, since a file on disk
+// has none to claim.
+func (f *face) fileResource(ctx context.Context, req *mcp.ReadResourceRequest) (*mcp.ReadResourceResult, error) {
+	target, path, err := parseFileURI(req.Params.URI)
+	if err != nil {
+		return nil, rpcError(err)
+	}
+	offset, err := requestOffset(req.Params.Meta)
+	if err != nil {
+		return nil, rpcError(err)
+	}
+	files, ok := f.backend.(FilesBackend)
+	if !ok {
+		return nil, rpcError(wire.NewError(wire.CodeInternalError, "internal_error", "the backend serves no file resource"))
+	}
+	p, err := caller(ctx)
+	if err != nil {
+		return nil, rpcError(err)
+	}
+	page, err := files.FilePage(ctx, p, target, path, offset)
+	if err != nil {
+		return nil, rpcError(err)
+	}
+	c := &mcp.ResourceContents{URI: req.Params.URI, MIMEType: page.MIMEType}
+	if page.Text != "" {
+		c.Text = page.Text
+	} else {
+		c.Blob = page.Blob
+	}
+	reeve := map[string]any{"size": page.Size, "offset": page.Offset}
+	// nextOffset and pageSha256 are omitempty in the page: absent is
+	// "no page remains" and "no bytes carried".
+	if page.NextOffset > 0 {
+		reeve["nextOffset"] = page.NextOffset
+	}
+	if page.PageSHA256 != "" {
+		reeve["pageSha256"] = page.PageSHA256
 	}
 	if page.URL != "" {
 		reeve["url"] = page.URL

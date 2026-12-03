@@ -22,14 +22,14 @@ import (
 )
 
 // transferMethods are the transfer RPC methods (PROTOCOL section 8.3)
-// and the two resource reads built on a pull (section 8.4), served once
+// and the three resource reads built on a pull (section 8.4), served once
 // the daemon has a data root: the transfers live under it.
 var transferMethods = []string{
 	"reeve.transfer.manifest", "reeve.transfer.status", "reeve.transfer.finalize",
 	"reeve.transfer.pull",
 	"reeve.transfer.list", "reeve.transfer.discard",
 	"reeve.transfer.fetch",
-	"reeve.resources.list", "reeve.resources.read",
+	"reeve.resources.list", "reeve.resources.read", "reeve.resources.file",
 }
 
 // chunkHeader carries a chunk's sha256 as hex on the upload endpoint.
@@ -190,6 +190,25 @@ func (s *Server) handleTransferMethod(req *wire.Request, principal wire.Principa
 			return nil, e
 		}
 		return s.resourcesRead(principal, p.JobID, p.Name, p.Offset)
+	case "reeve.resources.file":
+		// A large file's first page opens a pull to sign: sweep first, as
+		// a pull does. target is the proxy's routing, accepted and unused
+		// here: this daemon is the node.
+		if err := s.sweepTransfers(); err != nil {
+			return nil, err
+		}
+		var p struct {
+			Target string `json:"target"`
+			Path   string `json:"path"`
+			Offset int64  `json:"offset"`
+			// URL false is the stdio proxy, which would only drop the
+			// signed download: none is signed, and nothing is copied for it.
+			URL *bool `json:"url"`
+		}
+		if e := wire.DecodeParams(req, &p); e != nil {
+			return nil, e
+		}
+		return s.resourcesFileRead(principal, p.Path, p.Offset, p.URL == nil || *p.URL)
 	}
 	return nil, wire.Errf(wire.CodeMethodNotFound, "method_not_found", "method %q not found", req.Method)
 }

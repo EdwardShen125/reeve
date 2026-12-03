@@ -71,8 +71,8 @@ func startResourcesDaemon(t *testing.T) (*fakeDaemon, map[string]mcpface.Artifac
 }
 
 // Through the face, the proxy's backend makes the face register the one
-// resource and the one template and declare the capability; listing asks
-// the daemon nothing.
+// resource, the artifact template and the two node-scoped file templates,
+// and declare the capability; listing asks the daemon nothing.
 func TestResourcesAreListedThroughTheProxy(t *testing.T) {
 	f, _ := startResourcesDaemon(t)
 	ctx := mcpface.WithPrincipal(context.Background(), owner, true)
@@ -88,7 +88,7 @@ func TestResourcesAreListedThroughTheProxy(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if len(tpl.ResourceTemplates) != 1 || tpl.ResourceTemplates[0].URITemplate != mcpface.ResourceArtifactTemplate {
+	if len(tpl.ResourceTemplates) != 3 || tpl.ResourceTemplates[0].URITemplate != mcpface.ResourceArtifactTemplate || tpl.ResourceTemplates[1].URITemplate != mcpface.ResourceNodeFileTemplate || tpl.ResourceTemplates[2].URITemplate != mcpface.ResourceNodeHomeTemplate {
 		t.Fatalf("templates %+v", tpl.ResourceTemplates)
 	}
 	if cs.InitializeResult().Capabilities.Resources == nil {
@@ -455,6 +455,211 @@ func TestResourcesWithoutADaemonAreNamed(t *testing.T) {
 		if err == nil || !strings.Contains(err.Error(), endpoint) || !strings.Contains(err.Error(), "reeve serve") {
 			t.Fatalf("%s with no daemon: %v", uri, err)
 		}
+	}
+}
+
+// The backend is the face's files half.
+func TestBackendImplementsTheFilesFace(t *testing.T) {
+	var _ mcpface.FilesBackend = (*Backend)(nil)
+}
+
+// startFileDaemon is a fake daemon answering reeve.resources.file for a
+// text file under the home of two pages and a binary one by its absolute
+// path, by "path|offset"; a test may add to the pages. The first pages
+// carry the signed url the proxy must drop. It is testbox, so a node
+// target naming this node resolves to it.
+func startFileDaemon(t *testing.T) (*fakeDaemon, map[string]mcpface.FilePage) {
+	t.Helper()
+	pages := map[string]mcpface.FilePage{
+		"home://logs/a.log|0":  {Size: 25, Offset: 0, NextOffset: 11, PageSHA256: "sha256:aa", MIMEType: "text/plain", Text: "hello world", URL: "/v1/transfer/t-1/file?path=logs%2Fa.log&exp=1&sig=ff"},
+		"home://logs/a.log|11": {Size: 25, Offset: 11, PageSHA256: "sha256:bb", MIMEType: "text/plain", Text: "fourteen bytes"},
+		"/var/log/a.bin|0":     {Size: 3*mcpface.InlineMax + 5, Offset: 0, NextOffset: mcpface.InlineMax, PageSHA256: "sha256:cc", MIMEType: "application/octet-stream", Blob: []byte{0, 1, 2, 255}, URL: "/v1/transfer/t-2/file?path=a.bin&exp=1&sig=ee"},
+	}
+	f := startFakeDaemon(t, func(method string, params map[string]any) (any, *wire.Error) {
+		switch method {
+		case "reeve.describe":
+			return thisNode, nil
+		case "reeve.resources.file":
+			path, _ := params["path"].(string)
+			offset, _ := params["offset"].(float64)
+			page, ok := pages[path+"|"+strconv.FormatInt(int64(offset), 10)]
+			if !ok {
+				return nil, wire.Errf(wire.CodeInvalidParams, "path", "no page of %s at %v", path, offset)
+			}
+			return page, nil
+		}
+		return nil, wire.Errf(wire.CodeMethodNotFound, "method_not_found", "method %q", method)
+	})
+	return f, pages
+}
+
+// A file on a node is asked of that node: reeve://node/TESTBOX/home/…
+// resolves the target to this node and asks its daemon for
+// reeve.resources.file with the path spelled as a pull's entry and the
+// offset, and the page comes back inline with its facts in _meta.reeve
+// and no url, since the proxy's client cannot fetch the daemon's; a page
+// at an offset and a blob page cross the same way; the daemon's refusal
+// comes back with its code and reason.
+func TestProxyFilePageComesFromTheNode(t *testing.T) {
+	f, _ := startFileDaemon(t)
+	b := f.backend(t)
+	ctx := mcpface.WithPrincipal(context.Background(), owner, true)
+	cs := connectFace(t, ctx, b)
+
+	res, err := cs.ReadResource(ctx, &mcp.ReadResourceParams{URI: "reeve://node/testbox/home/logs/a.log"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	c := res.Contents[0]
+	if c.Text != "hello world" || c.Blob != nil || c.MIMEType != "text/plain" || c.URI != "reeve://node/testbox/home/logs/a.log" {
+		t.Fatalf("a text page %s", short(c))
+	}
+	if meta := pageMeta(t, res); !reflect.DeepEqual(meta, map[string]any{"size": 25.0, "offset": 0.0, "nextOffset": 11.0, "pageSha256": "sha256:aa"}) {
+		t.Fatalf("_meta.reeve %v", meta)
+	}
+	// The proxy asks for no signed download: it could only drop it, and
+	// the node would copy the file for it.
+	if p := f.last("reeve.resources.file").Params; !reflect.DeepEqual(p, map[string]any{"path": "home://logs/a.log", "offset": float64(0), "url": false}) {
+		t.Fatalf("the file params %v", p)
+	}
+	// The page a client pages with reaches the daemon as it was; the last
+	// page names none.
+	res, err = cs.ReadResource(ctx, &mcp.ReadResourceParams{URI: "reeve://node/testbox/home/logs/a.log", Meta: mcp.Meta{"reeve": map[string]any{"offset": 11}}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if c = res.Contents[0]; c.Text != "fourteen bytes" {
+		t.Fatalf("the last page %s", short(c))
+	}
+	if meta := pageMeta(t, res); !reflect.DeepEqual(meta, map[string]any{"size": 25.0, "offset": 11.0, "pageSha256": "sha256:bb"}) {
+		t.Fatalf("the last page's _meta.reeve %v", meta)
+	}
+	if p := f.last("reeve.resources.file").Params; !reflect.DeepEqual(p, map[string]any{"path": "home://logs/a.log", "offset": float64(11), "url": false}) {
+		t.Fatalf("the paged file params %v", p)
+	}
+	// A blob page by absolute path.
+	res, err = cs.ReadResource(ctx, &mcp.ReadResourceParams{URI: "reeve://node/testbox/file/var/log/a.bin"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if c = res.Contents[0]; c.Text != "" || !bytes.Equal(c.Blob, []byte{0, 1, 2, 255}) || c.MIMEType != "application/octet-stream" {
+		t.Fatalf("a blob page %s", short(c))
+	}
+	if meta := pageMeta(t, res); meta["nextOffset"] != float64(mcpface.InlineMax) || meta["pageSha256"] != "sha256:cc" {
+		t.Fatalf("the blob page's _meta.reeve %v", meta)
+	}
+	if _, has := pageMeta(t, res)["url"]; has {
+		t.Fatalf("the proxy passed the daemon's url on: %v", res.Meta)
+	}
+	if p := f.last("reeve.resources.file").Params; !reflect.DeepEqual(p, map[string]any{"path": "/var/log/a.bin", "offset": float64(0), "url": false}) {
+		t.Fatalf("the blob page's params %v", p)
+	}
+	// The target was resolved once, by describe; then the node was asked.
+	if want := "reeve.describe,reeve.resources.file,reeve.resources.file,reeve.resources.file"; strings.Join(f.methods(), ",") != want {
+		t.Fatalf("calls %v, want %s", f.methods(), want)
+	}
+
+	// From the backend itself: an empty target is this node's daemon, and
+	// the url is dropped before the page leaves the proxy.
+	page, err := b.FilePage(ctx, owner, "", "home://logs/a.log", 0)
+	if err != nil || page.Text != "hello world" || page.URL != "" || page.PageSHA256 != "sha256:aa" || page.NextOffset != 11 {
+		t.Fatalf("an empty target: %+v %v", page, err)
+	}
+	if p := f.last("reeve.resources.file").Params; !reflect.DeepEqual(p, map[string]any{"path": "home://logs/a.log", "offset": float64(0), "url": false}) {
+		t.Fatalf("the empty target's params %v", p)
+	}
+	// The daemon's refusal is its own, through the backend and the face.
+	denied := wire.NewError(wire.CodePolicyDenied, "policy_denied", "home://secrets/.env matches the sensitive deny list (.env)")
+	list := f.handle
+	f.handle = func(string, map[string]any) (any, *wire.Error) { return nil, denied }
+	if _, err = b.FilePage(ctx, owner, "", "home://secrets/.env", 0); !sameError(err, denied) {
+		t.Fatalf("the daemon's error did not come back unchanged: %v", err)
+	}
+	_, err = cs.ReadResource(ctx, &mcp.ReadResourceParams{URI: "reeve://node/testbox/home/secrets/.env"})
+	assertFaceError(t, err, wire.CodePolicyDenied, "policy_denied")
+	f.handle = list
+}
+
+// The proxy serves the two node-scoped templates, and through the face
+// they are listed next to the artifact template; listing asks the daemon
+// nothing.
+func TestProxyFileTemplatesAreTheNodes(t *testing.T) {
+	f, _ := startFileDaemon(t)
+	b := f.backend(t)
+	if want := []string{mcpface.ResourceNodeHomeTemplate, mcpface.ResourceNodeFileTemplate}; !slices.Equal(b.FileTemplates(), want) {
+		t.Fatalf("FileTemplates %v, want %v", b.FileTemplates(), want)
+	}
+	ctx := mcpface.WithPrincipal(context.Background(), owner, true)
+	cs := connectFace(t, ctx, b)
+	tpl, err := cs.ListResourceTemplates(ctx, &mcp.ListResourceTemplatesParams{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	var got []string
+	for _, tt := range tpl.ResourceTemplates {
+		got = append(got, tt.URITemplate)
+	}
+	if want := []string{mcpface.ResourceArtifactTemplate, mcpface.ResourceNodeFileTemplate, mcpface.ResourceNodeHomeTemplate}; !slices.Equal(got, want) {
+		t.Fatalf("templates %v, want %v", got, want)
+	}
+	for _, tt := range tpl.ResourceTemplates {
+		if strings.HasPrefix(tt.URITemplate, "reeve://node/") && !strings.Contains(tt.Description, "One file on the node by its path") {
+			t.Fatalf("a file template's description %q", tt.Description)
+		}
+	}
+	if m := f.methods(); len(m) != 0 {
+		t.Fatalf("listing reached the daemon: %v", m)
+	}
+}
+
+// A daemon page off the contract is an internal_error, never a half
+// answer: both text and blob; the same for neither on a non-empty file,
+// a page that ends past the file, one over InlineMax, one at another
+// offset than asked, and a next page at or before this one.
+func TestProxyFilePageRefusesADaemonPageOffContract(t *testing.T) {
+	f, pages := startFileDaemon(t)
+	b := f.backend(t)
+	ctx := mcpface.WithPrincipal(context.Background(), owner, true)
+	cs := connectFace(t, ctx, b)
+	pages["home://both.bin|0"] = mcpface.FilePage{Size: 2, Offset: 0, PageSHA256: "sha256:ee", MIMEType: "text/plain", Text: "x", Blob: []byte{1}}
+	pages["home://neither.txt|0"] = mcpface.FilePage{Size: 10, Offset: 0, PageSHA256: "sha256:ee", MIMEType: "text/plain"}
+	pages["home://empty.txt|0"] = mcpface.FilePage{Size: 0, Offset: 0, MIMEType: "text/plain"}
+	pages["home://elsewhere.txt|0"] = mcpface.FilePage{Size: 5, Offset: 3, PageSHA256: "sha256:ee", Text: "lo"}
+	pages["home://back.txt|4"] = mcpface.FilePage{Size: 9, Offset: 4, NextOffset: 4, PageSHA256: "sha256:ee", Text: "xy"}
+	for _, bad := range []struct {
+		path   string
+		offset int64
+	}{
+		{"home://both.bin", 0}, {"home://neither.txt", 0}, {"home://elsewhere.txt", 0}, {"home://back.txt", 4},
+	} {
+		var we *wire.Error
+		if _, err := b.FilePage(ctx, owner, "", bad.path, bad.offset); !errors.As(err, &we) || we.Code != wire.CodeInternalError || we.Data.Reason != "internal_error" {
+			t.Fatalf("%s: %v", bad.path, err)
+		}
+		_, err := cs.ReadResource(ctx, &mcp.ReadResourceParams{URI: "reeve://node/testbox/home/" + strings.TrimPrefix(bad.path, "home://"), Meta: mcp.Meta{"reeve": map[string]any{"offset": bad.offset}}})
+		assertFaceError(t, err, wire.CodeInternalError, "internal_error")
+	}
+	// An empty file is the empty page: neither text nor blob, the page.
+	res, err := cs.ReadResource(ctx, &mcp.ReadResourceParams{URI: "reeve://node/testbox/home/empty.txt"})
+	if err != nil {
+		t.Fatalf("an empty file: %v", err)
+	}
+	if c := res.Contents[0]; c.Text != "" || c.Blob != nil {
+		t.Fatalf("an empty file's page %s", short(c))
+	}
+	if m := pageMeta(t, res); m["size"] != 0.0 {
+		t.Fatalf("_meta.reeve %v", m)
+	}
+	// A page over InlineMax is refused the same way; a daemon never
+	// answers one, so the check is asked directly.
+	big := mcpface.FilePage{Size: mcpface.InlineMax + 1, Offset: 0, PageSHA256: "sha256:ff", Blob: make([]byte, mcpface.InlineMax+1)}
+	var we *wire.Error
+	if err = checkFilePage("home://big.bin", 0, &big); !errors.As(err, &we) || we.Code != wire.CodeInternalError {
+		t.Fatalf("a page over InlineMax: %v", err)
+	}
+	big.Blob = big.Blob[:mcpface.InlineMax]
+	if err = checkFilePage("home://big.bin", 0, &big); err != nil {
+		t.Fatalf("a page of exactly InlineMax: %v", err)
 	}
 }
 

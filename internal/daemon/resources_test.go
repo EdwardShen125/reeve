@@ -13,6 +13,7 @@ import (
 	"os"
 	"path/filepath"
 	"runtime"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -36,6 +37,412 @@ func putJob(t *testing.T, x xferSrv, id, principal string, createdAt time.Time) 
 	j := wire.Job{JobID: id, Op: "exec", State: wire.JobCompleted, Principal: principal, CreatedAt: createdAt, UpdatedAt: createdAt}
 	if err := x.s.opt.Jobs.PutJob(j); err != nil {
 		t.Fatal(err)
+	}
+}
+
+// putJobState is putJob with the job's state.
+func putJobState(t *testing.T, x xferSrv, id, principal, state string, createdAt time.Time) {
+	t.Helper()
+	j := wire.Job{JobID: id, Op: "exec", State: state, Principal: principal, CreatedAt: createdAt, UpdatedAt: createdAt}
+	if err := x.s.opt.Jobs.PutJob(j); err != nil {
+		t.Fatal(err)
+	}
+}
+
+// fileRPC is reeve.resources.file over the given face.
+func fileRPC(t *testing.T, h http.Handler, path string, offset int64) (mcpface.FilePage, *wire.Error) {
+	t.Helper()
+	_, resp := rpc(t, h, "", "reeve.resources.file", map[string]any{"path": path, "offset": offset}, nil)
+	if resp.Error != nil {
+		return mcpface.FilePage{}, resp.Error
+	}
+	var page mcpface.FilePage
+	if err := resultInto(t, resp, &page); err != nil {
+		t.Fatal(err)
+	}
+	return page, nil
+}
+
+// fileRPCErr is fileRPC's error only, for the calls that must fail.
+func fileRPCErr(t *testing.T, h http.Handler, path string, offset int64) *wire.Error {
+	t.Helper()
+	_, e := fileRPC(t, h, path, offset)
+	return e
+}
+
+// A caller that asks no URL (the stdio proxy, which would only drop it)
+// gets none, and nothing is copied for it: page 0 of a file over a page
+// opens no pull, so a proxy paging through a large file leaves no
+// snapshot on the node.
+func TestResourcesFileWithoutTheURLOpensNoPull(t *testing.T) {
+	x := newXferSrv(t, surfaceResolver{}, nil)
+	x.s.opt.Policy = fileRules(t, x, "home://logs/*")
+	body := strings.Repeat("y", mcpface.InlineMax+1)
+	writeHome(t, "logs/b.log", body, 0o644)
+	_, resp := rpc(t, x.ctl, "", "reeve.resources.file", map[string]any{"path": "home://logs/b.log", "offset": 0, "url": false}, nil)
+	if resp.Error != nil {
+		t.Fatalf("page 0: %+v", resp.Error)
+	}
+	var page mcpface.FilePage
+	if err := resultInto(t, resp, &page); err != nil {
+		t.Fatal(err)
+	}
+	if page.URL != "" || page.Size != int64(len(body)) || page.NextOffset != mcpface.InlineMax || len(page.Text) != mcpface.InlineMax {
+		t.Fatalf("page 0 without a url: size %d next %d text %d url %q", page.Size, page.NextOffset, len(page.Text), page.URL)
+	}
+	if recs := transferRecords(t, x); len(recs) != 0 {
+		t.Fatalf("a pull was opened for a page without a url: %v", recs)
+	}
+}
+
+// fileRules is the fixture's policy with roots added: what a file read
+// under the home or by an absolute path needs, as the paths-pull tests
+// allow the files they pull.
+func fileRules(t *testing.T, x xferSrv, roots ...string) *policy.Engine {
+	t.Helper()
+	r := xferRulesOver(t, x.home)
+	r.Repos = append(r.Repos, roots...)
+	return policy.New(r)
+}
+
+// transferRecords is what reeve.transfer.list answers the owner: every
+// transfer's record as the client sees it.
+func transferRecords(t *testing.T, x xferSrv) []map[string]any {
+	t.Helper()
+	out, e := ownerRPC(t, x, "reeve.transfer.list", nil)
+	if e != nil {
+		t.Fatal(e)
+	}
+	recs, _ := out["transfers"].([]any)
+	list := make([]map[string]any, 0, len(recs))
+	for _, r := range recs {
+		list = append(list, r.(map[string]any))
+	}
+	return list
+}
+
+// getFile is a GET of url against the daemon's network face, in process,
+// with the headers given.
+func getFile(t *testing.T, x xferSrv, url string, header map[string]string) *httptest.ResponseRecorder {
+	t.Helper()
+	req := httptest.NewRequest(http.MethodGet, url, nil)
+	for k, v := range header {
+		req.Header.Set(k, v)
+	}
+	rec := httptest.NewRecorder()
+	x.h.ServeHTTP(rec, req)
+	return rec
+}
+
+// wantFilePage checks a page field by field: never both text and blob,
+// and nextOffset and url only where expected.
+func wantFilePage(t *testing.T, got, want mcpface.FilePage) {
+	t.Helper()
+	if got.Size != want.Size || got.Offset != want.Offset || got.NextOffset != want.NextOffset || got.PageSHA256 != want.PageSHA256 || got.MIMEType != want.MIMEType || got.Text != want.Text || !bytes.Equal(got.Blob, want.Blob) {
+		t.Fatalf("page: size %d offset %d next %d mime %q text %s blob %d url %q %s\nwant: size %d offset %d next %d mime %q text %s blob %d url %q %s",
+			got.Size, got.Offset, got.NextOffset, got.MIMEType, brief(got.Text), len(got.Blob), got.URL, got.PageSHA256,
+			want.Size, want.Offset, want.NextOffset, want.MIMEType, brief(want.Text), len(want.Blob), want.URL, want.PageSHA256)
+	}
+	if got.Text != "" && got.Blob != nil {
+		t.Fatalf("a page carries both text %s and a blob", brief(got.Text))
+	}
+}
+
+// A file under the home by its home:// path reads a page at a time under
+// the pull's policy: page 0 is one MiB of text with the file's size, the
+// next offset and the page's sha256, and a signed URL that opens a pull
+// of the one file as a snapshot, so a GET answers the whole file and a
+// Range a 206; a page at an offset carries no URL; the last page names
+// no next one. Over the face the two local templates are listed and the
+// page reads with its facts in _meta.reeve, no sha256 among them.
+func TestResourcesFileReadsAPageUnderHome(t *testing.T) {
+	x := newXferSrv(t, surfaceResolver{}, nil)
+	x.s.opt.Policy = fileRules(t, x, "home://logs/*")
+	body := strings.Repeat("x", 2*mcpface.InlineMax+mcpface.InlineMax/2) // 2.5 MiB
+	writeHome(t, "logs/a.log", body, 0o644)
+	sum := func(s string) string { return digestOfBytes([]byte(s)) }
+	mime := wantMIME(".log", "text/plain")
+
+	p0, e := fileRPC(t, x.ctl, "home://logs/a.log", 0)
+	if e != nil {
+		t.Fatalf("page 0: %+v", e)
+	}
+	wantFilePage(t, p0, mcpface.FilePage{Size: int64(len(body)), Offset: 0, NextOffset: mcpface.InlineMax, PageSHA256: sum(body[:mcpface.InlineMax]), MIMEType: mime, Text: body[:mcpface.InlineMax]})
+	if !strings.HasPrefix(p0.URL, "/v1/transfer/") || !strings.Contains(p0.URL, "/file?path=logs%2Fa.log&exp=") || !strings.Contains(p0.URL, "&sig=") {
+		t.Fatalf("url %q", p0.URL)
+	}
+	// The pull the URL signs is a snapshot, as a pull by paths is: the
+	// file may still be written under the download.
+	if recs := transferRecords(t, x); len(recs) != 1 || recs[0]["snapshot"] != true {
+		t.Fatalf("the transfers %s", short(recs))
+	}
+	if rec := getFile(t, x, p0.URL, nil); rec.Code != http.StatusOK || rec.Body.String() != body {
+		t.Fatalf("GET: %d, %d bytes", rec.Code, rec.Body.Len())
+	}
+	if rec := getFile(t, x, p0.URL, map[string]string{"Range": "bytes=10-19"}); rec.Code != http.StatusPartialContent || rec.Body.String() != body[10:20] {
+		t.Fatalf("GET with a Range: %d, %d bytes", rec.Code, rec.Body.Len())
+	}
+	// A page at an offset: no URL, the next page named, the page's own sha256.
+	p1, e := fileRPC(t, x.ctl, "home://logs/a.log", mcpface.InlineMax)
+	if e != nil {
+		t.Fatalf("page 1: %+v", e)
+	}
+	wantFilePage(t, p1, mcpface.FilePage{Size: int64(len(body)), Offset: mcpface.InlineMax, NextOffset: 2 * mcpface.InlineMax, PageSHA256: sum(body[mcpface.InlineMax : 2*mcpface.InlineMax]), MIMEType: mime, Text: body[mcpface.InlineMax : 2*mcpface.InlineMax]})
+	// The last page: the rest, and no next one.
+	p2, e := fileRPC(t, x.ctl, "home://logs/a.log", 2*mcpface.InlineMax)
+	if e != nil {
+		t.Fatalf("page 2: %+v", e)
+	}
+	wantFilePage(t, p2, mcpface.FilePage{Size: int64(len(body)), Offset: 2 * mcpface.InlineMax, PageSHA256: sum(body[2*mcpface.InlineMax:]), MIMEType: mime, Text: body[2*mcpface.InlineMax:]})
+	// One transfer, for page 0; the inline pages left their audit rows.
+	if recs := transferRecords(t, x); len(recs) != 1 {
+		t.Fatalf("the transfers %s", short(recs))
+	}
+	if row := lastAuditRow(t, x); row.Kind != "transfer" || row.Op != "pull" || row.Outcome != "ok" || !strings.Contains(row.Detail, "home://logs/a.log") {
+		t.Fatalf("audit %+v", row)
+	}
+
+	// Over the face: the two local templates next to the artifact one,
+	// and a page with its facts in _meta.reeve.
+	cs := mcpClient(t, x.ctl)
+	ctx := context.Background()
+	lt, err := cs.ListResourceTemplates(ctx, &mcp.ListResourceTemplatesParams{})
+	if err != nil || len(lt.ResourceTemplates) != 3 {
+		t.Fatalf("templates %s %v", short(lt), err)
+	}
+	var templates []string
+	for _, tt := range lt.ResourceTemplates {
+		templates = append(templates, tt.URITemplate)
+	}
+	slices.Sort(templates)
+	want := []string{mcpface.ResourceArtifactTemplate, mcpface.ResourceFileTemplate, mcpface.ResourceHomeTemplate}
+	slices.Sort(want)
+	if !slices.Equal(templates, want) {
+		t.Fatalf("templates %v, want %v", templates, want)
+	}
+	res, err := cs.ReadResource(ctx, &mcp.ReadResourceParams{URI: "reeve://home/logs/a.log"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	c := res.Contents[0]
+	if c.Text != body[:mcpface.InlineMax] || c.Blob != nil || c.MIMEType != mime || c.URI != "reeve://home/logs/a.log" {
+		t.Fatalf("page 0 through the face %s", short(c))
+	}
+	meta := reeveMeta(t, res)
+	if meta["size"] != float64(len(body)) || meta["offset"] != 0.0 || meta["nextOffset"] != float64(mcpface.InlineMax) || meta["pageSha256"] != sum(body[:mcpface.InlineMax]) {
+		t.Fatalf("_meta.reeve %v", meta)
+	}
+	if u, _ := meta["url"].(string); !strings.HasPrefix(u, "/v1/transfer/") {
+		t.Fatalf("_meta.reeve %v", meta)
+	}
+	if _, has := meta["sha256"]; has {
+		t.Fatalf("a file page carries a sha256: %v", meta)
+	}
+	res, err = cs.ReadResource(ctx, &mcp.ReadResourceParams{URI: "reeve://home/logs/a.log", Meta: mcp.Meta{"reeve": map[string]any{"offset": 2 * mcpface.InlineMax}}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if c = res.Contents[0]; c.Text != body[2*mcpface.InlineMax:] {
+		t.Fatalf("the last page through the face %s", short(c))
+	}
+	if meta = reeveMeta(t, res); meta["offset"] != float64(2*mcpface.InlineMax) || meta["pageSha256"] != sum(body[2*mcpface.InlineMax:]) {
+		t.Fatalf("the last page: _meta.reeve %v", meta)
+	}
+	for _, key := range []string{"nextOffset", "url", "sha256"} {
+		if _, has := meta[key]; has {
+			t.Fatalf("the last page carries %s: %v", key, meta)
+		}
+	}
+}
+
+// A file outside the home reads by its absolute path: the root it must
+// lie under is its own directory, spelled as the policy spells a real
+// path, and the page is the file's; a directory outside every root is
+// denied as a pull is; a large file by absolute path gets the snapshot's
+// URL too, and the signed path is the file's own name.
+func TestResourcesFileReadsAnAbsolutePath(t *testing.T) {
+	x := newXferSrv(t, surfaceResolver{}, nil)
+	dir := t.TempDir()
+	real, err := filepath.EvalSymlinks(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	x.s.opt.Policy = fileRules(t, x, filepath.ToSlash(real)+"/*")
+	if err := os.MkdirAll(filepath.Join(dir, "out"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(dir, "out", "b.txt"), []byte("beta\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	abs := filepath.ToSlash(filepath.Join(dir, "out", "b.txt"))
+	page, e := fileRPC(t, x.ctl, abs, 0)
+	if e != nil {
+		t.Fatalf("%s: %+v", abs, e)
+	}
+	wantFilePage(t, page, mcpface.FilePage{Size: 5, Offset: 0, PageSHA256: digestOfBytes([]byte("beta\n")), MIMEType: "text/plain", Text: "beta\n"})
+	// A page at an offset of the same file, by its real path this time.
+	page, e = fileRPC(t, x.ctl, filepath.ToSlash(filepath.Join(real, "out", "b.txt")), 3)
+	if e != nil {
+		t.Fatalf("by the real path: %+v", e)
+	}
+	wantFilePage(t, page, mcpface.FilePage{Size: 5, Offset: 3, PageSHA256: digestOfBytes([]byte("a\n")), MIMEType: "text/plain", Text: "a\n"})
+	// A directory the policy does not cover: the pull's denial, audited.
+	other := t.TempDir()
+	if err := os.WriteFile(filepath.Join(other, "c.txt"), []byte("gamma"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if e := mustErr(t, fileRPCErr(t, x.ctl, filepath.ToSlash(filepath.Join(other, "c.txt")), 0)); e.Code != wire.CodePolicyDenied || e.Data.Rule != "repos.allow" {
+		t.Fatalf("outside every root: %+v", e)
+	}
+	if row := lastAuditRow(t, x); row.Kind != "transfer" || row.Op != "pull" || row.Outcome != "refused" || row.Rule != "repos.allow" {
+		t.Fatalf("audit %+v", row)
+	}
+	// A large one by absolute path: the first page carries the snapshot's
+	// URL, naming the file alone, and the whole file downloads.
+	big := strings.Repeat("z", mcpface.InlineMax+7)
+	if err := os.WriteFile(filepath.Join(dir, "out", "big.log"), []byte(big), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	p0, e := fileRPC(t, x.ctl, filepath.ToSlash(filepath.Join(dir, "out", "big.log")), 0)
+	if e != nil {
+		t.Fatalf("a large file: %+v", e)
+	}
+	wantFilePage(t, p0, mcpface.FilePage{Size: int64(len(big)), Offset: 0, NextOffset: mcpface.InlineMax, PageSHA256: digestOfBytes([]byte(big[:mcpface.InlineMax])), MIMEType: wantMIME(".log", "text/plain"), Text: big[:mcpface.InlineMax]})
+	if !strings.Contains(p0.URL, "/file?path=big.log&exp=") {
+		t.Fatalf("url %q", p0.URL)
+	}
+	recs := transferRecords(t, x)
+	if len(recs) != 1 || recs[0]["snapshot"] != true {
+		t.Fatalf("the transfers %s", short(recs))
+	}
+	if rec := getFile(t, x, p0.URL, nil); rec.Code != http.StatusOK || rec.Body.String() != big {
+		t.Fatalf("GET: %d, %d bytes", rec.Code, rec.Body.Len())
+	}
+}
+
+// A file read refuses what a pull refuses, with the pull's own errors: a
+// sensitive name, a directory, a glob, an offset past the end, an empty
+// relative path, and a path outside every policy root, each audited
+// pull refused where the artifact read audits; nothing is stored; and
+// without the transfer surface the dispatcher's gate refuses first.
+func TestResourcesFileRefusesWhatAPullRefuses(t *testing.T) {
+	x := newXferSrv(t, surfaceResolver{}, nil)
+	x.s.opt.Policy = fileRules(t, x, "home://logs/*")
+	writeHome(t, "logs/a.log", "alpha\n", 0o644)
+	writeHome(t, "secrets/.env", "TOKEN=secret\n", 0o600)
+
+	// A sensitive name: the store's rule, naming the path, never read.
+	if e := mustErr(t, fileRPCErr(t, x.ctl, "home://secrets/.env", 0)); e.Code != wire.CodePolicyDenied || e.Data.Rule != "transfer.sensitive" || !strings.Contains(e.Message, "home://secrets/.env") {
+		t.Errorf("sensitive: %+v", e)
+	}
+	// A directory is not a file.
+	if e := mustErr(t, fileRPCErr(t, x.ctl, "home://logs", 0)); e.Code != wire.CodeInvalidParams || e.Data.Reason != "path" || !strings.Contains(e.Message, "is not a file") {
+		t.Errorf("a directory: %+v", e)
+	}
+	// A glob names no one file: the path is not there, as for a pull.
+	if e := mustErr(t, fileRPCErr(t, x.ctl, "home://logs/*.log", 0)); e == nil {
+		t.Error("a glob read a page")
+	}
+	// Offsets that are not inside the file.
+	for _, off := range []int64{6, 100, -1} {
+		if e := mustErr(t, fileRPCErr(t, x.ctl, "home://logs/a.log", off)); e.Code != wire.CodeInvalidParams || e.Data.Reason != "offset" {
+			t.Errorf("offset %d: %+v", off, e)
+		}
+	}
+	// An empty relative path names the home itself: not a file.
+	if e := mustErr(t, fileRPCErr(t, x.ctl, "", 0)); e.Code != wire.CodeInvalidParams || e.Data.Reason != "path" || !strings.Contains(e.Message, "is not a file") {
+		t.Errorf("an empty path: %+v", e)
+	}
+	// A path outside every policy root: the pull's denial.
+	x.s.opt.Policy = policy.New(policy.Rules{Repos: []string{"home://inbox/*"}, Egress: config.EgressAllow})
+	if e := mustErr(t, fileRPCErr(t, x.ctl, "home://logs/a.log", 0)); e.Code != wire.CodePolicyDenied || e.Data.Rule != "repos.allow" {
+		t.Errorf("outside every root: %+v", e)
+	}
+	if e := mustErr(t, fileRPCErr(t, x.ctl, "home://logs/a.log", 3)); e.Code != wire.CodePolicyDenied || e.Data.Rule != "repos.allow" {
+		t.Errorf("outside every root, at an offset: %+v", e)
+	}
+	// Nothing was opened; every audited refusal is a pull's.
+	if entries, _ := os.ReadDir(transfer.Dir(x.home)); len(entries) != 0 {
+		t.Fatalf("a refused read stored %v", entries)
+	}
+	var refused int
+	for _, row := range auditRows(t, x.home) {
+		if row.Kind == "transfer" && row.Op == "pull" && row.Outcome == "refused" {
+			refused++
+		} else {
+			t.Fatalf("audit %+v", row)
+		}
+	}
+	// sensitive, directory, glob, empty, and the two outside the roots;
+	// the offset refusals come before anything is read and are not audited.
+	if refused != 6 {
+		t.Fatalf("%d refusals audited, want 6", refused)
+	}
+	if rows := auditRows(t, x.home); rows[len(rows)-1].Rule != "repos.allow" || rows[len(rows)-2].Rule != "repos.allow" {
+		t.Fatalf("the last refusals %+v", rows[len(rows)-2:])
+	}
+	// Without the transfer surface: the gate, before any dispatch.
+	execOnly := newXferSrv(t, surfaceResolver{subject: "pair:ed19:aaaa", surfaces: []string{policy.SurfaceExec}}, nil)
+	if e := mustErr(t, fileRPCErr(t, execOnly.h, "home://logs/a.log", 0)); e.Code != wire.CodePolicyDenied || e.Data.Reason != "surface.transfer" || e.Data.Rule != "surface.transfer" {
+		t.Fatalf("exec-only: %+v", e)
+	}
+	if rows := auditRows(t, execOnly.home); len(rows) != 0 {
+		t.Fatalf("the gate audited %+v", rows)
+	}
+}
+
+// A running job's artifact is signed as a snapshot, as a pull by job
+// signs it: the first page's URL answers a Range with a 206 and the
+// record is a snapshot, so the download is the manifest's bytes whatever
+// the job writes afterwards; an ended job's artifact stays in place, no
+// snapshot record.
+func TestResourcesReadOfARunningJobsArtifactSignsASnapshot(t *testing.T) {
+	x := newXferSrv(t, surfaceResolver{}, nil)
+	big := bytes.Repeat([]byte{'y'}, 2*mcpface.InlineMax)
+	writeArtifact(t, x.home, "j-run/out/big.log", string(big), 0o644)
+	putJobState(t, x, "j-run", identity.Owner.Subject, wire.JobWorking, time.Now())
+	p0, e := readRPC(t, x.ctl, "j-run", "out/big.log", 0)
+	if e != nil {
+		t.Fatal(e)
+	}
+	if !strings.HasPrefix(p0.URL, "/v1/transfer/") {
+		t.Fatalf("url %q", p0.URL)
+	}
+	recs := transferRecords(t, x)
+	if len(recs) != 1 || recs[0]["snapshot"] != true {
+		t.Fatalf("a running job's artifact %s", short(recs))
+	}
+	if src, _ := recs[0]["source"].(string); !strings.Contains(src, "snap") {
+		t.Fatalf("the snapshot's source %q", src)
+	}
+	if rec := getFile(t, x, p0.URL, map[string]string{"Range": "bytes=10-19"}); rec.Code != http.StatusPartialContent || !bytes.Equal(rec.Body.Bytes(), big[10:20]) {
+		t.Fatalf("GET with a Range: %d, %d bytes", rec.Code, rec.Body.Len())
+	}
+	if rec := getFile(t, x, p0.URL, nil); rec.Code != http.StatusOK || !bytes.Equal(rec.Body.Bytes(), big) {
+		t.Fatalf("GET: %d, %d bytes", rec.Code, rec.Body.Len())
+	}
+	// An ended job's artifact: immutable, read in place, no snapshot.
+	writeArtifact(t, x.home, "j-done/out/big.log", string(big), 0o644)
+	putJob(t, x, "j-done", identity.Owner.Subject, time.Now())
+	p0, e = readRPC(t, x.ctl, "j-done", "out/big.log", 0)
+	if e != nil {
+		t.Fatal(e)
+	}
+	if !strings.HasPrefix(p0.URL, "/v1/transfer/") {
+		t.Fatalf("url %q", p0.URL)
+	}
+	recs = transferRecords(t, x)
+	if len(recs) != 2 {
+		t.Fatalf("the transfers %s", short(recs))
+	}
+	for _, r := range recs {
+		src, _ := r["source"].(string)
+		if strings.Contains(src, "j-done") && r["snapshot"] == true {
+			t.Fatalf("an ended job's artifact was snapshotted: %s", short(r))
+		}
+	}
+	if rec := getFile(t, x, p0.URL, map[string]string{"Range": "bytes=10-19"}); rec.Code != http.StatusPartialContent || !bytes.Equal(rec.Body.Bytes(), big[10:20]) {
+		t.Fatalf("GET with a Range: %d, %d bytes", rec.Code, rec.Body.Len())
 	}
 }
 
@@ -579,8 +986,9 @@ func TestResourcesReadRefusesClimbsSecretsAndUnknownJobs(t *testing.T) {
 	}
 }
 
-// Over the MCP face: resources/list and resources/templates/list answer
-// the one resource and the one template; reeve://jobs reads as the jobs
+// Over the MCP face: resources/list answers the one resource and
+// resources/templates/list the artifact template and the two local file
+// templates; reeve://jobs reads as the jobs
 // with the uris the face filled; a page reads as text or blob with its
 // facts in _meta.reeve, page by page; the backend's refusals come back
 // as JSON-RPC errors with reeve's code and data.
@@ -599,8 +1007,14 @@ func TestMCPResourcesListAndReadThroughTheFace(t *testing.T) {
 		t.Fatalf("resources %+v %v", lr, err)
 	}
 	lt, err := cs.ListResourceTemplates(ctx, &mcp.ListResourceTemplatesParams{})
-	if err != nil || len(lt.ResourceTemplates) != 1 || lt.ResourceTemplates[0].URITemplate != mcpface.ResourceArtifactTemplate {
-		t.Fatalf("templates %+v %v", lt, err)
+	var templates []string
+	for _, tt := range lt.ResourceTemplates {
+		templates = append(templates, tt.URITemplate)
+	}
+	slices.Sort(templates)
+	// The artifact template and the two local file ones, in the SDK's sorted order.
+	if want := []string{mcpface.ResourceFileTemplate, mcpface.ResourceHomeTemplate, mcpface.ResourceArtifactTemplate}; err != nil || !slices.Equal(templates, want) {
+		t.Fatalf("templates %v %v, want %v", templates, err, want)
 	}
 	if cs.InitializeResult().Capabilities.Resources == nil {
 		t.Fatal("initialize does not declare the resources capability")

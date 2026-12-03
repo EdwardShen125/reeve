@@ -64,6 +64,7 @@ var (
 	_ mcpface.Backend                = mcpBackend{}
 	_ mcpface.TransferBackend        = mcpBackend{}
 	_ mcpface.ResourcesBackend       = mcpBackend{}
+	_ mcpface.FilesBackend           = mcpBackend{}
 	_ mcpface.DelegateBackend        = mcpBackend{}
 	_ mcpface.ProfileSetBackend      = mcpBackend{}
 	_ mcpface.ConfigureBackend       = mcpBackend{}
@@ -403,6 +404,27 @@ func (b mcpBackend) ArtifactPage(_ context.Context, p wire.Principal, jobID, nam
 		return mcpface.ArtifactPage{}, werr
 	}
 	page, _ := res.(mcpface.ArtifactPage)
+	return page, nil
+}
+
+// FileTemplates is the two local file templates: this backend is one
+// daemon, the node itself.
+func (b mcpBackend) FileTemplates() []string {
+	return []string{mcpface.ResourceHomeTemplate, mcpface.ResourceFileTemplate}
+}
+
+// FilePage is reeve.resources.file for the principal, the same way: one
+// page of a file on this node by its path, with no target, since this
+// daemon is the node.
+func (b mcpBackend) FilePage(_ context.Context, p wire.Principal, _, path string, offset int64) (mcpface.FilePage, error) {
+	res, werr := b.transferCall("reeve.resources.file", struct {
+		Path   string `json:"path"`
+		Offset int64  `json:"offset"`
+	}{path, offset}, p)
+	if werr != nil {
+		return mcpface.FilePage{}, werr
+	}
+	page, _ := res.(mcpface.FilePage)
 	return page, nil
 }
 

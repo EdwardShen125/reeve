@@ -21,12 +21,14 @@ import (
 	"github.com/EdwardShen125/reeve/internal/wire"
 )
 
-// A job's artifacts as MCP resources (PROTOCOL section 8.4): the files
-// under home://jobs/JOB/, which is what reeve.transfer.pull by jobId
-// serves, read in place. The two RPCs are gated like a pull (the
-// transfer surface in handleTransferMethod, then the policy over a pull
-// plan of the paths) so the proxy can serve the same resources without
-// a local disk; the daemon's own face reaches them through mcpBackend.
+// A job's artifacts, and one file by its path, as MCP resources (PROTOCOL
+// section 8.4): the artifacts are the files under home://jobs/JOB/,
+// which is what reeve.transfer.pull by jobId serves; the file is any one
+// on the node a pull's paths entry names. Both are read in place a page
+// at a time. The RPCs are gated like a pull (the transfer surface in
+// handleTransferMethod, then the policy over a pull plan of the paths) so
+// the proxy can serve the same resources without a local disk; the
+// daemon's own face reaches them through mcpBackend.
 
 const (
 	// resourcesMaxJobs is how many jobs a list without a job id names.
@@ -193,7 +195,8 @@ func (s *Server) allowPull(principal wire.Principal, policyPaths []string) *wire
 // under the job's root as a pull path does, with the same refusals, and
 // a sensitive name is refused as a pull refuses it, never read. The
 // policy sees a pull of that one file. A file larger than a page starts
-// with a signed download URL of the whole file, as a pull signs it, unless
+// with a signed download URL of the whole file, as a pull signs it (a
+// running job's through a snapshot, an ended job's in place), unless
 // the store would not take it (over transfer.maxFileBytes): that one is
 // read in pages only.
 func (s *Server) resourcesRead(principal wire.Principal, jobID, name string, offset int64) (mcpface.ArtifactPage, *wire.Error) {
@@ -242,7 +245,7 @@ func (s *Server) resourcesRead(principal wire.Principal, jobID, name string, off
 		return mcpface.ArtifactPage{}, s.internal(err)
 	}
 	if size > mcpface.InlineMax && offset == 0 && size <= int64(s.opt.Config.Policy.Transfer.MaxFileBytes) {
-		url, e := s.signedArtifact(principal, root, filepath.ToSlash(rel))
+		url, e := s.signedArtifact(principal, jobID, root, filepath.ToSlash(rel))
 		if e != nil {
 			return mcpface.ArtifactPage{}, e
 		}
@@ -322,8 +325,30 @@ func mimeByExtension(name string) string {
 
 // signedArtifact opens a pull of the one file, as transferPull does, and
 // signs its download URL: the relative form the daemon already answers.
-func (s *Server) signedArtifact(principal wire.Principal, root, rel string) (string, *wire.Error) {
-	rec, e := s.transfers().BeginPull(principal.Subject, root, []string{rel}, nil)
+// The pull is the kind transferPull opens for the job: an ended job's
+// artifacts are immutable and read in place; a running job's, and a file
+// named by its path (jobID empty, which may still be written), are
+// copied while hashed, so the download answers the manifest's bytes
+// whatever the source does afterwards.
+func (s *Server) signedArtifact(principal wire.Principal, jobID, root, rel string) (string, *wire.Error) {
+	snapshot := true
+	if jobID != "" {
+		job, _, err := s.opt.Jobs.Job(jobID)
+		if err != nil {
+			return "", s.internal(err)
+		}
+		switch job.State {
+		case wire.JobCompleted, wire.JobFailed, wire.JobCanceled, wire.JobRejected:
+			snapshot = false
+		}
+	}
+	var rec *transfer.Record
+	var e *wire.Error
+	if snapshot {
+		rec, e = s.transfers().BeginPullSnapshot(principal.Subject, root, []string{rel})
+	} else {
+		rec, e = s.transfers().BeginPull(principal.Subject, root, []string{rel}, nil)
+	}
 	if e != nil {
 		s.auditTransfer(principal, "pull", "refused", e.Message, e.Data.Rule)
 		return "", e
@@ -334,4 +359,146 @@ func (s *Server) signedArtifact(principal wire.Principal, root, rel string) (str
 	exp := transfer.Expiry(s.opt.Now())
 	sig := transfer.Sign(key, rec.TransferID, transfer.SubjectFile(f.Path), exp)
 	return fmt.Sprintf("/v1/transfer/%s/file?path=%s&exp=%d&sig=%s", rec.TransferID, url.QueryEscape(f.Path), exp, sig), nil
+}
+
+// signedFile is signedArtifact for a file named by its path, which no
+// job's state vouches for: always the snapshot, so the URL answers the
+// bytes the page was read from whatever writes to the file afterwards.
+func (s *Server) signedFile(principal wire.Principal, root, rel string) (string, *wire.Error) {
+	return s.signedArtifact(principal, "", root, rel)
+}
+
+// resourcesFileRead is reeve.resources.file: one page of a file on this
+// node by its path, read as it is under the pull's policy: the path
+// resolves as a pull's paths entry does (home://, ~/ or absolute; a
+// relative one is under the home), a sensitive name is refused as a pull
+// refuses it, and the policy sees a pull of that one file, audited as a
+// pull. A file larger than a page gets, on its first page, a signed
+// download of the whole file while it is under transfer.maxFileBytes: a
+// pull of the one file, snapshotted as transferPull snapshots (the file may
+// be written under the download), else read in pages only. A caller that
+// takes no URL (wantURL false) opens no pull: nothing is copied for a
+// page it reads inline.
+func (s *Server) resourcesFileRead(principal wire.Principal, path string, offset int64, wantURL bool) (mcpface.FilePage, *wire.Error) {
+	if s.opt.Home == "" {
+		return mcpface.FilePage{}, wire.Errf(wire.CodeMethodNotFound, "method_not_found", "this daemon has no data root to keep a download in")
+	}
+	root, entry, e := fileRoot(path)
+	if e != nil {
+		s.auditTransfer(principal, "pull", "refused", e.Message, e.Data.Rule)
+		return mcpface.FilePage{}, e
+	}
+	real, rel, e := resolveUnder(root, entry)
+	if e != nil {
+		s.auditTransfer(principal, "pull", "refused", e.Message, e.Data.Rule)
+		return mcpface.FilePage{}, e
+	}
+	if rule := s.transfers().SensitivePath(entry); rule != "" {
+		e := sensitiveRefusal(entry, rule)
+		s.auditTransfer(principal, "pull", "refused", e.Message, e.Data.Rule)
+		return mcpface.FilePage{}, e
+	}
+	info, err := os.Stat(real)
+	if err != nil || !info.Mode().IsRegular() {
+		return mcpface.FilePage{}, wire.Errf(wire.CodeInvalidParams, "path", "%s is not a file", path)
+	}
+	spelled, err := policyCwd(real)
+	if err != nil {
+		return mcpface.FilePage{}, s.internal(err)
+	}
+	if e := s.allowPull(principal, []string{spelled}); e != nil {
+		return mcpface.FilePage{}, e
+	}
+	size := info.Size()
+	// An offset is inside the file, or 0 of an empty one, whose page is
+	// empty; past the end there is no page.
+	if offset < 0 || offset > size || (offset == size && size > 0) {
+		return mcpface.FilePage{}, wire.Errf(wire.CodeInvalidParams, "offset", "offset %d is not within %s (%d bytes)", offset, path, size)
+	}
+	page, err := readFilePage(real, size, offset, path)
+	if err != nil {
+		return mcpface.FilePage{}, s.internal(err)
+	}
+	if wantURL && size > mcpface.InlineMax && offset == 0 && size <= int64(s.opt.Config.Policy.Transfer.MaxFileBytes) {
+		url, e := s.signedFile(principal, root, filepath.ToSlash(rel))
+		if e != nil {
+			return mcpface.FilePage{}, e
+		}
+		page.URL = url
+	} else {
+		s.auditTransfer(principal, "pull", "ok", fmt.Sprintf("%s: %d bytes read inline at %d", path, min(size-offset, mcpface.InlineMax), offset), "")
+	}
+	return page, nil
+}
+
+// fileRoot is the root a file's path resolves under, resolved through
+// its symlinks as a cwd is, and the entry resolveUnder takes: the home
+// for home:// and ~/ (the entry as spelled), the absolute path's own
+// directory (the entry as spelled), and the home for a relative one,
+// spelled home:// as the face spells it. A directory that is not there
+// is the pull's refusal, as resolveUnder answers a missing file.
+func fileRoot(path string) (root, entry string, e *wire.Error) {
+	p := strings.ReplaceAll(path, "\\", "/")
+	switch {
+	case strings.HasPrefix(p, "home://") || p == "~" || strings.HasPrefix(p, "~/"), filepath.IsAbs(filepath.FromSlash(p)):
+		entry = p
+	default:
+		entry = "home://" + p
+	}
+	if !filepath.IsAbs(filepath.FromSlash(p)) {
+		var err error
+		if root, err = os.UserHomeDir(); err != nil {
+			return "", "", wire.Errf(wire.CodeInvalidParams, "path", "%v", err)
+		}
+	} else {
+		root = filepath.Dir(filepath.FromSlash(p))
+	}
+	real, err := filepath.EvalSymlinks(root)
+	if err != nil {
+		e := policyDenied("repos.allow", fmt.Sprintf("%s: %v", entry, err))
+		e.Data.Detail = e.Message
+		return "", "", e
+	}
+	return real, entry, nil
+}
+
+// readFilePage reads the page of the file at real that starts at offset,
+// from the file as it is: at most InlineMax bytes by ReadAt, as text
+// when they are valid UTF-8 and as a blob otherwise, never both, with
+// the sha256 of the bytes carried and not of the whole file, which no
+// job vouches for.
+func readFilePage(real string, size, offset int64, path string) (mcpface.FilePage, error) {
+	// #nosec G304 -- real went through resolveUnder under the root and the policy's root rule.
+	f, err := os.Open(real)
+	if err != nil {
+		return mcpface.FilePage{}, err
+	}
+	defer f.Close() //nolint:errcheck // read-only
+	n := min(size-offset, mcpface.InlineMax)
+	page := mcpface.FilePage{Size: size, Offset: offset}
+	if n > 0 {
+		buf := make([]byte, n)
+		if _, err := f.ReadAt(buf, offset); err != nil {
+			return mcpface.FilePage{}, err
+		}
+		sum := sha256.Sum256(buf)
+		page.PageSHA256 = "sha256:" + hex.EncodeToString(sum[:])
+		if utf8.Valid(buf) {
+			page.Text = string(buf)
+		} else {
+			page.Blob = buf
+		}
+	}
+	page.MIMEType = mimeByExtension(path)
+	if page.MIMEType == "" {
+		if page.Blob != nil {
+			page.MIMEType = "application/octet-stream"
+		} else {
+			page.MIMEType = "text/plain"
+		}
+	}
+	if next := offset + n; next < size {
+		page.NextOffset = next
+	}
+	return page, nil
 }

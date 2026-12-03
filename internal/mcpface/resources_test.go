@@ -1,9 +1,11 @@
 package mcpface
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
+	"slices"
 	"strings"
 	"testing"
 
@@ -351,5 +353,284 @@ func assertRPCError(t *testing.T, err error, code int) {
 	var rpcErr *jsonrpc.Error
 	if !errors.As(err, &rpcErr) || rpcErr.Code != int64(code) {
 		t.Fatalf("error %T %v, wanted code %d", err, err, code)
+	}
+}
+
+// assertRefused is assertRPCError for a refusal of reeve's own: -32602 with
+// the reason in its data.
+func assertRefused(t *testing.T, err error, reason string) wire.ErrorData {
+	t.Helper()
+	assertRPCError(t, err, wire.CodeInvalidParams)
+	var rpcErr *jsonrpc.Error
+	if !errors.As(err, &rpcErr) {
+		t.Fatalf("not a jsonrpc error: %T %v", err, err)
+	}
+	var data wire.ErrorData
+	if err := json.Unmarshal(rpcErr.Data, &data); err != nil || data.Reason != reason {
+		t.Fatalf("data %s, wanted reason %s: %v", rpcErr.Data, reason, err)
+	}
+	return data
+}
+
+// fakeFiles is a Backend with both resources halves over memory: the
+// jobs and artifacts of fakeResources, and the files half serving the
+// templates it is given (the four when none), with a page per
+// "target|path|offset" and a record of what it was asked.
+type fakeFiles struct {
+	*fakeResources
+	templates []string
+	filePages map[string]FilePage
+	fileAsked []string // "target|path|offset" per page asked
+}
+
+func newFakeFiles(templates ...string) *fakeFiles {
+	f := &fakeFiles{fakeResources: newFakeResources(), templates: templates}
+	if len(f.templates) == 0 {
+		f.templates = []string{ResourceHomeTemplate, ResourceFileTemplate, ResourceNodeHomeTemplate, ResourceNodeFileTemplate}
+	}
+	f.filePages = map[string]FilePage{
+		"|home://logs/a.log|0":        {Size: 20, Offset: 0, NextOffset: 11, PageSHA256: "sha256:aa", MIMEType: "text/plain", Text: "hello world", URL: "/v1/transfer/t-1/file?path=logs%2Fa.log&exp=1&sig=ff"},
+		"|home://logs/a.log|11":       {Size: 20, Offset: 11, PageSHA256: "sha256:bb", MIMEType: "text/plain", Text: "nine bytes"},
+		"|home://logs/a.log|4096":     {Size: 8192, Offset: 4096, PageSHA256: "sha256:cc", MIMEType: "text/plain", Text: "page two"},
+		"|home://logs/a b.log|0":      {Size: 3, Offset: 0, PageSHA256: "sha256:dd", MIMEType: "text/plain", Text: "a b"},
+		"|/tmp/img/a.bin|0":           {Size: 5, Offset: 0, PageSHA256: "sha256:ee", MIMEType: "application/octet-stream", Blob: []byte{0, 1, 2, 254, 255}},
+		"mac-studio|/var/log/a.log|0": {Size: 9, Offset: 0, PageSHA256: "sha256:ff", MIMEType: "text/plain", Text: "syslog\n\n"},
+		"mac-studio|home://x/y.txt|0": {Size: 4, Offset: 0, PageSHA256: "sha256:11", MIMEType: "text/plain", Text: "y.txt"},
+	}
+	return f
+}
+
+func (f *fakeFiles) FileTemplates() []string { return f.templates }
+
+func (f *fakeFiles) FilePage(_ context.Context, p wire.Principal, target, path string, offset int64) (FilePage, error) {
+	f.seen(p)
+	f.fileAsked = append(f.fileAsked, target+"|"+path+"|"+itoa(offset))
+	page, ok := f.filePages[target+"|"+path+"|"+itoa(offset)]
+	if !ok {
+		return FilePage{}, wire.Errf(wire.CodeInvalidParams, "path", "no page of %s at %d", path, offset)
+	}
+	return page, nil
+}
+
+// The file templates a backend names are the ones the face lists, next
+// to the artifact template; a template the face does not know is
+// skipped; a backend without the half lists none; the tools are the
+// same as before.
+func TestFileTemplatesAreListedPerBackend(t *testing.T) {
+	ctx := WithPrincipal(context.Background(), owner, true)
+	cs := connect(t, ctx, newFakeFiles(ResourceHomeTemplate, ResourceFileTemplate, "reeve://bogus{+path}"))
+	tpl, err := cs.ListResourceTemplates(ctx, &mcp.ListResourceTemplatesParams{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	var got []string
+	for _, tt := range tpl.ResourceTemplates {
+		got = append(got, tt.URITemplate)
+	}
+	// The SDK lists templates in its own sorted order.
+	if want := []string{ResourceFileTemplate, ResourceHomeTemplate, ResourceArtifactTemplate}; !slices.Equal(got, want) {
+		t.Fatalf("templates %v, want %v", got, want)
+	}
+	if cs.InitializeResult().Capabilities.Resources == nil {
+		t.Fatal("initialize does not declare the resources capability")
+	}
+	tools, err := cs.ListTools(ctx, &mcp.ListToolsParams{})
+	if err != nil || len(tools.Tools) != len(ToolNames) {
+		t.Fatalf("the tools are now %d (%v)", len(tools.Tools), err)
+	}
+	// The node ones alone.
+	cs = connect(t, ctx, newFakeFiles(ResourceNodeHomeTemplate, ResourceNodeFileTemplate))
+	tpl, err = cs.ListResourceTemplates(ctx, &mcp.ListResourceTemplatesParams{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	got = nil
+	for _, tt := range tpl.ResourceTemplates {
+		got = append(got, tt.URITemplate)
+	}
+	if want := []string{ResourceArtifactTemplate, ResourceNodeFileTemplate, ResourceNodeHomeTemplate}; !slices.Equal(got, want) {
+		t.Fatalf("the node templates %v, want %v", got, want)
+	}
+	// A backend with only the resources half lists the artifact template
+	// and no file one; a backend with neither half lists nothing.
+	cs = connect(t, ctx, newFakeResources())
+	tpl, err = cs.ListResourceTemplates(ctx, &mcp.ListResourceTemplatesParams{})
+	if err != nil || len(tpl.ResourceTemplates) != 1 || tpl.ResourceTemplates[0].URITemplate != ResourceArtifactTemplate {
+		t.Fatalf("templates without the files half %+v %v", tpl.ResourceTemplates, err)
+	}
+	bare := connect(t, ctx, &fakeBackend{})
+	tpl, err = bare.ListResourceTemplates(ctx, &mcp.ListResourceTemplatesParams{})
+	if err != nil || len(tpl.ResourceTemplates) != 0 {
+		t.Fatalf("templates without either half %+v %v", tpl.ResourceTemplates, err)
+	}
+}
+
+// A file resource is addressed by its path, spelled for the backend the
+// way a pull's paths entry is: home:// under the home, the absolute path
+// itself; the node-scoped forms carry the target. The page reads as
+// text or blob with its facts in _meta.reeve: size, offset, nextOffset,
+// pageSha256 and the url when the backend has one, and never a sha256.
+func TestFileResourceParsesAndReads(t *testing.T) {
+	f := newFakeFiles()
+	ctx := WithPrincipal(context.Background(), owner, true)
+	cs := connect(t, ctx, f)
+
+	res, err := cs.ReadResource(ctx, &mcp.ReadResourceParams{URI: "reeve://home/logs/a.log"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	c := res.Contents[0]
+	if c.Text != "hello world" || c.Blob != nil || c.MIMEType != "text/plain" || c.URI != "reeve://home/logs/a.log" {
+		t.Fatalf("a text page %+v", c)
+	}
+	reeve := reeveMeta(t, res)
+	if reeve["size"] != 20.0 || reeve["offset"] != 0.0 || reeve["nextOffset"] != 11.0 || reeve["pageSha256"] != "sha256:aa" || reeve["url"] != "/v1/transfer/t-1/file?path=logs%2Fa.log&exp=1&sig=ff" {
+		t.Fatalf("_meta.reeve %v", reeve)
+	}
+	if _, has := reeve["sha256"]; has {
+		t.Fatalf("a file page claims a sha256: %v", reeve)
+	}
+	if f.fileAsked[len(f.fileAsked)-1] != "|home://logs/a.log|0" {
+		t.Fatalf("the backend was asked %v", f.fileAsked)
+	}
+	if f.principal.Subject != owner.Subject || !f.principal.Owner {
+		t.Fatalf("the backend saw %+v", f.principal)
+	}
+
+	// The node-scoped forms: the target, then the path as the local form
+	// spells it.
+	for uri, asked := range map[string]string{
+		"reeve://node/mac-studio/file/var/log/a.log": "mac-studio|/var/log/a.log|0",
+		"reeve://node/mac-studio/home/x/y.txt":       "mac-studio|home://x/y.txt|0",
+	} {
+		res, err = cs.ReadResource(ctx, &mcp.ReadResourceParams{URI: uri})
+		if err != nil {
+			t.Fatalf("%s: %v", uri, err)
+		}
+		if res.Contents[0].Text == "" || res.Contents[0].URI != uri {
+			t.Fatalf("%s: %+v", uri, res.Contents[0])
+		}
+		if f.fileAsked[len(f.fileAsked)-1] != asked {
+			t.Fatalf("%s: the backend was asked %v", uri, f.fileAsked)
+		}
+	}
+
+	// An escaped path reaches the backend unescaped; a blob page is a
+	// blob.
+	res, err = cs.ReadResource(ctx, &mcp.ReadResourceParams{URI: "reeve://home/logs/a%20b.log"})
+	if err != nil || res.Contents[0].Text != "a b" {
+		t.Fatalf("an escaped path: %v %+v", err, res)
+	}
+	if f.fileAsked[len(f.fileAsked)-1] != "|home://logs/a b.log|0" {
+		t.Fatalf("the backend was asked %v", f.fileAsked)
+	}
+	res, err = cs.ReadResource(ctx, &mcp.ReadResourceParams{URI: "reeve://file/tmp/img/a.bin"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	c = res.Contents[0]
+	if c.Text != "" || !bytes.Equal(c.Blob, []byte{0, 1, 2, 254, 255}) || c.MIMEType != "application/octet-stream" {
+		t.Fatalf("a blob page %+v", c)
+	}
+	if reeve = reeveMeta(t, res); reeve["pageSha256"] != "sha256:ee" || reeve["size"] != 5.0 {
+		t.Fatalf("the blob page's _meta.reeve %v", reeve)
+	}
+	if _, has := reeve["nextOffset"]; has {
+		t.Fatalf("a single page names a next one: %v", reeve)
+	}
+	if f.fileAsked[len(f.fileAsked)-1] != "|/tmp/img/a.bin|0" {
+		t.Fatalf("the backend was asked %v", f.fileAsked)
+	}
+
+	// The page a client pages with: _meta.reeve.offset reaches the
+	// backend, and the last page names no next one and no url.
+	res, err = cs.ReadResource(ctx, &mcp.ReadResourceParams{
+		URI:  "reeve://home/logs/a.log",
+		Meta: mcp.Meta{"reeve": map[string]any{"offset": 4096}},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if c = res.Contents[0]; c.Text != "page two" {
+		t.Fatalf("the page at 4096 %+v", c)
+	}
+	if reeve = reeveMeta(t, res); reeve["offset"] != 4096.0 || reeve["size"] != 8192.0 || reeve["pageSha256"] != "sha256:cc" {
+		t.Fatalf("the page at 4096: _meta.reeve %v", reeve)
+	}
+	if _, has := reeve["url"]; has {
+		t.Fatalf("a page without a download carries a url: %v", reeve)
+	}
+	if f.fileAsked[len(f.fileAsked)-1] != "|home://logs/a.log|4096" {
+		t.Fatalf("the backend was asked %v", f.fileAsked)
+	}
+	res, err = cs.ReadResource(ctx, &mcp.ReadResourceParams{
+		URI:  "reeve://home/logs/a.log",
+		Meta: mcp.Meta{"reeve": map[string]any{"offset": 11}},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if reeve = reeveMeta(t, res); reeve["offset"] != 11.0 || reeve["pageSha256"] != "sha256:bb" {
+		t.Fatalf("the last page: _meta.reeve %v", reeve)
+	}
+	for _, key := range []string{"nextOffset", "url", "sha256"} {
+		if _, has := reeve[key]; has {
+			t.Fatalf("the last page carries %s: %v", key, reeve)
+		}
+	}
+
+	// The backend's refusal comes back with reeve's code and data.
+	_, err = cs.ReadResource(ctx, &mcp.ReadResourceParams{URI: "reeve://home/none.txt"})
+	if d := assertRefused(t, err, "path"); !strings.Contains(err.Error(), "no page") {
+		t.Fatalf("the backend's refusal: %+v %v", d, err)
+	}
+}
+
+// A file resource names one file by a clean path: a glob, a climb, a
+// path without its leading slash, a NUL and a backslash are each -32602
+// with the reason path, a target that is not a node name or id -32602
+// with the reason target, all refused before the backend; a uri no
+// template covers is the SDK's own not-found, -32602 too.
+func TestFileResourceRefusesABadURI(t *testing.T) {
+	f := newFakeFiles()
+	ctx := WithPrincipal(context.Background(), owner, true)
+	cs := connect(t, ctx, f)
+	for _, uri := range []string{
+		"reeve://home/logs/*.log", "reeve://home/logs/?.log", "reeve://home/logs/[ab].log", "reeve://home/%2A.log", "reeve://node/mac-studio/home/logs/*.log",
+		"reeve://home/../x", "reeve://home/a/../../x", "reeve://home/..%2Fx", "reeve://home/a/..", "reeve://file/../etc/passwd", "reeve://file/a/..", "reeve://node/mac-studio/file/../etc/passwd",
+		"reeve://home", "reeve://homex/a", "reeve://homes/a.log", "reeve://file", "reeve://filex/a.log", "reeve://node/mac-studio/home", "reeve://node/mac-studio/filex/a",
+		"reeve://home/a%00b", "reeve://home/a%5Cb",
+	} {
+		_, err := cs.ReadResource(ctx, &mcp.ReadResourceParams{URI: uri})
+		assertRefused(t, err, "path")
+	}
+	// The glob's own words, and the leading slash's.
+	_, err := cs.ReadResource(ctx, &mcp.ReadResourceParams{URI: "reeve://home/logs/*.log"})
+	if !strings.Contains(err.Error(), "a file resource names one file; pull expands a glob") {
+		t.Fatalf("a glob: %v", err)
+	}
+	_, err = cs.ReadResource(ctx, &mcp.ReadResourceParams{URI: "reeve://homex/a"})
+	if !strings.Contains(err.Error(), `"x/a" names no file`) {
+		t.Fatalf("a path without its slash: %v", err)
+	}
+	// A target with a slash, none, a space, and one too long.
+	for _, uri := range []string{
+		"reeve://node/a%2Fb/file/var/log/a.log", "reeve://node//home/x/y.txt",
+		"reeve://node/ma%20c-studio/file/x", "reeve://node/" + strings.Repeat("n", 129) + "/file/x",
+	} {
+		_, err = cs.ReadResource(ctx, &mcp.ReadResourceParams{URI: uri})
+		assertRefused(t, err, "target")
+	}
+	// A uri no template covers: the SDK's own not-found, -32602 without
+	// reeve's data, and the face's words are not in it.
+	for _, uri := range []string{"reeve://other/logs/a.log", "reeve://node/a/b/file/x", "reeve://node/mac-studio/other/x"} {
+		_, err = cs.ReadResource(ctx, &mcp.ReadResourceParams{URI: uri})
+		assertRPCError(t, err, wire.CodeInvalidParams)
+		if strings.Contains(err.Error(), "file resource") {
+			t.Fatalf("an uncovered uri answers with the face's words: %v", err)
+		}
+	}
+	if len(f.fileAsked) != 0 {
+		t.Fatalf("the backend was asked %v", f.fileAsked)
 	}
 }
