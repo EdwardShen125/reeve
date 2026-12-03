@@ -315,7 +315,7 @@ Day to day an MCP client calls the tools in [Tools](#tools); the CLI is the fall
 - **Place.** The orchestrator asks for a machine by a structured filter, `{all:[{field:"os",op:"eq",value:"windows"}]}`, and gets a target plus the reason it was chosen.
 - **exec.** Run a command on the target; structured result; policy-gated. Build, test, a GPU job. This is the everyday path.
 - **delegate.** Hand a goal to the agent already on the target, headless, under its own login and rules. Its event stream comes back normalized; its permission prompts come back to the human behind the orchestrator. Any vendor's agent, from any vendor's orchestrator.
-- **Files.** Push a repo with its uncommitted changes as a bundle, or a directory as content-addressed chunks; pull a job's artifacts back; or let the target fetch a large file itself. The manifest goes first: files, bytes and secret hits, then the bytes.
+- **Files.** Push a repo with its uncommitted changes as a bundle, or a directory as content-addressed chunks; pull a job's artifacts back, or any file on the node by its path (a snapshot, verified, resumable); or let the target fetch a large file itself. The manifest goes first: files, bytes and secret hits, then the bytes.
 - **Policy.** Enforced by the daemon on the target, not by prompts: allowed repos, commands, directories, durations, egress, then the question of whether a plan needs a human. [Security](#security) has the gates.
 - **Profiles.** Switch a machine's agent to another model or endpoint from the orchestrator: a named set of runtime overrides applied when the agent starts, verified by one live call, rolled back if it fails. The vendor's own config files are never edited; secrets are named, never kept in reeve's files.
 - **Doctor.** The card already knows what is missing; `doctor` says what to run, `setup` runs the vendor's official installer with approval and re-probes, `agent login` routes the vendor's device-code login back to wherever you are.
@@ -371,7 +371,7 @@ The public interface is MCP: sixteen tools, each with a declared schema and anno
 | `job_events` | a job's events by cursor; long-poll with `waitMs`; the full job once terminal |
 | `approve` | answer an approval with one of the options it offered |
 | `push` | send a local directory to a target (local proxy only) |
-| `pull` | fetch a job's artifacts to this machine (local proxy only) |
+| `pull` | fetch a job's artifacts, or files by their path, to this machine (local proxy only) |
 | `fetch` | have the target download a URL itself, hash-checked |
 | `doctor` | what is wrong on a machine, and the exact fix |
 | `setup` | install a vendor's agent on a target with approval; re-probes |
@@ -407,7 +407,7 @@ flowchart TD
 - **Approvals bind to a plan.** The stored plan is what runs; changed parameters re-ask.
 - **Manifest-first transfer.** Files, bytes and secret-pattern hits (`.env`, `id_*`, `.npmrc` excluded by default) are shown before anything moves.
 - **Cards follow the caller.** No pairing and no recognized network identity sees busy or unavailable, not toolchains; a paired caller sees the full signed card; profiles and endpoints only for the owner.
-- **No cloud relay; no vendor login tokens.** Delegated work runs under the target machine's own agent login. Provider API keys you hand to reeve live in the target's OS keychain and never appear in cards, events, logs or tool arguments.
+- **No cloud relay; no vendor login tokens.** `delegate` work runs under the target machine's own agent login. Provider API keys you hand to reeve live in the target's OS keychain and never appear in cards, events, logs or tool arguments.
 - **Vendor files stay untouched.** Model and endpoint changes are runtime overrides applied when the agent starts, verified by a live call, rolled back on failure.
 - **Paired callers sign every request.** RFC 9421 message signatures with a fresh nonce; a stolen token is useless without the node's key. On a network that carries identity, pairing is skipped.
 - **The audit log is hash-chained.** `reeve audit verify` fails on any edited, removed or reordered row, and the row is written before the job's end is.
@@ -455,7 +455,7 @@ What users may rely on, in every version:
 - An approval is bound to the exact plan shown. Changed parameters mean a new approval.
 - Results come back whole: the summary on the job, the process as events, bytes as checksummed artifacts.
 - Reeve never edits a vendor's configuration files; a model or endpoint switch is a verified runtime override.
-- Delegated work runs under the target machine's own agent identity. Reeve never holds vendor login tokens; provider API keys you give it live in the target's keychain.
+- `delegate` work runs under the target machine's own agent identity. Reeve never holds vendor login tokens; provider API keys you give it live in the target's keychain.
 - Any IP network that reaches the machine works. Identity comes from the network when it has one, otherwise from a one-time pairing whose token is delivered sealed to the caller's key. No cloud relay either way.
 - The public interface is MCP: sixteen tools with declared schemas and annotations, artifacts and a node's files as resources. The `reeve.*` RPC underneath is internal and may change between minor revisions.
 
