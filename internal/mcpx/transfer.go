@@ -6,6 +6,7 @@ import (
 	"errors"
 	"net/url"
 	"strings"
+	"time"
 
 	"github.com/EdwardShen125/reeve/internal/mcpface"
 	"github.com/EdwardShen125/reeve/internal/rpcclient"
@@ -44,10 +45,10 @@ func (b *Backend) transferTarget(ctx context.Context, target string) (*rpcclient
 // makes itself: the daemon's *wire.Error as it is, nothing answering as
 // daemon_unreachable naming the endpoint, anything else internal_error
 // with the cause in the log only.
-func (b *Backend) daemonError(c *rpcclient.Client, err error) error {
+func (b *Backend) daemonError(c *rpcclient.Client, err error) *wire.Error {
 	var we *wire.Error
 	if errors.As(err, &we) {
-		return err
+		return we
 	}
 	var de *rpcclient.DialError
 	if errors.As(err, &de) {
@@ -75,18 +76,82 @@ func (b *Backend) Push(ctx context.Context, _ wire.Principal, req mcpface.PushRe
 	return res, nil
 }
 
-// Pull is the pull tool: the artifacts of req.JobID the glob names,
-// written under req.Dest on this machine, each verified first.
+// Pull is the pull tool: the artifacts of req.JobID the glob names, or
+// the paths under req.Cwd on the target, written under req.Dest on this
+// machine, each verified first; or, with req.TxID alone, the state of a
+// pull asked for before. The download is the proxy's: it runs on its own
+// goroutine past the call that asked for it, and the call waits
+// req.WaitSec for the end (0: until the manifest is known) before it
+// answers done, failed, or downloading with the txId to ask again by.
 func (b *Backend) Pull(ctx context.Context, _ wire.Principal, req mcpface.PullRequest) (mcpface.PullResult, error) {
+	// An omitted waitSec is the default; an explicit 0 asks for the
+	// manifest only.
+	wait := time.Duration(mcpface.DefaultPullWaitSec) * time.Second
+	if req.WaitSec != nil {
+		wait = time.Duration(*req.WaitSec) * time.Second
+	}
+	if req.TxID != "" {
+		return b.pullState(ctx, req.TxID, wait)
+	}
 	c, err := b.transferTarget(ctx, req.Target)
 	if err != nil {
 		return mcpface.PullResult{}, err
 	}
-	res, err := transferclient.New(c).Pull(ctx, req.JobID, req.Glob, req.Dest)
-	if err != nil {
-		return mcpface.PullResult{}, b.daemonError(c, err)
+	tc := transferclient.New(c)
+	// The download outlives the call: the agent's call ending does not
+	// cut it, while the principal's values and the progress reporter
+	// stay on the context it reports on.
+	work := context.WithoutCancel(ctx)
+	e := b.pullsOf().start(c, work)
+	tc.Manifest = e.remember
+	tc.Progress = e.tick
+	src := transferclient.PullSource{JobID: req.JobID, Glob: req.Glob, Paths: req.Paths, Cwd: req.Cwd}
+	go func() {
+		res, err := tc.Pull(work, src, req.Dest)
+		e.end(res, err)
+	}()
+	if wait == 0 {
+		// The manifest is what the caller asked for: the answer comes
+		// once the target named the txId, or the pull ended, within ten
+		// seconds either way.
+		e.waitFor(ctx, pullKnownWait, true)
+		return b.pullResult(e), nil
 	}
-	return res, nil
+	e.waitFor(ctx, wait, false)
+	return b.pullResult(e), nil
+}
+
+// pullState answers the state of the pull txID names, after waiting up
+// to wait for its end. A txId this proxy does not hold is the caller's
+// slip, and the way out is to pull again: a partial download resumes.
+func (b *Backend) pullState(ctx context.Context, txID string, wait time.Duration) (mcpface.PullResult, error) {
+	e := b.pullsOf().get(txID)
+	if e == nil {
+		return mcpface.PullResult{}, wire.Errf(wire.CodeInvalidParams, "txId", "no pull %s on this proxy; pull again by job or paths: a partial download resumes", txID)
+	}
+	e.waitFor(ctx, wait, false)
+	return b.pullResult(e), nil
+}
+
+// pullResult is the pull's state as the tool answers it: done once every
+// file landed verified, failed with the error that ended it as the
+// daemon said it, downloading with the bytes so far while the pull goes
+// on. The bytes are the face's to count from the files.
+func (b *Backend) pullResult(e *pull) mcpface.PullResult {
+	txID, snapshot, files, err, ended := e.snapshot()
+	if files == nil {
+		files = []mcpface.PullFile{}
+	}
+	if !ended {
+		return mcpface.PullResult{Status: mcpface.PullDownloading, TxID: txID, Snapshot: snapshot, Files: files}
+	}
+	if err != nil {
+		return mcpface.PullResult{Status: mcpface.PullFailed, TxID: txID, Snapshot: snapshot, Files: files, Error: b.daemonError(e.client, err)}
+	}
+	for i := range files {
+		files[i].Downloaded = files[i].Size
+	}
+	return mcpface.PullResult{Status: mcpface.PullDone, TxID: txID, Snapshot: snapshot, Files: files}
 }
 
 // Fetch is the fetch tool (PROTOCOL section 7): the node itself

@@ -5,6 +5,7 @@ import (
 	"io"
 	"net/http"
 	"os"
+	"path/filepath"
 	"strings"
 	"testing"
 	"time"
@@ -31,7 +32,8 @@ func TestBodyDeadlineIsFlooredScaledAndCapped(t *testing.T) {
 
 // A body that outlives its allowance ends the pull with the timeout
 // reason, promptly, and as a transfer failure rather than an unreachable
-// daemon; nothing of it is left under dest.
+// daemon; with no byte received, nothing lands and no partial is left
+// under dest.
 func TestASlowDownloadEndsAsTimeout(t *testing.T) {
 	f := newFakeTarget(t)
 	body := strings.Repeat("x", 4096)
@@ -52,14 +54,14 @@ func TestASlowDownloadEndsAsTimeout(t *testing.T) {
 	c.BodyTimeout = func(int64) time.Duration { return 150 * time.Millisecond }
 	dest := t.TempDir()
 	start := time.Now()
-	_, err := c.Pull(context.Background(), "j-1", "**/*", dest)
+	_, err := c.Pull(context.Background(), transferclient.PullSource{JobID: "j-1", Glob: "**/*"}, dest)
 	if took := time.Since(start); took > time.Second {
 		t.Fatalf("a 150 ms allowance took %v", took)
 	}
 	if code, why := reason(err); code != wire.CodeTransferFailed || why != "timeout" {
 		t.Fatalf("a slow body ended as %d %s: %v", code, why, err)
 	}
-	entries, _ := os.ReadDir(dest)
+	entries, _ := os.ReadDir(filepath.Join(dest, "out"))
 	if len(entries) != 0 {
 		t.Fatalf("a timed-out pull left %v", entries)
 	}

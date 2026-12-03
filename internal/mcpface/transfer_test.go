@@ -4,7 +4,9 @@ import (
 	"context"
 	"encoding/json"
 	"slices"
+	"sync"
 	"testing"
+	"time"
 
 	"github.com/modelcontextprotocol/go-sdk/mcp"
 
@@ -29,7 +31,127 @@ func (f *fakeTransfer) Push(_ context.Context, p wire.Principal, r PushRequest) 
 func (f *fakeTransfer) Pull(_ context.Context, p wire.Principal, r PullRequest) (PullResult, error) {
 	f.seen(p)
 	f.pull = r
-	return PullResult{Files: []wire.ManifestFile{{Path: "out/a.txt", Size: 4, SHA256: "sha256:dd"}}}, nil
+	return PullResult{Status: "done", TxID: "t-1", Files: []PullFile{{Path: "out/a.txt", Size: 4, SHA256: "sha256:dd", Downloaded: 4}}}, nil
+}
+
+// progressTransfer reports progress from pull as a long tool does.
+type progressTransfer struct {
+	fakeTransfer
+}
+
+func (f *progressTransfer) Pull(ctx context.Context, _ wire.Principal, _ PullRequest) (PullResult, error) {
+	NotifyProgress(ctx, 1, 3, "out/a.txt")
+	NotifyProgress(ctx, 2, 3, "out/b.txt")
+	return PullResult{Status: "done", Files: []PullFile{}}, nil
+}
+
+// pull's input is checked in the face, since the schema's required list
+// cannot say "dest, or txId alone": a pull by txId takes nothing else, a
+// new pull takes dest and one of a job or paths, waitSec is bounded, and
+// the schema itself requires nothing.
+func TestPullInputChecks(t *testing.T) {
+	ctx := WithPrincipal(context.Background(), owner, true)
+	f := &fakeTransfer{}
+	cs := connect(t, ctx, f)
+	for _, bad := range []struct {
+		name, reason string
+		in           map[string]any
+	}{
+		{"txId with dest", "txId", map[string]any{"txId": "t-9", "dest": "/tmp/x"}},
+		{"txId with paths", "txId", map[string]any{"txId": "t-9", "paths": []any{"a.txt"}}},
+		{"no dest", "dest", map[string]any{"target": "mac-studio", "jobId": "j-1"}},
+		{"neither job nor paths", "paths", map[string]any{"target": "mac-studio", "dest": "/tmp/x"}},
+		{"both job and paths", "paths", map[string]any{"target": "mac-studio", "dest": "/tmp/x", "jobId": "j-1", "paths": []any{"a.txt"}}},
+		{"waitSec over 600", "waitSec", map[string]any{"target": "mac-studio", "dest": "/tmp/x", "jobId": "j-1", "waitSec": 601}},
+		{"waitSec under 0", "waitSec", map[string]any{"target": "mac-studio", "dest": "/tmp/x", "jobId": "j-1", "waitSec": -1}},
+	} {
+		res, err := cs.CallTool(ctx, &mcp.CallToolParams{Name: ToolPull, Arguments: bad.in})
+		if err != nil {
+			t.Fatalf("%s: %v", bad.name, err)
+		}
+		e := errorOf(t, structured(t, res))
+		if !res.IsError || e.Code != wire.CodeInvalidParams || e.Data.Reason != bad.reason {
+			t.Errorf("%s: isError %v, error %+v, want -32602 %s", bad.name, res.IsError, e, bad.reason)
+		}
+	}
+	if f.pull.Target != "" || f.pull.JobID != "" || f.pull.Dest != "" || f.pull.TxID != "" || len(f.pull.Paths) != 0 {
+		t.Fatalf("a refused pull reached the backend: %+v", f.pull)
+	}
+	res, _, _ := call(t, cs, ctx, ToolPull, map[string]any{"txId": "t-9", "waitSec": 5})
+	if res.IsError || f.pull.TxID != "t-9" || f.pull.WaitSec == nil || *f.pull.WaitSec != 5 || f.pull.Target != "" || len(f.pull.Paths) != 0 {
+		t.Fatalf("a pull by txId: isError %v, asked %+v", res.IsError, f.pull)
+	}
+	res, _, _ = call(t, cs, ctx, ToolPull, map[string]any{"target": "mac-studio", "dest": "/tmp/x", "paths": []any{"*.log", "b.txt"}, "cwd": "home://logs", "waitSec": 600})
+	if res.IsError || f.pull.Paths == nil || len(f.pull.Paths) != 2 || f.pull.Paths[0] != "*.log" || f.pull.Cwd != "home://logs" || f.pull.WaitSec == nil || *f.pull.WaitSec != 600 {
+		t.Fatalf("a pull by paths: isError %v, asked %+v", res.IsError, f.pull)
+	}
+	// An omitted waitSec is nil and a sent 0 is a zero: the backend tells
+	// the default from the manifest-only ask.
+	res, _, _ = call(t, cs, ctx, ToolPull, map[string]any{"target": "mac-studio", "dest": "/tmp/x", "jobId": "j-1", "waitSec": 0})
+	if res.IsError || f.pull.WaitSec == nil || *f.pull.WaitSec != 0 {
+		t.Fatalf("waitSec 0: isError %v, asked %+v", res.IsError, f.pull)
+	}
+	res, _, _ = call(t, cs, ctx, ToolPull, map[string]any{"target": "mac-studio", "dest": "/tmp/x", "jobId": "j-1"})
+	if res.IsError || f.pull.WaitSec != nil {
+		t.Fatalf("waitSec omitted: isError %v, asked %+v", res.IsError, f.pull)
+	}
+	// The schema requires nothing: a txId lookup carries only its txId.
+	raw, _ := json.Marshal(pullTool.InputSchema)
+	var schema map[string]any
+	if err := json.Unmarshal(raw, &schema); err != nil {
+		t.Fatal(err)
+	}
+	if req, _ := schema["required"].([]any); len(req) != 0 {
+		t.Fatalf("pull's schema requires %v", req)
+	}
+}
+
+// Progress a tool reports reaches the caller as progress notifications
+// under the token the call named, and nobody else: a call without a token
+// gets none.
+func TestPullReportsProgressToTheCaller(t *testing.T) {
+	ctx := WithPrincipal(context.Background(), owner, true)
+	var mu sync.Mutex
+	var got []mcp.ProgressNotificationParams
+	cs := connectOpts(t, ctx, &progressTransfer{}, &mcp.ClientOptions{
+		ProgressNotificationHandler: func(_ context.Context, r *mcp.ProgressNotificationClientRequest) {
+			mu.Lock()
+			defer mu.Unlock()
+			got = append(got, *r.Params)
+		},
+	})
+	withToken := func(token any) {
+		t.Helper()
+		params := &mcp.CallToolParams{Name: ToolPull, Arguments: map[string]any{"target": "mac-studio", "jobId": "j-1", "glob": "**", "dest": "/tmp/x"}}
+		if token != nil {
+			params.SetProgressToken(token)
+		}
+		res, err := cs.CallTool(ctx, params)
+		if err != nil || res.IsError {
+			t.Fatalf("pull: %v %+v", err, res)
+		}
+	}
+	withToken("tok-7")
+	deadline := time.Now().Add(5 * time.Second)
+	for {
+		mu.Lock()
+		n := len(got)
+		mu.Unlock()
+		if n >= 2 || time.Now().After(deadline) {
+			break
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	mu.Lock()
+	defer mu.Unlock()
+	if len(got) != 2 || got[0].Progress != 1 || got[0].Total != 3 || got[0].Message != "out/a.txt" || got[0].ProgressToken != "tok-7" || got[1].Progress != 2 || got[1].Message != "out/b.txt" {
+		t.Fatalf("progress %+v", got)
+	}
+	withToken(nil)
+	time.Sleep(50 * time.Millisecond)
+	if len(got) != 2 {
+		t.Fatalf("a call without a token got progress: %v", got[2:])
+	}
 }
 
 func (f *fakeTransfer) Fetch(_ context.Context, p wire.Principal, r FetchRequest) (ExecResult, error) {
@@ -58,7 +180,7 @@ func TestTransferToolsAreListedWithTheTablesAnnotations(t *testing.T) {
 	}
 	required := map[string][]string{
 		ToolPush:  {"target", "src"},
-		ToolPull:  {"target", "jobId", "glob", "dest"},
+		ToolPull:  {},
 		ToolFetch: {"target", "url", "dest", "sha256"},
 	}
 	for name, w := range want {
@@ -85,8 +207,10 @@ func TestTransferToolsAreListedWithTheTablesAnnotations(t *testing.T) {
 			t.Errorf("%s inputSchema %s", name, raw)
 		}
 		var req []string
-		for _, r := range schema["required"].([]any) {
-			req = append(req, r.(string))
+		if listed, ok := schema["required"].([]any); ok {
+			for _, r := range listed {
+				req = append(req, r.(string))
+			}
 		}
 		slices.Sort(req)
 		wantRequired := slices.Clone(required[name])
@@ -142,11 +266,14 @@ func TestPullAnswersFilesAndFetchAJob(t *testing.T) {
 	if res.IsError {
 		t.Fatalf("pull: %s", text)
 	}
-	var files []wire.ManifestFile
-	if err := json.Unmarshal(obj["files"], &files); err != nil || len(files) != 1 || files[0].Path != "out/a.txt" {
+	var files []PullFile
+	if err := json.Unmarshal(obj["files"], &files); err != nil || len(files) != 1 || files[0].Path != "out/a.txt" || files[0].Size != 4 || files[0].Downloaded != 4 || files[0].SHA256 != "sha256:dd" {
 		t.Fatalf("files %v", obj)
 	}
-	if f.pull != (PullRequest{Target: "mac-studio", JobID: "j-8f3", Glob: "**/*.txt", Dest: "home://inbox/j-8f3"}) {
+	if string(obj["status"]) != `"done"` || string(obj["txId"]) != `"t-1"` || string(obj["bytes"]) != `{"done":4,"total":4}` {
+		t.Fatalf("answer %v", obj)
+	}
+	if f.pull.Target != "mac-studio" || f.pull.JobID != "j-8f3" || f.pull.Glob != "**/*.txt" || f.pull.Dest != "home://inbox/j-8f3" || len(f.pull.Paths) != 0 || f.pull.Cwd != "" {
 		t.Fatalf("the backend was asked %+v", f.pull)
 	}
 	res, obj, text = call(t, cs, ctx, ToolFetch, map[string]any{"target": "mac-studio", "url": "https://example.com/x.tar", "dest": "home://inbox/x.tar", "sha256": "sha256:ee"})

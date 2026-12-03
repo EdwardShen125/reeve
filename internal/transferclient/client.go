@@ -13,7 +13,6 @@ import (
 	"os"
 	"path"
 	"path/filepath"
-	"runtime"
 	"strconv"
 	"strings"
 	"time"
@@ -33,6 +32,22 @@ type Client struct {
 	// BodyTimeout bounds one chunk upload or artifact download by the
 	// body's size; nil means BodyDeadline.
 	BodyTimeout func(size int64) time.Duration
+	// Progress, when set, is told a pull's bytes as they land
+	// (PullProgress); nil means nobody listens.
+	Progress func(PullProgress)
+	// Manifest, when set, is called once the target has answered the pull
+	// and the pre-flight passed, before the first byte is fetched: the
+	// txId, whether the target snapshotted, the files and their urls. A
+	// proxy answers a pull still downloading from it.
+	Manifest func(txID string, snapshot bool, files []wire.ManifestFile, urls []FileURL)
+}
+
+// PullProgress is one tick of a pull: the bytes of path landed so far
+// (a resumed partial's prefix counts) and the bytes it will have.
+type PullProgress struct {
+	Path  string
+	Done  int64
+	Total int64
 }
 
 // BodyDeadline is how long one chunk upload or artifact download may
@@ -354,127 +369,120 @@ type pullURL struct {
 
 type pullAnswer struct {
 	TxID     string            `json:"txId"`
+	Snapshot bool              `json:"snapshot"`
 	Manifest transfer.Manifest `json:"manifest"`
 	URLs     []pullURL         `json:"urls"`
 }
 
-// Pull fetches a job's artifacts by glob and writes them under dest,
-// which it creates (PROTOCOL section 8.3). Every manifest path is
-// checked and every target must be free before the first byte is
-// fetched; each download is streamed to a partial file beside its
-// target while it is hashed, and only one that is its size and its
-// sha256 is renamed into place.
-func (c *Client) Pull(ctx context.Context, jobID, glob, dest string) (mcpface.PullResult, error) {
+// PullSource names what a pull fetches: a job's artifacts by glob, or
+// the paths under cwd on the target (PROTOCOL section 8.3). JobID set
+// sends {jobId, glob}; otherwise Paths are sent with Cwd, which may be
+// empty for the target's home.
+type PullSource struct {
+	JobID string
+	Glob  string
+	Paths []string
+	Cwd   string
+}
+
+// FileURL is one manifest path with the signed path the daemon answered
+// for it.
+type FileURL struct {
+	Path string
+	URL  string
+}
+
+// PullResult is what a pull answered and wrote: the transfer, whether
+// the target snapshotted the files it serves, the files, and per file
+// its signed url.
+type PullResult struct {
+	TxID     string
+	Snapshot bool
+	Files    []wire.ManifestFile
+	// URLs carries, per manifest path, the signed path the daemon
+	// answered, for a caller that hands it to curl.
+	URLs []FileURL
+}
+
+// Pull fetches a job's artifacts by glob, or the paths under cwd, and
+// writes them under dest, which it creates (PROTOCOL section 8.3). The
+// source is one of a job or paths, checked before any RPC. Every
+// manifest path is checked and every target must be free before the
+// first byte is fetched; the Manifest hook, when set, hears the answer
+// then. Each download streams into a partial beside its target, resuming
+// one an earlier attempt left, and only one that is its size and its
+// sha256 is renamed into place; the Progress hook, when set, hears each
+// file's bytes as they land.
+func (c *Client) Pull(ctx context.Context, src PullSource, dest string) (PullResult, error) {
 	if !filepath.IsAbs(dest) {
-		return mcpface.PullResult{}, wire.Errf(wire.CodeInvalidParams, "dest", "%q is not an absolute path", dest)
+		return PullResult{}, wire.Errf(wire.CodeInvalidParams, "dest", "%q is not an absolute path", dest)
+	}
+	var params any
+	switch {
+	case src.JobID == "" && len(src.Paths) == 0:
+		return PullResult{}, wire.Errf(wire.CodeInvalidParams, "paths", "name a job or paths")
+	case src.JobID != "" && len(src.Paths) > 0:
+		return PullResult{}, wire.Errf(wire.CodeInvalidParams, "paths", "name a job or paths, not both")
+	case src.JobID != "":
+		params = struct {
+			JobID string `json:"jobId"`
+			Glob  string `json:"glob"`
+		}{src.JobID, src.Glob}
+	default:
+		params = struct {
+			Paths []string `json:"paths"`
+			Cwd   string   `json:"cwd,omitempty"`
+		}{src.Paths, src.Cwd}
 	}
 	var ans pullAnswer
-	if err := c.rpc.Call(ctx, "reeve.transfer.pull", struct {
-		JobID string `json:"jobId"`
-		Glob  string `json:"glob"`
-	}{jobID, glob}, &ans); err != nil {
-		return mcpface.PullResult{}, err
+	if err := c.rpc.Call(ctx, "reeve.transfer.pull", params, &ans); err != nil {
+		return PullResult{}, err
 	}
 	if err := os.MkdirAll(dest, 0o755); err != nil { //nolint:gosec // #nosec G301 -- the caller's own directory, created as any mkdir would.
-		return mcpface.PullResult{}, wire.Errf(wire.CodeTransferFailed, "dest", "%s: %v", dest, err)
+		return PullResult{}, wire.Errf(wire.CodeTransferFailed, "dest", "%s: %v", dest, err)
 	}
 	byPath := make(map[string]wire.ManifestFile, len(ans.Manifest.Files))
 	for _, f := range ans.Manifest.Files {
 		byPath[f.Path] = f
 	}
 	if len(ans.URLs) != len(ans.Manifest.Files) {
-		return mcpface.PullResult{}, transferErr("urls", "the target offers %d urls for %d files", len(ans.URLs), len(ans.Manifest.Files))
+		return PullResult{}, transferErr("urls", "the target offers %d urls for %d files", len(ans.URLs), len(ans.Manifest.Files))
 	}
 	targets := make([]string, len(ans.URLs))
 	for i, u := range ans.URLs {
 		if !validPath(u.Path) {
-			return mcpface.PullResult{}, transferErr("path", "manifest path %q is not a clean relative path", u.Path)
+			return PullResult{}, transferErr("path", "manifest path %q is not a clean relative path", u.Path)
 		}
 		if _, ok := byPath[u.Path]; !ok {
-			return mcpface.PullResult{}, transferErr("path", "%q has a url but is not a path of the manifest", u.Path)
+			return PullResult{}, transferErr("path", "%q has a url but is not a path of the manifest", u.Path)
 		}
 		target := filepath.Join(dest, filepath.FromSlash(u.Path))
 		if err := checkSymlinks(dest, target); err != nil {
-			return mcpface.PullResult{}, transferErr("symlink", "%s: %v", u.Path, err)
+			return PullResult{}, transferErr("symlink", "%s: %v", u.Path, err)
 		}
 		if _, err := os.Lstat(target); err == nil {
-			return mcpface.PullResult{}, transferErr("dest_exists", "%s exists under %s; pull into another directory", u.Path, dest)
+			return PullResult{}, transferErr("dest_exists", "%s exists under %s; pull into another directory", u.Path, dest)
 		} else if !errors.Is(err, fs.ErrNotExist) {
-			return mcpface.PullResult{}, transferErr("dest", "%s: %v", u.Path, err)
+			return PullResult{}, transferErr("dest", "%s: %v", u.Path, err)
 		}
 		targets[i] = target
 	}
+	res := PullResult{TxID: ans.TxID, Snapshot: ans.Snapshot, Files: ans.Manifest.Files, URLs: make([]FileURL, len(ans.URLs))}
+	if res.Files == nil {
+		res.Files = []wire.ManifestFile{}
+	}
+	for i, u := range ans.URLs {
+		res.URLs[i] = FileURL{Path: u.Path, URL: u.URL}
+	}
+	if c.Manifest != nil {
+		c.Manifest(res.TxID, res.Snapshot, res.Files, res.URLs)
+	}
 	for i, u := range ans.URLs {
 		if err := c.download(ctx, u, targets[i], byPath[u.Path]); err != nil {
-			return mcpface.PullResult{}, err
+			return PullResult{}, err
 		}
 	}
-	if ans.Manifest.Files == nil {
-		ans.Manifest.Files = []wire.ManifestFile{}
-	}
-	return mcpface.PullResult{Files: ans.Manifest.Files}, nil
-}
-
-// download fetches one artifact and verifies it before it lands.
-func (c *Client) download(ctx context.Context, u pullURL, target string, f wire.ManifestFile) error {
-	// The bound covers the headers and the whole body; a deadline is the
-	// timeout reason, never the target being unreachable.
-	ctx, cancel := c.bodyDeadline(ctx, f.Size+1)
-	defer cancel()
-	resp, err := c.rpc.Do(ctx, http.MethodGet, u.URL, nil, "", nil)
-	if err != nil {
-		if timedOut(err) {
-			return transferErr("timeout", "%s: the target did not answer in time", u.Path)
-		}
-		return err
-	}
-	if resp.StatusCode != http.StatusOK {
-		return errorAnswer(resp)
-	}
-	defer func() { _ = resp.Body.Close() }()
-	if err := os.MkdirAll(filepath.Dir(target), 0o755); err != nil { //nolint:gosec // #nosec G301 -- the directories of the manifest under the caller's dest.
-		return transferErr("dest", "%s: %v", target, err)
-	}
-	part := filepath.Join(filepath.Dir(target), "."+filepath.Base(target)+".part")
-	tmp, err := os.OpenFile(part, os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0o600) //nolint:gosec // #nosec G304 -- a partial beside the target under dest.
-	if err != nil {
-		return transferErr("dest_exists", "%s: %v", part, err)
-	}
-	defer func() { _ = os.Remove(part) }() // gone once renamed; a failure leaves nothing
-	h := sha256.New()
-	n, err := io.CopyN(io.MultiWriter(tmp, h), resp.Body, f.Size+1)
-	if cerr := tmp.Close(); err == nil && cerr != nil {
-		err = cerr
-	}
-	if err != nil && !errors.Is(err, io.EOF) {
-		if timedOut(err) {
-			return transferErr("timeout", "%s: the target stopped sending in time", u.Path)
-		}
-		return transferErr("pull_read", "%s: %v", u.Path, err)
-	}
-	if n != f.Size {
-		return transferErr("pull_size", "%s is %d bytes; the manifest says %d", u.Path, n, f.Size)
-	}
-	want, err := normalizeHash(f.SHA256)
-	if err != nil {
-		return transferErr("pull_hash", "%s: %v", u.Path, err)
-	}
-	if got := "sha256:" + hex.EncodeToString(h.Sum(nil)); got != want {
-		return transferErr("pull_hash", "%s does not match its sha256 (%s)", u.Path, want)
-	}
-	if runtime.GOOS != "windows" {
-		mode := fs.FileMode(f.Mode & 0o777)
-		if mode == 0 {
-			mode = 0o644
-		}
-		if err := os.Chmod(part, mode); err != nil {
-			return transferErr("dest", "%s: %v", u.Path, err)
-		}
-	}
-	if err := os.Rename(part, target); err != nil {
-		return transferErr("dest", "%s: %v", u.Path, err)
-	}
-	return nil
+	return res, nil
 }
 
 // validPath reports whether p is a clean slash-separated relative path:

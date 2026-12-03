@@ -128,6 +128,10 @@ type Backend struct {
 	mu    sync.Mutex
 	nodes map[string]*rpcclient.Client
 
+	// pulls is the registry of the pulls this proxy runs, by txId, so a
+	// pull answered downloading is asked its state again.
+	pulls *pulls
+
 	once    sync.Once
 	self    wire.Card
 	selfErr error
@@ -142,7 +146,7 @@ func New(c *rpcclient.Client, home string, log *slog.Logger) *Backend {
 	if log == nil {
 		log = slog.New(slog.DiscardHandler)
 	}
-	b := &Backend{client: c, home: home, log: log}
+	b := &Backend{client: c, home: home, log: log, pulls: newPulls()}
 	b.remote = &PairingRemote{Home: home, Fleet: b.fleet, Key: func() (ed25519.PrivateKey, error) {
 		return identity.EnsureNodeKey(home)
 	}}

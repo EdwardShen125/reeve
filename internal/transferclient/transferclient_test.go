@@ -420,8 +420,9 @@ func TestPushRefusesWhatItCannotSend(t *testing.T) {
 }
 
 // A pull writes a job's artifacts under dest byte for byte with their
-// modes, and lists them; an existing target or a relative dest is
-// refused before anything is written.
+// modes, and lists them with the transfer's id and urls (an ended job's
+// pull is read in place, not snapshotted); an existing target or a
+// relative dest is refused before anything is written.
 func TestPullWritesTheArtifacts(t *testing.T) {
 	x := newTarget(t)
 	// A job's artifacts live under the data root's artifacts/JOB, where
@@ -429,12 +430,13 @@ func TestPullWritesTheArtifacts(t *testing.T) {
 	writeFile(t, filepath.Join(x.home, "artifacts", "j-1", "out", "a.txt"), "alpha", 0o644)
 	writeFile(t, filepath.Join(x.home, "artifacts", "j-1", "out", "deep", "b.bin"), "beta", 0o755)
 	writeFile(t, filepath.Join(x.home, "artifacts", "j-1", "out", "c.log"), "gamma", 0o644)
-	if err := x.store.PutJob(wire.Job{JobID: "j-1", Op: "exec", State: "succeeded", Principal: "local"}); err != nil {
+	// An ended job: its artifacts are read in place, not snapshotted.
+	if err := x.store.PutJob(wire.Job{JobID: "j-1", Op: "exec", State: wire.JobCompleted, Principal: "local"}); err != nil {
 		t.Fatal(err)
 	}
 
 	dest := filepath.Join(t.TempDir(), "pulled")
-	res, err := x.client().Pull(context.Background(), "j-1", "**/*", dest)
+	res, err := x.client().Pull(context.Background(), transferclient.PullSource{JobID: "j-1", Glob: "**/*"}, dest)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -447,6 +449,14 @@ func TestPullWritesTheArtifacts(t *testing.T) {
 	}
 	if strings.Join(names, ",") != "out/a.txt,out/c.log,out/deep/b.bin" {
 		t.Fatalf("files %v", names)
+	}
+	if res.TxID == "" || res.Snapshot || len(res.URLs) != len(res.Files) {
+		t.Fatalf("pull: %+v", res)
+	}
+	for i, u := range res.URLs {
+		if u.Path != res.Files[i].Path || !strings.HasPrefix(u.URL, "/v1/transfer/"+res.TxID+"/file?path=") {
+			t.Errorf("url %+v", u)
+		}
 	}
 	for p, want := range map[string]string{"out/a.txt": "alpha", "out/c.log": "gamma", "out/deep/b.bin": "beta"} {
 		got, err := os.ReadFile(filepath.Join(dest, filepath.FromSlash(p)))
@@ -467,19 +477,19 @@ func TestPullWritesTheArtifacts(t *testing.T) {
 	writeFile(t, filepath.Join(dest, "out", "c.log"), "old", 0o644)
 	other := filepath.Join(t.TempDir(), "other")
 	writeFile(t, filepath.Join(other, "out", "a.txt"), "there", 0o644)
-	_, err = x.client().Pull(context.Background(), "j-1", "**/*", other)
+	_, err = x.client().Pull(context.Background(), transferclient.PullSource{JobID: "j-1", Glob: "**/*"}, other)
 	if code, r := reason(err); code != wire.CodeTransferFailed || r != "dest_exists" || !strings.Contains(err.Error(), "out/a.txt") {
 		t.Fatalf("an existing target: %v", err)
 	}
 	if _, err := os.Stat(filepath.Join(other, "out", "c.log")); !errors.Is(err, os.ErrNotExist) {
 		t.Fatalf("a download happened before the refusal: %v", err)
 	}
-	_, err = x.client().Pull(context.Background(), "j-1", "**/*", "relative/dest")
+	_, err = x.client().Pull(context.Background(), transferclient.PullSource{JobID: "j-1", Glob: "**/*"}, "relative/dest")
 	if code, r := reason(err); code != wire.CodeInvalidParams || r != "dest" {
 		t.Fatalf("a relative dest: %v", err)
 	}
 	// The daemon's own refusal (no such job) passes through.
-	_, err = x.client().Pull(context.Background(), "j-404", "**/*", other)
+	_, err = x.client().Pull(context.Background(), transferclient.PullSource{JobID: "j-404", Glob: "**/*"}, other)
 	if code, _ := reason(err); code != wire.CodeInvalidParams {
 		t.Fatalf("an unknown job: %v", err)
 	}
@@ -573,7 +583,7 @@ func TestPullRefusesABadPath(t *testing.T) {
 			return pullAnswer(files, urls), nil
 		}
 		dest := filepath.Join(t.TempDir(), "dest")
-		_, err := f.client(t).Pull(context.Background(), "j-1", "**/*", dest)
+		_, err := f.client(t).Pull(context.Background(), transferclient.PullSource{JobID: "j-1", Glob: "**/*"}, dest)
 		if code, r := reason(err); code != wire.CodeTransferFailed || r != "path" {
 			t.Errorf("%q: %v", p, err)
 		}
@@ -603,7 +613,7 @@ func TestPullRefusesATamperedDownload(t *testing.T) {
 	f.answer = func(string, map[string]any) (any, *wire.Error) { return pullAnswer(files, urls), nil }
 	f.get = func(w http.ResponseWriter, r *http.Request) { _, _ = w.Write(tampered) }
 	dest := filepath.Join(t.TempDir(), "dest")
-	_, err := f.client(t).Pull(context.Background(), "j-1", "**/*", dest)
+	_, err := f.client(t).Pull(context.Background(), transferclient.PullSource{JobID: "j-1", Glob: "**/*"}, dest)
 	if code, r := reason(err); code != wire.CodeTransferFailed || r != "pull_hash" || !strings.Contains(err.Error(), "out/a.txt") {
 		t.Fatalf("a tampered download: %v", err)
 	}
@@ -620,7 +630,7 @@ func TestPullRefusesATamperedDownload(t *testing.T) {
 	long := []byte("far too many bytes here")
 	f.get = func(w http.ResponseWriter, _ *http.Request) { _, _ = w.Write(long) }
 	dest = filepath.Join(t.TempDir(), "dest")
-	_, err = f.client(t).Pull(context.Background(), "j-1", "**/*", dest)
+	_, err = f.client(t).Pull(context.Background(), transferclient.PullSource{JobID: "j-1", Glob: "**/*"}, dest)
 	if code, r := reason(err); code != wire.CodeTransferFailed || r != "pull_size" {
 		t.Fatalf("an oversized download: %v", err)
 	}
@@ -634,7 +644,7 @@ func TestPullRefusesATamperedDownload(t *testing.T) {
 		_ = json.NewEncoder(w).Encode(wire.Response{Error: wire.NewError(wire.CodePolicyDenied, "url_expired", "the url expired")})
 	}
 	dest = filepath.Join(t.TempDir(), "dest")
-	_, err = f.client(t).Pull(context.Background(), "j-1", "**/*", dest)
+	_, err = f.client(t).Pull(context.Background(), transferclient.PullSource{JobID: "j-1", Glob: "**/*"}, dest)
 	if code, r := reason(err); code != wire.CodePolicyDenied || r != "url_expired" {
 		t.Fatalf("a refused download: %v", err)
 	}

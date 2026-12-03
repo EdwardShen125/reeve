@@ -68,6 +68,13 @@ func (f *fakeBackend) Approve(_ context.Context, p wire.Principal, _, _ string, 
 // connection's context, which ctx carries.
 func connect(t *testing.T, ctx context.Context, b Backend) *mcp.ClientSession {
 	t.Helper()
+	return connectOpts(t, ctx, b, nil)
+}
+
+// connectOpts is connect with the client's options, for a test that
+// receives what the face sends outside the call, progress included.
+func connectOpts(t *testing.T, ctx context.Context, b Backend, clientOpts *mcp.ClientOptions) *mcp.ClientSession {
+	t.Helper()
 	server := New(b, "0.0.0-test")
 	ct, st := mcp.NewInMemoryTransports()
 	ss, err := server.Connect(ctx, st, nil)
@@ -75,7 +82,7 @@ func connect(t *testing.T, ctx context.Context, b Backend) *mcp.ClientSession {
 		t.Fatal(err)
 	}
 	t.Cleanup(func() { _ = ss.Wait() })
-	client := mcp.NewClient(&mcp.Implementation{Name: "test"}, nil)
+	client := mcp.NewClient(&mcp.Implementation{Name: "test"}, clientOpts)
 	cs, err := client.Connect(ctx, ct, nil)
 	if err != nil {
 		t.Fatal(err)

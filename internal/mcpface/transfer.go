@@ -50,19 +50,66 @@ type PushResult struct {
 	Bytes        int64               `json:"bytes,omitempty"`
 }
 
-// PullRequest is the pull tool's input: a job's artifacts by glob, written
-// under dest on the caller's side.
+// PullRequest is the pull tool's input: a job's artifacts by glob, or the
+// paths under cwd on the target, written under dest on the caller's side
+// (PROTOCOL section 8.3); or, with txId alone, the state of a pull
+// already asked for. WaitSec bounds how long the call waits for the last
+// byte before it answers downloading: DefaultPullWaitSec when omitted, 0
+// to answer as soon as the manifest is known, at most MaxPullWaitSec. A
+// pointer, so an omitted one is told from a zero.
 type PullRequest struct {
-	Target string `json:"target"`
-	JobID  string `json:"jobId"`
-	Glob   string `json:"glob"`
-	Dest   string `json:"dest"`
+	Target  string   `json:"target,omitempty"`
+	JobID   string   `json:"jobId,omitempty"`
+	Glob    string   `json:"glob,omitempty"`
+	Paths   []string `json:"paths,omitempty"`
+	Cwd     string   `json:"cwd,omitempty"`
+	Dest    string   `json:"dest,omitempty"`
+	TxID    string   `json:"txId,omitempty"`
+	WaitSec *int     `json:"waitSec,omitempty"`
 }
 
-// PullResult is what pull wrote, each file verified against its sha256.
-type PullResult struct {
-	Files []wire.ManifestFile `json:"files"`
+// PullFile is one file of a pull: its manifest entry, how much of it has
+// landed under dest, and the signed path the target answered for it.
+type PullFile struct {
+	Path       string `json:"path"`
+	Size       int64  `json:"size"`
+	SHA256     string `json:"sha256"`
+	Mode       int    `json:"mode,omitempty"`
+	Downloaded int64  `json:"downloaded"`
+	URL        string `json:"url,omitempty"`
 }
+
+// PullBytes is what a pull has landed and what it will have.
+type PullBytes struct {
+	Done  int64 `json:"done"`
+	Total int64 `json:"total"`
+}
+
+// PullResult is the pull's state: done once every file landed verified,
+// downloading while the bytes still come (the pull goes on in the proxy;
+// ask again with txId), failed with the error that ended it.
+type PullResult struct {
+	Status   string      `json:"status"`
+	TxID     string      `json:"txId"`
+	Snapshot bool        `json:"snapshot,omitempty"`
+	Files    []PullFile  `json:"files"`
+	Bytes    PullBytes   `json:"bytes"`
+	Error    *wire.Error `json:"error,omitempty"`
+}
+
+// The pull's states.
+const (
+	PullDone        = "done"
+	PullDownloading = "downloading"
+	PullFailed      = "failed"
+)
+
+// DefaultPullWaitSec is how long a pull call waits for the last byte
+// when waitSec is unset; MaxPullWaitSec is the most it may ask.
+const (
+	DefaultPullWaitSec = 60
+	MaxPullWaitSec     = 600
+)
 
 // FetchRequest is the fetch tool's input: the target downloads url to
 // dest, verifies sha256 before the job starts, and answers the Job.
@@ -88,14 +135,18 @@ var pushTool = &mcp.Tool{
 
 var pullTool = &mcp.Tool{
 	Name:        ToolPull,
-	Description: "Fetch a job's artifacts from a node (PROTOCOL section 8.3) by glob over the artifact paths, each verified against its sha256 before it is written under dest. Answers {files:[{path, size, sha256}]}.",
+	Description: "Fetch files from a node (PROTOCOL section 8.3): a job's artifacts by glob over their paths, or the paths under cwd on the node (a glob names many; a pull by paths is snapshotted on the node), each verified against its sha256 before it is written under dest, resuming a download cut before. Answers {status: done, files} when every file landed within waitSec, else {status: downloading, txId, files, bytes} while the pull goes on in the proxy: ask again with txId. Progress arrives as progress notifications.",
 	Annotations: &mcp.ToolAnnotations{ReadOnlyHint: false, DestructiveHint: boolPtr(false), IdempotentHint: false, OpenWorldHint: boolPtr(false)},
 	InputSchema: schema(map[string]any{
-		"target": stringProperty("node name or node id"),
-		"jobId":  stringProperty("the job whose artifacts to fetch"),
-		"glob":   stringProperty("which artifacts, over their paths under the job (\"**/*\" for all)"),
-		"dest":   stringProperty("the local directory to write them under, an absolute path"),
-	}, "target", "jobId", "glob", "dest"),
+		"target":  stringProperty("node name or node id"),
+		"jobId":   stringProperty("the job whose artifacts to fetch, over their paths under the job"),
+		"glob":    stringProperty("which of the job's artifacts, over their paths under the job (\"**/*\" for all)"),
+		"paths":   arrayProperty("files under cwd on the node, each a relative path or a glob (* ? [; ** for every depth), or an absolute path", "string"),
+		"cwd":     stringProperty("home://... or an absolute path on the node; the node's home when empty"),
+		"dest":    stringProperty("the local directory to write them under, an absolute path"),
+		"txId":    stringProperty("the txId of a pull that answered downloading: asks its state, waits waitSec more"),
+		"waitSec": integerProperty("how long to wait for the last byte before the answer says downloading (0 to 600; 60 when omitted; 0 answers once the manifest is known)"),
+	}),
 }
 
 var fetchTool = &mcp.Tool{
@@ -126,7 +177,24 @@ func (f *face) push(ctx context.Context, _ *mcp.CallToolRequest, in PushRequest)
 	return object(res)
 }
 
-func (f *face) pull(ctx context.Context, _ *mcp.CallToolRequest, in PullRequest) (*mcp.CallToolResult, any, error) {
+func (f *face) pull(ctx context.Context, req *mcp.CallToolRequest, in PullRequest) (*mcp.CallToolResult, any, error) {
+	// The schema requires nothing, since a pull by txId carries only its
+	// txId: the shape is checked here, before the backend.
+	switch {
+	case in.TxID != "":
+		if in.JobID != "" || len(in.Paths) > 0 || in.Dest != "" {
+			return failure(wire.NewError(wire.CodeInvalidParams, "txId", "a pull by txId takes no job, paths or dest"))
+		}
+	case in.Dest == "":
+		return failure(wire.NewError(wire.CodeInvalidParams, "dest", "name the directory to write under"))
+	case in.JobID == "" && len(in.Paths) == 0:
+		return failure(wire.NewError(wire.CodeInvalidParams, "paths", "name a job or paths"))
+	case in.JobID != "" && len(in.Paths) > 0:
+		return failure(wire.NewError(wire.CodeInvalidParams, "paths", "name a job or paths, not both"))
+	}
+	if in.WaitSec != nil && (*in.WaitSec < 0 || *in.WaitSec > MaxPullWaitSec) {
+		return failure(wire.Errf(wire.CodeInvalidParams, "waitSec", "waitSec %d is not between 0 and %d", *in.WaitSec, MaxPullWaitSec))
+	}
 	p, err := caller(ctx)
 	if err != nil {
 		return failure(err)
@@ -135,12 +203,19 @@ func (f *face) pull(ctx context.Context, _ *mcp.CallToolRequest, in PullRequest)
 	if !ok {
 		return notOnThisFace(ToolPull)
 	}
+	ctx = withProgress(ctx, progressNotifier(req))
 	res, err := tb.Pull(ctx, p, in)
 	if err != nil {
 		return failure(err)
 	}
 	if res.Files == nil {
-		res.Files = []wire.ManifestFile{}
+		res.Files = []PullFile{}
+	}
+	// The bytes are the files', so the two never disagree.
+	res.Bytes = PullBytes{}
+	for _, file := range res.Files {
+		res.Bytes.Done += file.Downloaded
+		res.Bytes.Total += file.Size
 	}
 	return object(res)
 }
