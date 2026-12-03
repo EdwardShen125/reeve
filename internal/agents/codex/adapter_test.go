@@ -587,11 +587,13 @@ func TestCancelKillsTheStub(t *testing.T) {
 	}
 }
 
-// The ceiling ends a run that never completes.
+// The ceiling ends a run that never completes. The ceiling leaves room
+// for the stub's start under a loaded machine: what is tested is the
+// hang, not the spawn.
 func TestTimeoutEndsTheRun(t *testing.T) {
 	stubbed(t, "hang.jsonl")
 	s := session(t)
-	s.Timeout = 300 * time.Millisecond
+	s.Timeout = 3 * time.Second
 	if _, err := start(t, s, &recordedSink{}).Wait(); !errors.Is(err, context.DeadlineExceeded) {
 		t.Fatalf("Wait: %v, want the deadline", err)
 	}
