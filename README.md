@@ -10,7 +10,7 @@ One Go binary per machine. It tells an orchestrating agent what the machine **is
 
 [![CI](https://github.com/EdwardShen125/reeve/actions/workflows/ci.yml/badge.svg)](https://github.com/EdwardShen125/reeve/actions/workflows/ci.yml) [![Release](https://img.shields.io/github/v/release/EdwardShen125/reeve)](https://github.com/EdwardShen125/reeve/releases) MIT · one Go binary, no cgo · macOS, Linux, Windows
 
-**16** MCP tools, all shipped · **873** tests, run on **3** OSes in CI · **1** Go binary, no cgo · installs in one line, upgrades itself from a signed release
+**16** MCP tools, all shipped · **904** tests, run on **3** OSes in CI · **1** Go binary, no cgo · installs in one line, upgrades itself from a signed release
 
 Quick links: [The problem](#the-problem) · [Who&nbsp;it&nbsp;is&nbsp;for](#who-it-is-for) · [Install](#install) · [Two&nbsp;machines&nbsp;in&nbsp;five&nbsp;commands](#two-machines-in-five-commands) · [Verbs](#verbs) · [Tools](#tools) · [Security](#security) · [Why&nbsp;not&nbsp;X](#why-not-x) · [Contracts](#contracts) · [Roadmap](#roadmap)  
 Docs: [CONTRIBUTING.md](CONTRIBUTING.md) · [DESIGN.md](DESIGN.md) · [PROTOCOL.md](PROTOCOL.md) · [ARCHITECTURE.md](ARCHITECTURE.md) · [THREAT_MODEL.md](THREAT_MODEL.md) · [Publishing&nbsp;a&nbsp;release](#publishing-a-release)
@@ -381,7 +381,7 @@ The public interface is MCP: sixteen tools, each with a declared schema and anno
 | `upgrade` | upgrade reeve on a target to a signed release; the swap undone on a failed self-check |
 | `upgrade_rollback` | put the previous binary back on a target and restart as it |
 
-Secrets are set from the CLI alone, never through a tool: tool arguments end up in transcripts. Artifacts are also MCP resources, so a client with no local disk can read them. Underneath, reeve is JSON-RPC 2.0 over HTTP with A2A's task vocabulary and ACP's permission shape; that layer is internal and may change.
+Secrets are set from the CLI alone, never through a tool: tool arguments end up in transcripts. Artifacts are also MCP resources, and so is any one file on a node by its path, so a client with no local disk can read them a page at a time. Underneath, reeve is JSON-RPC 2.0 over HTTP with A2A's task vocabulary and ACP's permission shape; that layer is internal and may change.
 
 ## Security
 
@@ -457,7 +457,7 @@ What users may rely on, in every version:
 - Reeve never edits a vendor's configuration files; a model or endpoint switch is a verified runtime override.
 - Delegated work runs under the target machine's own agent identity. Reeve never holds vendor login tokens; provider API keys you give it live in the target's keychain.
 - Any IP network that reaches the machine works. Identity comes from the network when it has one, otherwise from a one-time pairing whose token is delivered sealed to the caller's key. No cloud relay either way.
-- The public interface is MCP: sixteen tools with declared schemas and annotations, artifacts as resources. The `reeve.*` RPC underneath is internal and may change between minor revisions.
+- The public interface is MCP: sixteen tools with declared schemas and annotations, artifacts and a node's files as resources. The `reeve.*` RPC underneath is internal and may change between minor revisions.
 
 ## Roadmap
 

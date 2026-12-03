@@ -12,7 +12,7 @@ Reeve 是一个 MCP server：让 Claude Code、Codex 或任何 MCP client 在你
 
 [![CI](https://github.com/EdwardShen125/reeve/actions/workflows/ci.yml/badge.svg)](https://github.com/EdwardShen125/reeve/actions/workflows/ci.yml) [![Release](https://img.shields.io/github/v/release/EdwardShen125/reeve)](https://github.com/EdwardShen125/reeve/releases) MIT · 单个 Go 二进制，无 cgo · macOS、Linux、Windows
 
-**16** 个 MCP 工具，全部已发布 · **873** 个测试，CI 跑在 **3** 种 OS 上 · **1** 个 Go 二进制，无 cgo · 一行安装，从签名 release 自升级
+**16** 个 MCP 工具，全部已发布 · **904** 个测试，CI 跑在 **3** 种 OS 上 · **1** 个 Go 二进制，无 cgo · 一行安装，从签名 release 自升级
 
 快速导航：[问题所在](#问题所在) · [适合谁](#适合谁) · [安装](#安装) · [五条命令连起两台机器](#五条命令连起两台机器) · [命令](#命令) · [工具](#工具) · [安全](#安全) · [为什么不是&nbsp;X](#为什么不是-x) · [契约](#契约) · [路线图](#路线图)  
 文档：[CONTRIBUTING.md](CONTRIBUTING.md) · [DESIGN.md](DESIGN.md) · [PROTOCOL.md](PROTOCOL.md) · [ARCHITECTURE.md](ARCHITECTURE.md) · [THREAT_MODEL.md](THREAT_MODEL.md) · [发布一个版本](#发布一个版本)
@@ -383,7 +383,7 @@ sequenceDiagram
 | `upgrade` | 把目标机上的 reeve 升到签名的 release；自检失败则撤销替换 |
 | `upgrade_rollback` | 把目标机上的前一个二进制放回去并以它重启 |
 
-秘密只能从 CLI 设置，从不经过工具：工具参数会进对话记录。产物也是 MCP resources，没有本地磁盘的 client 也能读它们。底层是 JSON-RPC 2.0 over HTTP，用 A2A 的任务词汇和 ACP 的权限形态；这一层是内部的，可能变。
+秘密只能从 CLI 设置，从不经过工具：工具参数会进对话记录。产物也是 MCP resources，节点上任一按路径指定的文件也是，没有本地磁盘的 client 也能一页一页地读它们。底层是 JSON-RPC 2.0 over HTTP，用 A2A 的任务词汇和 ACP 的权限形态；这一层是内部的，可能变。
 
 ## 安全
 
@@ -459,7 +459,7 @@ minisign -Vm manifest.json -P <the key line>
 - Reeve 从不编辑厂商的配置文件；模型或端点的切换是经验证的运行时覆盖。
 - `delegate` 的工作在目标机自己的 agent 身份下运行。Reeve 从不持有厂商登录 token；你给它的提供商 API key 住在目标机的钥匙串。
 - 任何能连到机器的 IP 网络都行。网络有身份就用网络的，否则用一次性配对、token 密封给调用方的密钥。两种情况下都没有云中继。
-- 公开接口是 MCP：十六个带声明 schema 和注解的工具，产物作为 resources。底下的 `reeve.*` RPC 是内部的，次版本之间可能变。
+- 公开接口是 MCP：十六个带声明 schema 和注解的工具，产物和节点上的文件作为 resources。底下的 `reeve.*` RPC 是内部的，次版本之间可能变。
 
 ## 路线图
 
