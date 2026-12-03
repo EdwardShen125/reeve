@@ -481,7 +481,10 @@ func (s *Server) transferPull(principal wire.Principal, jobID, glob string, path
 		return nil, wire.Errf(wire.CodeInvalidParams, "paths", "paths is required")
 	}
 	if cwd == "" {
-		cwd = "home://"
+		var e *wire.Error
+		if cwd, e = pullRootFor(paths); e != nil {
+			return nil, e
+		}
 	}
 	root, err := exec.ResolveDir(cwd)
 	if err != nil {
@@ -512,34 +515,49 @@ func (s *Server) transferPull(principal wire.Principal, jobID, glob string, path
 		}
 		paths = expanded
 	}
-	// One file once, in lexical order, whatever the ways it was named.
-	files := map[string]string{}
+	// One file once, in lexical order, whatever the ways it was named: the
+	// real file and the first path that named it.
+	files := map[string][2]string{}
 	for _, p := range paths {
 		real, rel, perr := resolveUnder(root, p)
 		if perr != nil {
 			s.auditTransfer(principal, "pull", "refused", perr.Message, perr.Data.Rule)
 			return nil, perr
 		}
-		files[filepath.ToSlash(rel)] = real
+		if _, seen := files[filepath.ToSlash(rel)]; !seen {
+			files[filepath.ToSlash(rel)] = [2]string{real, p}
+		}
 	}
 	rels := make([]string, 0, len(files))
 	for rel := range files {
 		rels = append(rels, rel)
 	}
 	slices.Sort(rels)
-	// spell each file the way the policy does: home://<rel> under the home.
+	// Spell each file the way the policy does: home://<rel> under the home.
+	// A link names a file by another path than it was asked for; the
+	// refusal says both, so the audit shows what the caller sent.
 	policyPaths := make([]string, 0, len(rels))
+	asked := []string{}
 	for _, rel := range rels {
-		spelled, err := policyCwd(files[rel])
+		spelled, err := policyCwd(files[rel][0])
 		if err != nil {
 			return nil, s.internal(err)
 		}
 		policyPaths = append(policyPaths, spelled)
+		if a := files[rel][1]; a != spelled {
+			asked = append(asked, a)
+		}
 	}
 	plan := wire.Plan{Op: wire.OpTransferPull, Transfer: &wire.TransferPlan{Direction: wire.OpTransferPull, Paths: policyPaths}}
 	if d := s.opt.Policy.Evaluate(principal, plan); !d.Allowed {
-		s.auditTransfer(principal, "pull", "refused", d.Detail, d.Rule)
-		return nil, toWireError(d.Err(""))
+		detail := d.Detail
+		if len(asked) > 0 {
+			detail = fmt.Sprintf("%s; asked for as %s", detail, quoted(asked))
+		}
+		s.auditTransfer(principal, "pull", "refused", detail, d.Rule)
+		e := toWireError(d.Err(""))
+		e.Data.Detail = detail
+		return nil, e
 	}
 	var rec *transfer.Record
 	var e *wire.Error
@@ -563,6 +581,42 @@ func (s *Server) transferPull(principal wire.Principal, jobID, glob string, path
 		urls = append(urls, map[string]any{"path": f.Path, "size": f.Size, "sha256": f.SHA256, "url": u})
 	}
 	return map[string]any{"txId": rec.TransferID, "state": rec.State, "snapshot": rec.Snapshot, "manifest": rec.Manifest, "expiresAt": rec.ExpiresAt, "downloadBase": base + "/", "urls": urls}, nil
+}
+
+// pullRootFor is the cwd a pull by paths takes when none was named: the
+// home, or the shallowest directory of the paths when every one is
+// absolute, so that paths: ["/var/log/app.log"] needs no cwd. One pull
+// reads under one root, so each path must lie under that directory, and a
+// relative path beside an absolute one needs the cwd said.
+func pullRootFor(paths []string) (string, *wire.Error) {
+	abs, rel := make([]string, 0, len(paths)), []string{}
+	for _, p := range paths {
+		p = strings.ReplaceAll(p, "\\", "/")
+		if filepath.IsAbs(p) {
+			abs = append(abs, p)
+		} else {
+			rel = append(rel, p)
+		}
+	}
+	if len(abs) == 0 {
+		return "home://", nil
+	}
+	if len(rel) > 0 {
+		return "", wire.Errf(wire.CodeInvalidParams, "cwd", "a relative path needs a cwd beside an absolute one: %s", quoted(rel))
+	}
+	root := ""
+	for _, p := range abs {
+		d := filepath.ToSlash(filepath.Dir(p))
+		if root == "" || strings.Count(d, "/") < strings.Count(root, "/") {
+			root = d
+		}
+	}
+	for _, p := range abs {
+		if escapesPath(filepath.FromSlash(root), filepath.FromSlash(p)) {
+			return "", wire.Errf(wire.CodeInvalidParams, "cwd", "%s is not under %s: pull the files of one directory at a time, or name the cwd", p, root)
+		}
+	}
+	return root, nil
 }
 
 // expandGlob lists the files under root that the glob names, each as its
@@ -669,10 +723,11 @@ func resolveUnder(root, p string) (real, rel string, e *wire.Error) {
 	if p == "" || strings.ContainsAny(p, "\x00") {
 		return "", "", wire.Errf(wire.CodeInvalidParams, "path", "path %q is empty or has a NUL", p)
 	}
+	// The detail is the path and how it left the roots: the audit row and
+	// the client's answer both read it, and the rule's name is already
+	// in data.rule.
 	outside := func(format string, args ...any) *wire.Error {
-		e := policyDenied("repos.allow", fmt.Sprintf(format, args...))
-		e.Data.Detail = e.Message
-		return e
+		return policyDenied("repos.allow", fmt.Sprintf(format, args...))
 	}
 	var abs string
 	switch {

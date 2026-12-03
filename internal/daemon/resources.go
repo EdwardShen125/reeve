@@ -455,9 +455,7 @@ func fileRoot(path string) (root, entry string, e *wire.Error) {
 	}
 	real, err := filepath.EvalSymlinks(root)
 	if err != nil {
-		e := policyDenied("repos.allow", fmt.Sprintf("%s: %v", entry, err))
-		e.Data.Detail = e.Message
-		return "", "", e
+		return "", "", policyDenied("repos.allow", fmt.Sprintf("%s: %v", entry, err))
 	}
 	return real, entry, nil
 }

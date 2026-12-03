@@ -1224,11 +1224,16 @@ func TestTransferRefusesSensitiveAndOutsideRoots(t *testing.T) {
 	if _, e := ownerRPC(t, x, "reeve.transfer.pull", map[string]any{"paths": []string{"jobs/t-1/out/ok.txt\x00"}}); e == nil || e.Code != wire.CodeInvalidParams {
 		t.Errorf("NUL path: %v", e)
 	}
-	// Outside the allowed roots: by name, by traversal and through a symlink.
+	// Outside the allowed roots: by name, by traversal and through a symlink,
+	// each refusal saying which path and how, never the rule's name twice.
 	for _, p := range []string{"home://private/secret.txt", "home://jobs/t-1/out/../../private/secret.txt", "home://jobs/t-1/out/escape.txt", "home://jobs/t-1/out/../../../etc/passwd"} {
 		_, e := ownerRPC(t, x, "reeve.transfer.pull", map[string]any{"paths": []string{p}})
 		if e == nil || e.Code != wire.CodePolicyDenied || e.Data.Rule != "repos.allow" {
 			t.Errorf("%s: %v", p, e)
+			continue
+		}
+		if e.Data.Detail == "" || e.Data.Detail == e.Message || !strings.Contains(e.Data.Detail, p) {
+			t.Errorf("%s: the detail names neither the path nor how it left: %q", p, e.Data.Detail)
 		}
 	}
 	if entries, _ := os.ReadDir(transfer.Dir(x.home)); len(entries) != 0 {
@@ -1417,5 +1422,48 @@ func TestTransferRetentionSweep(t *testing.T) {
 	}
 	if _, err := os.Stat(filepath.Join(transfer.Dir(x.home), out2["txId"].(string))); err != nil {
 		t.Fatal(err)
+	}
+}
+
+// A pull by absolute paths names no cwd: the directory of the paths is the
+// root, so a file anywhere the policy allows is one call away. One pull
+// reads under one root, and a relative path beside an absolute one needs
+// the cwd said.
+func TestTransferPullOfAbsolutePathsNeedsNoCwd(t *testing.T) {
+	x := newXferSrv(t, surfaceResolver{}, nil)
+	src := filepath.Join(x.home, "artifacts", "pullsrc")
+	writeArtifact(t, x.home, "pullsrc/a.log", "alpha", 0o600)
+	writeArtifact(t, x.home, "pullsrc/sub/b.log", "beta", 0o600)
+	writeArtifact(t, x.home, "elsewhere/c.log", "gamma", 0o600)
+	abs := func(rel string) string { return filepath.ToSlash(filepath.Join(src, rel)) }
+	out, e := ownerRPC(t, x, "reeve.transfer.pull", map[string]any{"paths": []string{abs("sub/b.log"), abs("a.log")}})
+	if e != nil {
+		t.Fatalf("absolute paths without a cwd: %v", e)
+	}
+	files := out["manifest"].(map[string]any)["files"].([]any)
+	if len(files) != 2 || files[0].(map[string]any)["path"] != "a.log" || files[1].(map[string]any)["path"] != "sub/b.log" {
+		t.Fatalf("the paths are relative to the first one's directory: %v", files)
+	}
+	if out["snapshot"] != true {
+		t.Fatalf("a pull by paths is a snapshot: %v", out["snapshot"])
+	}
+	// A path outside that directory names the cwd it needs.
+	other := filepath.ToSlash(filepath.Join(x.home, "artifacts", "elsewhere", "c.log"))
+	_, e = ownerRPC(t, x, "reeve.transfer.pull", map[string]any{"paths": []string{abs("a.log"), other}})
+	if e == nil || e.Code != wire.CodeInvalidParams || e.Data.Reason != "cwd" || !strings.Contains(e.Message, other) {
+		t.Fatalf("two directories without a cwd: %v", e)
+	}
+	// A relative path beside an absolute one needs the cwd said.
+	_, e = ownerRPC(t, x, "reeve.transfer.pull", map[string]any{"paths": []string{abs("a.log"), "sub/b.log"}})
+	if e == nil || e.Code != wire.CodeInvalidParams || e.Data.Reason != "cwd" {
+		t.Fatalf("relative beside absolute without a cwd: %v", e)
+	}
+	// The cwd said, the same two files read under it.
+	out, e = ownerRPC(t, x, "reeve.transfer.pull", map[string]any{"paths": []string{abs("a.log"), other}, "cwd": filepath.ToSlash(x.home)})
+	if e != nil {
+		t.Fatalf("with the cwd named: %v", e)
+	}
+	if files = out["manifest"].(map[string]any)["files"].([]any); len(files) != 2 || files[0].(map[string]any)["path"] != "artifacts/elsewhere/c.log" || files[1].(map[string]any)["path"] != "artifacts/pullsrc/a.log" {
+		t.Fatalf("relative to the cwd: %v", files)
 	}
 }
