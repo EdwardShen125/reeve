@@ -12,11 +12,17 @@
 //	transfers/<id>/stage/           the staging directory of a finalize,
 //	                               moved into the destination whole, or
 //	                               discarded whole on a mismatch
+//	transfers/<id>/snap/            the snapshot of a pull by paths: the
+//	                               files copied while they were hashed
 //
 // The stream is the manifest's files concatenated in order and cut into
 // chunks, the same on both sides, so a pull's chunks are a push's chunks.
-// A push stores what the sender uploads; a pull keeps only the manifest
-// and reads its chunks from the source files on demand.
+// A push stores what the sender uploads. A pull has two forms: a job's
+// own artifacts, once the job ended, are read in place (only the manifest
+// is kept, the chunks come from the source files on demand); a pull by
+// paths reads a snapshot of its files, copied under the transfer's
+// directory while they were hashed, kept pullTTL and bounded by the
+// store's storeMaxBytes.
 //
 // A push's states: confirming (the manifest needs the orchestrator's
 // confirmation, nothing is accepted), receiving, committed (verified
@@ -295,11 +301,13 @@ func chunkSize(total int64, n int) int64 {
 func (s *Store) Begin(direction, principal string, m Manifest) (*Record, *wire.Error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	return s.begin(direction, principal, m, "")
+	return s.begin(NewID(), direction, principal, m, "", false)
 }
 
-// begin is Begin under the lock; source is a pull's root.
-func (s *Store) begin(direction, principal string, m Manifest, source string) (*Record, *wire.Error) {
+// begin is Begin under the lock. id names the transfer's directory, which
+// a snapshot's already holds (its copy under snap/); source is a pull's
+// root, the snapshot's when snapshot is set, and nothing for a push.
+func (s *Store) begin(id, direction, principal string, m Manifest, source string, snapshot bool) (*Record, *wire.Error) {
 	m = normalize(m)
 	if e := s.checkManifest(&m); e != nil {
 		return nil, e
@@ -314,7 +322,7 @@ func (s *Store) begin(direction, principal string, m Manifest, source string) (*
 	m.ManifestHash = hash
 	now := s.Now().UTC()
 	rec := &Record{
-		TransferID: NewID(), Direction: direction, State: StateReceiving, Principal: principal,
+		TransferID: id, Direction: direction, State: StateReceiving, Principal: principal,
 		Manifest: m, Source: source, CreatedAt: now, ExpiresAt: now.Add(ReceivingTTL),
 	}
 	rec.ChunkDigests = make([]string, ChunkCount(m.TotalBytes))
@@ -323,8 +331,13 @@ func (s *Store) begin(direction, principal string, m Manifest, source string) (*
 	}
 	if direction == DirectionPull {
 		// Nothing arrives for a pull: its bytes are read from the source
-		// on demand, so it is complete the moment it exists.
+		// on demand, so it is complete the moment it exists. A snapshot
+		// holds bytes of the store's own, so it goes after PullTTL, not
+		// the seven days an in-place pull's manifest lasts.
 		rec.State, rec.ExpiresAt = StateCommitted, now.Add(CommittedTTL)
+		if snapshot {
+			rec.Snapshot, rec.ExpiresAt = true, now.Add(s.cfg.PullTTL)
+		}
 	} else {
 		if len(m.Excluded) > 0 || m.TotalBytes > s.cfg.ConfirmBytes {
 			rec.State = StateConfirming
@@ -852,9 +865,12 @@ func (s *Store) discard(id string) {
 	}
 }
 
-// Sweep removes every expired transfer, returns their ids, and then
-// drops every stored chunk no transfer names any more. The files a
-// finalized push landed stay: the inbox is not the store's.
+// Sweep removes every expired transfer, then the pull snapshots over the
+// store's byte cap (the least recently read first), then the directories
+// that hold no record and the chunk temporaries a crash left, both past
+// ReceivingTTL; it returns the gone ids, expired, evicted and orphans,
+// and then drops every stored chunk no transfer names any more. The
+// files a finalized push landed stay: the inbox is not the store's.
 func (s *Store) Sweep() ([]string, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
@@ -863,13 +879,22 @@ func (s *Store) Sweep() ([]string, error) {
 		return nil, e
 	}
 	var gone []string
+	var live []*Record
 	for _, r := range recs {
 		// Expiry is a date, not a stored state (Get answers the same way).
 		if r.State != StateExpired && !s.Now().After(r.ExpiresAt) {
+			live = append(live, r)
 			continue
 		}
 		s.discard(r.TransferID)
+		delete(s.access, r.TransferID)
 		gone = append(gone, r.TransferID)
+	}
+	gone = append(gone, s.evictSnapshots(live)...)
+	orphans, err := s.sweepOrphans()
+	gone = append(gone, orphans...)
+	if err != nil {
+		return gone, err
 	}
 	return gone, s.gcChunks()
 }

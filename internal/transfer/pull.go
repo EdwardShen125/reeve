@@ -17,49 +17,22 @@ import (
 // recorded (0 where the platform has none). The result is the sender's
 // manifest for a push, or what a pull serves. Every limit is checked here
 // too, so a push that is too large is refused on the originating side
-// before a byte leaves; the target checks again.
+// before a byte leaves; the target checks again. A pull's bound on the
+// files it names (MaxFiles) applies here, before a byte is read.
 func (s *Store) Scan(root string, paths []string) (Manifest, *wire.Error) {
+	srcs, e := s.checkPullPaths(root, paths)
+	if e != nil {
+		return Manifest{}, e
+	}
 	var m Manifest
 	m.ChunkSize = ChunkSize
-	seen := map[string]bool{}
-	for _, p := range paths {
-		p = strings.Trim(strings.ReplaceAll(p, "\\", "/"), "/")
-		if !validPath(p) {
-			return Manifest{}, paramErr("path", "path %q is not a clean relative path", p)
-		}
-		if seen[p] {
-			continue
-		}
-		seen[p] = true
-		abs := filepath.Join(root, filepath.FromSlash(p))
-		if escapes(root, abs) {
-			return Manifest{}, paramErr("path", "path %q leaves the root", p)
-		}
-		info, err := os.Stat(abs)
+	for _, src := range srcs {
+		sum, err := fileDigest(src.abs)
 		if err != nil {
-			return Manifest{}, paramErr("path", "%s: %v", p, err)
+			return Manifest{}, paramErr("path", "%s: %v", src.path, err)
 		}
-		if info.IsDir() {
-			return Manifest{}, paramErr("path", "%s is a directory; list its files", p)
-		}
-		if rule := s.SensitivePath(p); rule != "" {
-			return Manifest{}, denied("transfer.sensitive", "%s matches the sensitive deny list (%s); exclude it or allow it in policy.transfer.sensitiveExtra", p, rule)
-		}
-		if info.Size() > s.cfg.MaxFileBytes {
-			return Manifest{}, denied("transfer.maxFileBytes", "file %s is %d bytes; policy.transfer.maxFileBytes is %d", p, info.Size(), s.cfg.MaxFileBytes)
-		}
-		sum, err := fileDigest(abs)
-		if err != nil {
-			return Manifest{}, paramErr("path", "%s: %v", p, err)
-		}
-		m.Files = append(m.Files, wire.ManifestFile{Path: p, Size: info.Size(), SHA256: sum, Mode: fileMode(info)})
-		m.TotalBytes += info.Size()
-	}
-	if len(m.Files) == 0 {
-		return Manifest{}, paramErr("paths", "no files to transfer")
-	}
-	if m.TotalBytes > s.cfg.MaxBytes {
-		return Manifest{}, denied("transfer.maxBytes", "the files are %d bytes; policy.transfer.maxBytes is %d", m.TotalBytes, s.cfg.MaxBytes)
+		m.Files = append(m.Files, wire.ManifestFile{Path: src.path, Size: src.size, SHA256: sum, Mode: src.mode})
+		m.TotalBytes += src.size
 	}
 	h, err := m.Digest()
 	if err != nil {
@@ -67,6 +40,66 @@ func (s *Store) Scan(root string, paths []string) (Manifest, *wire.Error) {
 	}
 	m.ManifestHash = h
 	return m, nil
+}
+
+// pullSource is one file of a pull, checked and statted: path is the
+// slash-separated relative one the manifest names, abs where it is under
+// the root, and size and mode what the filesystem says about it.
+type pullSource struct {
+	path string
+	abs  string
+	size int64
+	mode int
+}
+
+// checkPullPaths is every refusal a pull's paths meet before a byte is
+// read, in the order the scan meets them: the count against MaxFiles, a
+// path that is not clean or leaves the root, a missing file or a
+// directory, a sensitive name, a file over MaxFileBytes, and a running
+// total over MaxBytes. A path listed twice is one file.
+func (s *Store) checkPullPaths(root string, paths []string) ([]pullSource, *wire.Error) {
+	if len(paths) > s.cfg.MaxFiles {
+		return nil, denied("transfer.maxFiles", "the pull names %d files; policy.transfer.maxFiles is %d", len(paths), s.cfg.MaxFiles)
+	}
+	out := make([]pullSource, 0, len(paths))
+	seen := map[string]bool{}
+	var total int64
+	for _, asked := range paths {
+		p := strings.Trim(strings.ReplaceAll(asked, "\\", "/"), "/")
+		if !validPath(p) {
+			return nil, paramErr("path", "path %q is not a clean relative path", p)
+		}
+		if seen[p] {
+			continue
+		}
+		seen[p] = true
+		abs := filepath.Join(root, filepath.FromSlash(p))
+		if escapes(root, abs) {
+			return nil, paramErr("path", "path %q leaves the root", p)
+		}
+		info, err := os.Stat(abs)
+		if err != nil {
+			return nil, paramErr("path", "%s: %v", p, err)
+		}
+		if info.IsDir() {
+			return nil, paramErr("path", "%s is a directory; list its files", p)
+		}
+		if rule := s.SensitivePath(p); rule != "" {
+			return nil, denied("transfer.sensitive", "%s matches the sensitive deny list (%s); exclude it or allow it in policy.transfer.sensitiveExtra", p, rule)
+		}
+		if info.Size() > s.cfg.MaxFileBytes {
+			return nil, denied("transfer.maxFileBytes", "file %s is %d bytes; policy.transfer.maxFileBytes is %d", p, info.Size(), s.cfg.MaxFileBytes)
+		}
+		total += info.Size()
+		if total > s.cfg.MaxBytes {
+			return nil, denied("transfer.maxBytes", "the files are %d bytes; policy.transfer.maxBytes is %d", total, s.cfg.MaxBytes)
+		}
+		out = append(out, pullSource{path: p, abs: abs, size: info.Size(), mode: fileMode(info)})
+	}
+	if len(out) == 0 {
+		return nil, paramErr("paths", "no files to transfer")
+	}
+	return out, nil
 }
 
 // BeginPull opens a transfer that serves files under root (a real
@@ -82,7 +115,7 @@ func (s *Store) BeginPull(principal, root string, paths []string, excluded []wir
 		return nil, e
 	}
 	m.Excluded = excluded
-	rec, e := s.begin(DirectionPull, principal, m, root)
+	rec, e := s.begin(NewID(), DirectionPull, principal, m, root, false)
 	s.mu.Unlock()
 	return rec, e
 }
@@ -150,19 +183,6 @@ func OpenFiles(root string, m Manifest) (io.ReadCloser, error) {
 func escapes(root, p string) bool {
 	rel, err := filepath.Rel(root, p)
 	return err != nil || rel == ".." || strings.HasPrefix(rel, ".."+string(filepath.Separator))
-}
-
-// BeginPullSnapshot opens a pull whose bytes are a copy of the files under
-// root, taken while they are hashed into the manifest: the copy lives under
-// the transfer's own directory (transfers/<id>/snap/, the manifest paths
-// kept), is what every download reads, and outlives neither its PullTTL
-// nor the store's byte cap. A file the copy finds over MaxFileBytes, a
-// total over MaxBytes, more than MaxFiles paths, a sensitive path or a
-// directory is refused before or during the copy, and a refusal removes
-// the transfer's directory whole. The copy runs without the store's lock
-// and holds one buffer of memory whatever the file's size.
-func (s *Store) BeginPullSnapshot(principal, root string, paths []string) (*Record, *wire.Error) {
-	return nil, wire.NewError(wire.CodeInternalError, "internal_error", "BeginPullSnapshot: not implemented")
 }
 
 // OpenSeekable is one manifest file's bytes as the one on-disk file a
