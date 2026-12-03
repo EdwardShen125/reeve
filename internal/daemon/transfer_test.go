@@ -10,6 +10,7 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"io"
 	"log/slog"
 	"net/http"
@@ -390,7 +391,7 @@ func TestTransferPushEndToEnd(t *testing.T) {
 	writeArtifact(t, src.home, "j-8f3/out/a.txt", aTxt, 0o644)
 	writeArtifact(t, src.home, "j-8f3/out/sub/b.bin", string(bBin), 0o755)
 	writeArtifact(t, src.home, "j-8f3/out/.env", "TOKEN=secret\n", 0o600)
-	if err := src.s.opt.Jobs.PutJob(wire.Job{JobID: "j-8f3", Op: "exec", State: "succeeded", Principal: "local"}); err != nil {
+	if err := src.s.opt.Jobs.PutJob(wire.Job{JobID: "j-8f3", Op: "exec", State: wire.JobCompleted, Principal: "local"}); err != nil {
 		t.Fatal(err)
 	}
 
@@ -748,6 +749,318 @@ func serve(x xferSrv, method, target string) *httptest.ResponseRecorder {
 	return rec
 }
 
+// served is a GET of target with the headers set, through the network
+// face: a Range request is one with Range among them.
+func served(x xferSrv, target string, header map[string]string) *httptest.ResponseRecorder {
+	req := httptest.NewRequest(http.MethodGet, target, nil)
+	for k, v := range header {
+		req.Header.Set(k, v)
+	}
+	rec := httptest.NewRecorder()
+	x.h.ServeHTTP(rec, req)
+	return rec
+}
+
+// signedFileURL is the signed download of one file of a pull, as the
+// pull answers it.
+func signedFileURL(x xferSrv, id, manifestPath string) string {
+	return transfer.SignedURL(transfer.URLKey(x.key), "/v1/transfer/"+id+"/file", id, transfer.SubjectFile(manifestPath), x.now.Now(), url.Values{"path": {manifestPath}})
+}
+
+// manifestPaths lists the paths of a pull's manifest, in its order.
+func manifestPaths(out map[string]any) []string {
+	var names []string
+	for _, f := range out["manifest"].(map[string]any)["files"].([]any) {
+		names = append(names, f.(map[string]any)["path"].(string))
+	}
+	return names
+}
+
+// pullPaths is a pull by paths under cwd.
+func pullPaths(t *testing.T, x xferSrv, cwd string, paths ...string) (map[string]any, *wire.Error) {
+	t.Helper()
+	return ownerRPC(t, x, "reeve.transfer.pull", map[string]any{"cwd": cwd, "paths": paths})
+}
+
+// A pull by paths serves a snapshot: the store copies the files while it
+// hashes them, so a download answers the manifest's bytes whatever the
+// sources do afterwards. The record on disk says snapshot, and the pull
+// lives policy.transfer.pullTTL, a day by default.
+func TestTransferPullByPathsServesTheSnapshot(t *testing.T) {
+	x := newXferSrv(t, surfaceResolver{}, nil)
+	writeHome(t, "jobs/t-1/out/a.txt", "alpha\n", 0o644)
+	writeHome(t, "jobs/t-1/out/b.txt", "beta\n", 0o640)
+	out, e := ownerRPC(t, x, "reeve.transfer.pull", map[string]any{"paths": []string{"home://jobs/t-1/out/a.txt", "home://jobs/t-1/out/b.txt"}})
+	if e != nil {
+		t.Fatal(e)
+	}
+	if out["snapshot"] != true {
+		t.Fatalf("the pull is no snapshot: %v", out["snapshot"])
+	}
+	id := out["txId"].(string)
+	expiresAt, err := time.Parse(time.RFC3339, out["expiresAt"].(string))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if d := expiresAt.Sub(x.now.Now().Add(24 * time.Hour)); d > time.Minute || d < -time.Minute {
+		t.Fatalf("expiresAt %v is not a day from now", expiresAt)
+	}
+	raw, err := os.ReadFile(filepath.Join(transfer.Dir(x.home), id, "state.json"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	var rec transfer.Record
+	if err := json.Unmarshal(raw, &rec); err != nil {
+		t.Fatal(err)
+	}
+	if !rec.Snapshot || rec.Direction != transfer.DirectionPull {
+		t.Fatalf("record %+v", rec)
+	}
+	// One source changes after the pull: its download still answers the
+	// bytes the manifest describes, and so does the other's.
+	writeHome(t, "jobs/t-1/out/a.txt", "changed after the pull\n", 0o644)
+	for path, want := range map[string]string{"jobs/t-1/out/a.txt": "alpha\n", "jobs/t-1/out/b.txt": "beta\n"} {
+		rec := served(x, signedFileURL(x, id, path), nil)
+		if rec.Code != http.StatusOK || rec.Body.String() != want {
+			t.Errorf("%s after its source changed: %d %q", path, rec.Code, rec.Body.String())
+		}
+	}
+}
+
+// A glob among paths is expanded under cwd: every file it names, in
+// lexical order, a directory skipped however its name matches and a
+// secret-looking name skipped as a pull by job leaves it. A glob is
+// relative to cwd: an absolute one is refused. A glob naming more files
+// than policy.transfer.maxFiles is refused by the rule, audited.
+func TestTransferPullByPathsExpandsGlobs(t *testing.T) {
+	write := func() {
+		writeHome(t, "jobs/t-1/out/b.txt", "beta", 0o644)
+		writeHome(t, "jobs/t-1/out/a.txt", "alpha", 0o644)
+		writeHome(t, "jobs/t-1/out/c.log", "gamma", 0o644)
+		writeHome(t, "jobs/t-1/out/dir.txt/inner", "nested", 0o644)
+		writeHome(t, "jobs/t-1/out/.env", "TOKEN=secret\n", 0o600)
+	}
+	x := newXferSrv(t, surfaceResolver{}, nil)
+	write()
+	out, e := pullPaths(t, x, "home://jobs/t-1/out", "*.txt")
+	if e != nil {
+		t.Fatal(e)
+	}
+	if got := manifestPaths(out); strings.Join(got, ",") != "a.txt,b.txt" {
+		t.Fatalf("*.txt: %v", got)
+	}
+	out, e = pullPaths(t, x, "home://jobs/t-1/out", "**")
+	if e != nil {
+		t.Fatal(e)
+	}
+	if got := manifestPaths(out); strings.Join(got, ",") != "a.txt,b.txt,c.log,dir.txt/inner" {
+		t.Fatalf("** (a secret left out, a directory skipped): %v", got)
+	}
+	// A glob naming only secrets names nothing.
+	if _, e := pullPaths(t, x, "home://jobs/t-1/out", ".*"); e == nil || e.Code != wire.CodeInvalidParams || e.Data.Reason != "paths" {
+		t.Fatalf("a glob naming a secret only: %v", e)
+	}
+	// A glob is not absolute: it names files under cwd.
+	for _, p := range []string{"home://jobs/*.txt", "~/*.txt", "/tmp/*.txt"} {
+		if _, e := pullPaths(t, x, "home://jobs/t-1/out", p); e == nil || e.Code != wire.CodeInvalidParams || e.Data.Reason != "paths" || e.Message != fmt.Sprintf("a glob is relative to cwd: %q", p) {
+			t.Errorf("%s: %v", p, e)
+		}
+	}
+	// Over policy.transfer.maxFiles: refused by the rule before anything
+	// is stored, and audited; a glob at the limit goes through.
+	limited := newXferSrv(t, surfaceResolver{}, func(c *config.Config) { c.Policy.Transfer.MaxFiles = 1 })
+	write()
+	_, e = pullPaths(t, limited, "home://jobs/t-1/out", "*.txt")
+	if e == nil || e.Code != wire.CodePolicyDenied || e.Data.Rule != "transfer.maxFiles" || !strings.Contains(e.Data.Detail, "narrow it or raise the limit") || !strings.Contains(e.Data.Detail, "*.txt") {
+		t.Fatalf("a glob over the limit: %v", e)
+	}
+	if row := lastAuditRow(t, limited); row.Kind != "transfer" || row.Op != "pull" || row.Outcome != "refused" || row.Rule != "transfer.maxFiles" {
+		t.Fatalf("audit %+v", row)
+	}
+	if out, e = pullPaths(t, limited, "home://jobs/t-1/out", "*.log"); e != nil || strings.Join(manifestPaths(out), ",") != "c.log" {
+		t.Fatalf("a glob at the limit: %v %v", out, e)
+	}
+}
+
+// A glob walks only the directory its literal prefix names (the walk of
+// `**` is cwd's whole tree), names what MatchGlob names whoever else lies
+// under cwd, cannot climb out of cwd, and a walk that outlives
+// globWalkDeadline is refused by name, so a glob over a home directory
+// cannot hold the call for as long as the disk takes.
+func TestTransferPullGlobWalksItsPrefixAndIsBounded(t *testing.T) {
+	x := newXferSrv(t, surfaceResolver{}, nil)
+	writeHome(t, "jobs/t-1/out/a.txt", "alpha", 0o644)
+	writeHome(t, "jobs/t-1/out/sub/x.txt", "x", 0o644)
+	writeHome(t, "jobs/t-1/out/sub/deep/y.txt", "y", 0o644)
+	writeHome(t, "jobs/t-1/out/other/z.txt", "z", 0o644)
+	out, e := pullPaths(t, x, "home://jobs/t-1/out", "sub/*.txt")
+	if e != nil {
+		t.Fatal(e)
+	}
+	if got := manifestPaths(out); strings.Join(got, ",") != "sub/x.txt" {
+		t.Fatalf("sub/*.txt: %v", got)
+	}
+	for _, p := range []string{"../*.txt", "sub/../../**", "./../*.txt"} {
+		if _, e := pullPaths(t, x, "home://jobs/t-1/out", p); e == nil || e.Code != wire.CodeInvalidParams || e.Data.Reason != "paths" || !strings.Contains(e.Message, "relative to cwd") {
+			t.Errorf("%s: %v, want a glob relative to cwd", p, e)
+		}
+	}
+	defer func(d time.Duration) { globWalkDeadline = d }(globWalkDeadline)
+	globWalkDeadline = -time.Second
+	if _, e := pullPaths(t, x, "home://jobs/t-1/out", "*.txt"); e == nil || e.Code != wire.CodeInvalidParams || e.Data.Reason != "paths" || !strings.Contains(e.Message, "narrower cwd") {
+		t.Fatalf("a walk past the deadline: %v", e)
+	}
+}
+
+// A pull of an ended job's artifacts reads them in place (immutable by
+// contract, PROTOCOL 8.5): no copy. A running job's are copied as they
+// are hashed, so a download answers the bytes as they were at the pull
+// whatever the job writes afterwards.
+func TestTransferPullByAJobsArtifactsIsInPlaceOnceEnded(t *testing.T) {
+	pull := func(t *testing.T, x xferSrv, state string) map[string]any {
+		t.Helper()
+		writeArtifact(t, x.home, "j-1/out/a.txt", "alpha", 0o644)
+		if err := x.s.opt.Jobs.PutJob(wire.Job{JobID: "j-1", Op: "exec", State: state, Principal: "local"}); err != nil {
+			t.Fatal(err)
+		}
+		out, e := ownerRPC(t, x, "reeve.transfer.pull", map[string]any{"jobId": "j-1", "glob": "**"})
+		if e != nil {
+			t.Fatal(e)
+		}
+		return out
+	}
+	for _, state := range []string{wire.JobCompleted, wire.JobFailed, wire.JobCanceled, wire.JobRejected} {
+		if out := pull(t, newXferSrv(t, surfaceResolver{}, nil), state); out["snapshot"] != false {
+			t.Errorf("a %s job's artifacts are pulled as a snapshot: %v", state, out["snapshot"])
+		}
+	}
+	x := newXferSrv(t, surfaceResolver{}, nil)
+	out := pull(t, x, wire.JobWorking)
+	if out["snapshot"] != true {
+		t.Fatalf("a working job's artifacts are not a snapshot: %v", out["snapshot"])
+	}
+	writeArtifact(t, x.home, "j-1/out/a.txt", "replaced while the job runs", 0o644)
+	if rec := served(x, signedFileURL(x, out["txId"].(string), "out/a.txt"), nil); rec.Code != http.StatusOK || rec.Body.String() != "alpha" {
+		t.Fatalf("after the artifact changed: %d %q", rec.Code, rec.Body.String())
+	}
+}
+
+// A snapshot lives policy.transfer.pullTTL: the pull's expiresAt is a TTL
+// from now, and the status reads expired once it passed.
+func TestTransferPullTTLFromConfig(t *testing.T) {
+	x := newXferSrv(t, surfaceResolver{}, func(c *config.Config) { c.Policy.Transfer.PullTTL = config.Duration(time.Hour) })
+	writeHome(t, "jobs/t-1/out/a.txt", "alpha", 0o644)
+	out, e := ownerRPC(t, x, "reeve.transfer.pull", map[string]any{"paths": []string{"home://jobs/t-1/out/a.txt"}})
+	if e != nil {
+		t.Fatal(e)
+	}
+	expiresAt, err := time.Parse(time.RFC3339, out["expiresAt"].(string))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if d := expiresAt.Sub(x.now.Now().Add(time.Hour)); d > time.Minute || d < -time.Minute {
+		t.Fatalf("expiresAt %v is not an hour from now", expiresAt)
+	}
+	x.now.Advance(2 * time.Hour)
+	if st := statusOf(t, x, out["txId"].(string)); st["state"] != "expired" {
+		t.Fatalf("state two hours on: %v", st["state"])
+	}
+}
+
+// A pull's signed file URL serves HTTP Range requests (RFC 9110) through
+// http.ServeContent: Accept-Ranges, an ETag of the file's sha256, a 206
+// with Content-Range for a range and a 416 for one past the end, If-Range
+// checked against the ETag, and no Last-Modified (the bytes are the
+// manifest's, whatever a file's modtime says). The in-place pull and the
+// snapshot answer alike. A push's file spans chunks and is streamed as
+// before: no ranges and no ETag, and a Range request gets the whole body.
+func TestTransferFileServesRanges(t *testing.T) {
+	body := "0123456789abcdefghijklmnopqrstuvwxyz"
+	size := len(body)
+	pulls := []struct {
+		name string
+		open func(t *testing.T) (xferSrv, map[string]any)
+	}{
+		{"in place", func(t *testing.T) (xferSrv, map[string]any) {
+			x := newXferSrv(t, surfaceResolver{}, nil)
+			writeArtifact(t, x.home, "j-1/out/a.txt", body, 0o644)
+			if err := x.s.opt.Jobs.PutJob(wire.Job{JobID: "j-1", Op: "exec", State: wire.JobCompleted, Principal: "local"}); err != nil {
+				t.Fatal(err)
+			}
+			out, e := ownerRPC(t, x, "reeve.transfer.pull", map[string]any{"jobId": "j-1", "glob": "**"})
+			if e != nil {
+				t.Fatal(e)
+			}
+			return x, out
+		}},
+		{"snapshot", func(t *testing.T) (xferSrv, map[string]any) {
+			x := newXferSrv(t, surfaceResolver{}, nil)
+			writeHome(t, "jobs/t-1/out/a.txt", body, 0o644)
+			out, e := ownerRPC(t, x, "reeve.transfer.pull", map[string]any{"paths": []string{"home://jobs/t-1/out/a.txt"}})
+			if e != nil {
+				t.Fatal(e)
+			}
+			return x, out
+		}},
+	}
+	for _, tc := range pulls {
+		t.Run(tc.name, func(t *testing.T) {
+			x, out := tc.open(t)
+			id := out["txId"].(string)
+			files := out["manifest"].(map[string]any)["files"].([]any)
+			sum := files[0].(map[string]any)["sha256"].(string)
+			etag := `"` + strings.TrimPrefix(sum, "sha256:") + `"`
+			if sum != digestOfBytes([]byte(body)) {
+				t.Fatalf("sha256 %s", sum)
+			}
+			u := signedFileURL(x, id, files[0].(map[string]any)["path"].(string))
+			rec := served(x, u, nil)
+			if rec.Code != http.StatusOK || rec.Body.String() != body || rec.Header().Get("Accept-Ranges") != "bytes" || rec.Header().Get("ETag") != etag || rec.Header().Get("Content-Type") != "application/octet-stream" || rec.Header().Get("Last-Modified") != "" {
+				t.Fatalf("plain GET: %d %v %q", rec.Code, rec.Header(), rec.Body.String())
+			}
+			rec = served(x, u, map[string]string{"Range": "bytes=2-5"})
+			if rec.Code != http.StatusPartialContent || rec.Header().Get("Content-Range") != fmt.Sprintf("bytes 2-5/%d", size) || rec.Body.String() != body[2:6] {
+				t.Fatalf("bytes=2-5: %d %v %q", rec.Code, rec.Header(), rec.Body.String())
+			}
+			rec = served(x, u, map[string]string{"Range": "bytes=-3"})
+			if rec.Code != http.StatusPartialContent || rec.Header().Get("Content-Range") != fmt.Sprintf("bytes %d-%d/%d", size-3, size-1, size) || rec.Body.String() != body[size-3:] {
+				t.Fatalf("bytes=-3: %d %v %q", rec.Code, rec.Header(), rec.Body.String())
+			}
+			rec = served(x, u, map[string]string{"Range": "bytes=999999-"})
+			if rec.Code != http.StatusRequestedRangeNotSatisfiable || rec.Header().Get("Content-Range") != fmt.Sprintf("bytes */%d", size) {
+				t.Fatalf("bytes=999999-: %d %v", rec.Code, rec.Header())
+			}
+			rec = served(x, u, map[string]string{"If-Range": etag, "Range": "bytes=2-5"})
+			if rec.Code != http.StatusPartialContent || rec.Body.String() != body[2:6] {
+				t.Fatalf("If-Range with the ETag: %d %q", rec.Code, rec.Body.String())
+			}
+			rec = served(x, u, map[string]string{"If-Range": `"0000000000000000000000000000000000000000000000000000000000000000"`, "Range": "bytes=2-5"})
+			if rec.Code != http.StatusOK || rec.Body.String() != body {
+				t.Fatalf("If-Range with another ETag: %d %q", rec.Code, rec.Body.String())
+			}
+		})
+	}
+	// A push's record: its file spans chunks, so it streams as before,
+	// and a finalized push still answers.
+	x := newXferSrv(t, surfaceResolver{}, nil)
+	begin := mustManifest(t, x, withChunks(t, []byte(body)))
+	id := begin["txId"].(string)
+	if rec := putChunk(x, id, 0, []byte(body), sha([]byte(body))); rec.Code != http.StatusOK {
+		t.Fatalf("upload: %d %s", rec.Code, rec.Body.String())
+	}
+	if _, e := finalize(t, x, id, begin["manifestHash"].(string), nil); e != nil {
+		t.Fatal(e)
+	}
+	u := signedFileURL(x, id, "stream.bin")
+	rec := served(x, u, nil)
+	if rec.Code != http.StatusOK || rec.Body.String() != body || rec.Header().Get("Accept-Ranges") != "" || rec.Header().Get("ETag") != "" || rec.Header().Get("Content-Type") != "application/octet-stream" {
+		t.Fatalf("a push's file: %d %v %q", rec.Code, rec.Header(), rec.Body.String())
+	}
+	if rec = served(x, u, map[string]string{"Range": "bytes=2-5"}); rec.Code != http.StatusOK || rec.Body.String() != body {
+		t.Fatalf("a push's file with a Range: %d %q", rec.Code, rec.Body.String())
+	}
+}
+
 // A manifest that needs a confirmation is stored confirming and accepts
 // nothing until the hash the server answered comes back; the confirmation
 // is what moves it to receiving.
@@ -848,7 +1161,8 @@ func TestTransferPullByJobGlob(t *testing.T) {
 	writeArtifact(t, x.home, "j-1/out/deep/b.bin", "beta", 0o644)
 	writeArtifact(t, x.home, "j-1/out/.env", "s", 0o600)
 	writeArtifact(t, x.home, "j-1/out/c.log", "gamma", 0o644)
-	if err := x.s.opt.Jobs.PutJob(wire.Job{JobID: "j-1", Op: "exec", State: "succeeded", Principal: "local"}); err != nil {
+	// A job that ended: its artifacts are read in place.
+	if err := x.s.opt.Jobs.PutJob(wire.Job{JobID: "j-1", Op: "exec", State: wire.JobCompleted, Principal: "local"}); err != nil {
 		t.Fatal(err)
 	}
 	if _, e := ownerRPC(t, x, "reeve.transfer.pull", map[string]any{"jobId": "j-404", "glob": "**/*"}); e == nil || e.Code != wire.CodeInvalidParams {

@@ -4,6 +4,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"io/fs"
 	"net/http"
 	"net/url"
 	"os"
@@ -48,6 +49,9 @@ func (s *Server) transfers() *transfer.Store {
 		MaxFileBytes:   int64(t.MaxFileBytes),
 		ConfirmBytes:   int64(t.ConfirmBytes),
 		SensitiveExtra: t.SensitiveExtra,
+		PullTTL:        time.Duration(t.PullTTL),
+		StoreMaxBytes:  int64(t.StoreMaxBytes),
+		MaxFiles:       t.MaxFiles,
 		Now:            s.opt.Now,
 	})
 }
@@ -400,16 +404,22 @@ func underRealAncestor(root, abs string) (string, error) {
 	return filepath.Join(real, tail), nil
 }
 
-// transferPull is reeve.transfer.pull: by job and glob, the artifacts of
-// a job under its artifact directory (the data root's artifacts/JOB, where
-// exec and delegate leave a job's files) the glob names (a secret-looking name is
-// left out, since nobody asked for it by name); or by paths under cwd
-// (home:// by default), each resolved under its root and accepted by the
-// policy. The store scans them into a manifest, refusing sensitive names
-// and limits before anything is stored, and the answer carries one signed
-// URL per artifact, so a plain HTTP client can download without a
-// principal.
+// transferPull is reeve.transfer.pull, in two forms. By job and glob: the
+// artifacts of a job under its artifact directory (the data root's
+// artifacts/JOB, where exec and delegate leave a job's files) the glob
+// names (a secret-looking name is left out, since nobody asked for it by
+// name). By paths under cwd (home:// by default), each resolved under
+// its root and accepted by the policy, an entry with a glob character
+// expanded under cwd first. Either form ends in one of two pulls: a job
+// that ended keeps its artifacts in place (immutable by contract,
+// PROTOCOL 8.5) and a download reads them where they are; a running job's
+// artifacts, and a pull by paths, are copied while they are hashed, so a
+// download answers the manifest's bytes whatever the source does
+// afterwards. The store refuses sensitive names and limits before
+// anything is stored, and the answer carries one signed URL per
+// artifact, so a plain HTTP client can download without a principal.
 func (s *Server) transferPull(principal wire.Principal, jobID, glob string, paths []string, cwd string) (any, *wire.Error) {
+	snapshot := true
 	if jobID != "" {
 		if len(paths) > 0 || cwd != "" {
 			return nil, wire.Errf(wire.CodeInvalidParams, "jobId", "jobId names a job; paths and cwd name files")
@@ -417,13 +427,17 @@ func (s *Server) transferPull(principal wire.Principal, jobID, glob string, path
 		if !validJobID(jobID) {
 			return nil, wire.Errf(wire.CodeInvalidParams, "jobId", "jobId %q is not a job id", jobID)
 		}
-		if _, _, err := s.opt.Jobs.Job(jobID); err != nil {
+		job, _, err := s.opt.Jobs.Job(jobID)
+		if err != nil {
 			return nil, wire.Errf(wire.CodeInvalidParams, "jobId", "job %q: %v", jobID, err)
+		}
+		// An ended job's artifacts are immutable: they are read in place.
+		switch job.State {
+		case wire.JobCompleted, wire.JobFailed, wire.JobCanceled, wire.JobRejected:
+			snapshot = false
 		}
 		cwd = filepath.ToSlash(s.artifactDir(jobID))
 		paths = nil
-	}
-	if jobID != "" {
 		root, err := exec.ResolveDir(cwd)
 		if err != nil {
 			return nil, wire.Errf(wire.CodeInvalidParams, "jobId", "job %q has no artifact directory: %v", jobID, err)
@@ -454,29 +468,67 @@ func (s *Server) transferPull(principal wire.Principal, jobID, glob string, path
 	if err != nil {
 		return nil, wire.Errf(wire.CodeInvalidParams, "cwd", "%v", err)
 	}
-	policyPaths, rels := make([]string, 0, len(paths)), make([]string, 0, len(paths))
+	// A glob in paths names the files under cwd it matches; a spelled
+	// path stays as it is. (A job's own file names are never globs.)
+	if jobID == "" {
+		expanded, globs := make([]string, 0, len(paths)), []string{}
+		limit := s.opt.Config.Policy.Transfer.MaxFiles
+		for _, p := range paths {
+			if !strings.ContainsAny(p, "*?[") {
+				expanded = append(expanded, p)
+				continue
+			}
+			globs = append(globs, p)
+			matches, e := s.expandGlob(root, cwd, p, limit)
+			if e != nil {
+				if e.Data.Rule != "" {
+					s.auditTransfer(principal, "pull", "refused", e.Data.Detail, e.Data.Rule)
+				}
+				return nil, e
+			}
+			expanded = append(expanded, matches...)
+		}
+		if len(expanded) == 0 {
+			return nil, wire.Errf(wire.CodeInvalidParams, "paths", "no file under %s matches %s", cwd, quoted(globs))
+		}
+		paths = expanded
+	}
+	// One file once, in lexical order, whatever the ways it was named.
+	files := map[string]string{}
 	for _, p := range paths {
 		real, rel, perr := resolveUnder(root, p)
 		if perr != nil {
 			s.auditTransfer(principal, "pull", "refused", perr.Message, perr.Data.Rule)
 			return nil, perr
 		}
-		policyPaths, rels = append(policyPaths, real), append(rels, filepath.ToSlash(rel))
+		files[filepath.ToSlash(rel)] = real
 	}
+	rels := make([]string, 0, len(files))
+	for rel := range files {
+		rels = append(rels, rel)
+	}
+	slices.Sort(rels)
 	// spell each file the way the policy does: home://<rel> under the home.
-	for i := range policyPaths {
-		spelled, err := policyCwd(policyPaths[i])
+	policyPaths := make([]string, 0, len(rels))
+	for _, rel := range rels {
+		spelled, err := policyCwd(files[rel])
 		if err != nil {
 			return nil, s.internal(err)
 		}
-		policyPaths[i] = spelled
+		policyPaths = append(policyPaths, spelled)
 	}
 	plan := wire.Plan{Op: wire.OpTransferPull, Transfer: &wire.TransferPlan{Direction: wire.OpTransferPull, Paths: policyPaths}}
 	if d := s.opt.Policy.Evaluate(principal, plan); !d.Allowed {
 		s.auditTransfer(principal, "pull", "refused", d.Detail, d.Rule)
 		return nil, toWireError(d.Err(""))
 	}
-	rec, e := s.transfers().BeginPull(principal.Subject, root, rels, nil)
+	var rec *transfer.Record
+	var e *wire.Error
+	if snapshot {
+		rec, e = s.transfers().BeginPullSnapshot(principal.Subject, root, rels)
+	} else {
+		rec, e = s.transfers().BeginPull(principal.Subject, root, rels, nil)
+	}
 	if e != nil {
 		s.auditTransfer(principal, "pull", "refused", e.Message, e.Data.Rule)
 		return nil, e
@@ -491,7 +543,87 @@ func (s *Server) transferPull(principal wire.Principal, jobID, glob string, path
 		u := fmt.Sprintf("%s/file?path=%s&exp=%d&sig=%s", base, url.QueryEscape(f.Path), exp, sig)
 		urls = append(urls, map[string]any{"path": f.Path, "size": f.Size, "sha256": f.SHA256, "url": u})
 	}
-	return map[string]any{"txId": rec.TransferID, "state": rec.State, "manifest": rec.Manifest, "expiresAt": rec.ExpiresAt, "downloadBase": base + "/", "urls": urls}, nil
+	return map[string]any{"txId": rec.TransferID, "state": rec.State, "snapshot": rec.Snapshot, "manifest": rec.Manifest, "expiresAt": rec.ExpiresAt, "downloadBase": base + "/", "urls": urls}, nil
+}
+
+// expandGlob lists the files under root that the glob names, each as its
+// slash-relative path to root in the walk's lexical order, through
+// transfer.MatchGlob: directories are skipped whatever their names, and
+// a secret-looking name is skipped as a pull by job leaves it. The walk
+// starts where the pattern's literal prefix ends (`sub/*.txt` never reads
+// the rest of cwd; `**` reads all of it), stops once limit+1 files are
+// collected, so a glob over a tree of any size is refused as more than
+// policy.transfer.maxFiles before the walk runs through it, and is cut by
+// globWalkDeadline, so a pattern over a home directory cannot hold the
+// call for as long as the disk takes. cwd is the caller's spelling of
+// root, for the messages.
+func (s *Server) expandGlob(root, cwd, pattern string, limit int) ([]string, *wire.Error) {
+	// A glob names files under cwd; an absolute one names none of them.
+	if strings.HasPrefix(pattern, "home://") || strings.HasPrefix(pattern, "~") || strings.HasPrefix(pattern, "/") || filepath.IsAbs(pattern) {
+		return nil, wire.Errf(wire.CodeInvalidParams, "paths", "a glob is relative to cwd: %q", pattern)
+	}
+	pattern = strings.ReplaceAll(pattern, "\\", "/")
+	start := root
+	if i := strings.IndexAny(pattern, "*?["); i > 0 {
+		if j := strings.LastIndex(pattern[:i], "/"); j >= 0 {
+			start = filepath.Join(root, filepath.FromSlash(pattern[:j]))
+			if rel, err := filepath.Rel(root, start); err != nil || rel == ".." || strings.HasPrefix(rel, ".."+string(filepath.Separator)) {
+				return nil, wire.Errf(wire.CodeInvalidParams, "paths", "a glob is relative to cwd: %q", pattern)
+			}
+		}
+	}
+	var matches []string
+	began := time.Now()
+	err := filepath.WalkDir(start, func(p string, d fs.DirEntry, err error) error {
+		if err != nil {
+			return err
+		}
+		if time.Since(began) > globWalkDeadline {
+			return errGlobWalk
+		}
+		if d.IsDir() {
+			return nil
+		}
+		rel, err := filepath.Rel(root, p)
+		if err != nil {
+			return err
+		}
+		rel = filepath.ToSlash(rel)
+		if !transfer.MatchGlob(pattern, rel) || s.transfers().SensitivePath(rel) != "" {
+			return nil
+		}
+		matches = append(matches, rel)
+		if len(matches) > limit {
+			return filepath.SkipAll
+		}
+		return nil
+	})
+	if errors.Is(err, errGlobWalk) {
+		return nil, wire.Errf(wire.CodeInvalidParams, "paths", "the glob %q under %s took longer than %s to walk; name a narrower cwd", pattern, cwd, globWalkDeadline)
+	}
+	if err != nil {
+		return nil, wire.Errf(wire.CodeInvalidParams, "paths", "the glob %q under %s: %v", pattern, cwd, err)
+	}
+	if len(matches) > limit {
+		return nil, policyDenied("transfer.maxFiles", fmt.Sprintf("the glob %q names more than policy.transfer.maxFiles (%d) files; narrow it or raise the limit", pattern, limit))
+	}
+	return matches, nil
+}
+
+// globWalkDeadline is how long a glob's walk may read the tree before it
+// is refused by name. A var for the tests.
+var globWalkDeadline = 10 * time.Second
+
+// errGlobWalk is the walk's own stop once past the deadline.
+var errGlobWalk = errors.New("the walk outlived its deadline")
+
+// quoted is the list in a message: "a", "b".
+func quoted(list []string) string {
+	quoted := make([]string, len(list))
+	for i, s := range list {
+		quoted[i] = strconv.Quote(s)
+	}
+	return strings.Join(quoted, ", ")
 }
 
 // validJobID is a job id as the store spells it: letters, digits, dash
@@ -646,6 +778,14 @@ func (s *Server) handleChunkGet(w http.ResponseWriter, r *http.Request) {
 }
 
 // handleTransferFile serves one manifest file: GET /v1/transfer/{tx}/file?path=&exp=&sig=.
+// A pull's file is the one on-disk file (its snapshot's or its source's),
+// served through http.ServeContent: a plain GET answers the bytes, a
+// Range request a 206 with Content-Range (RFC 9110), If-Range and
+// If-None-Match the ETag of the file's sha256, so curl -C - and wget -c
+// resume against the signed URL with no reeve code on the client. The
+// zero modtime keeps Last-Modified and If-Modified-Since out of it: the
+// bytes are the manifest's, not a file's modtime. A push's file spans
+// chunks and streams as before, with no ranges and no ETag.
 func (s *Server) handleTransferFile(w http.ResponseWriter, r *http.Request) {
 	id := r.PathValue("tx")
 	p := r.URL.Query().Get("path")
@@ -653,7 +793,21 @@ func (s *Server) handleTransferFile(w http.ResponseWriter, r *http.Request) {
 		s.writeTransferError(w, r, rpcErr)
 		return
 	}
-	f, rc, e := s.transfers().OpenFile(id, p)
+	f, file, e := s.transfers().OpenSeekable(id, p)
+	if e != nil {
+		s.writeTransferError(w, r, e)
+		return
+	}
+	if file != nil {
+		defer file.Close() //nolint:errcheck // read-only
+		s.transfers().Touch(id)
+		w.Header().Set("Content-Type", "application/octet-stream")
+		w.Header().Set("ETag", `"`+strings.TrimPrefix(f.SHA256, "sha256:")+`"`)
+		http.ServeContent(w, r, p, time.Time{}, file)
+		return
+	}
+	// A push's file spans chunks: it streams as before, no ranges.
+	_, rc, e := s.transfers().OpenFile(id, p)
 	if e != nil {
 		s.writeTransferError(w, r, e)
 		return
