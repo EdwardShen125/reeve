@@ -2,6 +2,7 @@ package main
 
 import (
 	"fmt"
+	"net"
 	"net/http"
 	"os"
 	"runtime"
@@ -32,7 +33,11 @@ type upgradeDaemon struct {
 	fakeRPCDaemon
 	mu        sync.Mutex
 	srv       *http.Server
+	ln        net.Listener
 	restarted bool
+	// gone is set once the restart was announced: the old server cuts
+	// a request it receives after that off, as a dead daemon would.
+	gone bool
 	// ended is set once the terminal events page was served.
 	ended bool
 }
@@ -69,10 +74,35 @@ func startUpgradeDaemon(t *testing.T, handle func(method string, params map[stri
 	if err != nil {
 		t.Fatal(err)
 	}
-	d.srv = &http.Server{Handler: &d.fakeRPCDaemon}
+	d.ln = ln
+	d.srv = &http.Server{Handler: d}
 	go func() { _ = d.srv.Serve(ln) }()
-	t.Cleanup(func() { _ = d.srv.Close() })
+	t.Cleanup(func() {
+		d.mu.Lock()
+		defer d.mu.Unlock()
+		_ = d.srv.Close()
+	})
 	return d
+}
+
+// ServeHTTP is the old server's face: a request that reaches it once the
+// restart was announced is cut off without an answer, as a daemon that is
+// gone cuts one, whatever connection it came on.
+func (d *upgradeDaemon) ServeHTTP(w http.ResponseWriter, r *http.Request) {
+	d.mu.Lock()
+	gone := d.gone
+	d.mu.Unlock()
+	if !gone {
+		d.fakeRPCDaemon.ServeHTTP(w, r)
+		return
+	}
+	if hj, ok := w.(http.Hijacker); ok {
+		if conn, _, err := hj.Hijack(); err == nil {
+			_ = conn.Close()
+			return
+		}
+	}
+	w.WriteHeader(http.StatusServiceUnavailable)
 }
 
 // restart closes the control endpoint and opens it again, as the daemon a
@@ -84,19 +114,27 @@ func (d *upgradeDaemon) restart() {
 		return
 	}
 	d.restarted = true
+	// The listener closes here, under the page that announced the restart,
+	// so no call after that page is answered by the old server whatever the
+	// scheduler does; a connection kept alive from before is cut off by
+	// ServeHTTP, gone as the old server now is.
+	d.gone = true
+	_ = d.ln.Close()
 	old := d.srv
 	go func() {
 		_ = old.Close()
 		// The endpoint is gone for a moment: the client's next call must
-		// find no listener, whatever the scheduler does, so the new one
-		// comes up only after the page that announced the restart has
-		// surely been read and asked after.
+		// find no listener, so the new one comes up only after the page
+		// that announced the restart has surely been read and asked after.
 		time.Sleep(300 * time.Millisecond)
 		ln, err := control.Listen(d.home)
 		if err != nil {
 			return
 		}
-		d.srv = &http.Server{Handler: &d.fakeRPCDaemon}
+		d.mu.Lock()
+		d.ln, d.gone = ln, false
+		d.srv = &http.Server{Handler: d}
+		d.mu.Unlock()
 		_ = d.srv.Serve(ln)
 	}()
 }
