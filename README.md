@@ -10,7 +10,7 @@ One Go binary per machine. It tells an orchestrating agent what the machine **is
 
 [![CI](https://github.com/EdwardShen125/reeve/actions/workflows/ci.yml/badge.svg)](https://github.com/EdwardShen125/reeve/actions/workflows/ci.yml) [![Release](https://img.shields.io/github/v/release/EdwardShen125/reeve)](https://github.com/EdwardShen125/reeve/releases) MIT · one Go binary, no cgo · macOS, Linux, Windows
 
-**16** MCP tools, all shipped · **859** tests, run on **3** OSes in CI · **1** Go binary, no cgo · installs in one line, upgrades itself from a signed release
+**16** MCP tools, all shipped · **873** tests, run on **3** OSes in CI · **1** Go binary, no cgo · installs in one line, upgrades itself from a signed release
 
 Quick links: [The problem](#the-problem) · [Who&nbsp;it&nbsp;is&nbsp;for](#who-it-is-for) · [Install](#install) · [Two&nbsp;machines&nbsp;in&nbsp;five&nbsp;commands](#two-machines-in-five-commands) · [Verbs](#verbs) · [Tools](#tools) · [Security](#security) · [Why&nbsp;not&nbsp;X](#why-not-x) · [Contracts](#contracts) · [Roadmap](#roadmap)  
 Docs: [CONTRIBUTING.md](CONTRIBUTING.md) · [DESIGN.md](DESIGN.md) · [PROTOCOL.md](PROTOCOL.md) · [ARCHITECTURE.md](ARCHITECTURE.md) · [THREAT_MODEL.md](THREAT_MODEL.md) · [Publishing&nbsp;a&nbsp;release](#publishing-a-release)
@@ -461,7 +461,7 @@ What users may rely on, in every version:
 
 ## Roadmap
 
-Landed: cards, placement, exec and delegate with approval routing, manifest-first transfer, pairing with signed requests, TLS listeners, discovery over mDNS, profiles and secrets in the OS keychain, doctor, setup and the device login, the signed self-update with its handoff and rollback, leases, and the daemon as a launchd, systemd or logon-task service; every `reeve.*` method of [PROTOCOL.md](PROTOCOL.md) section 7 is served, with a test per gate.
+Landed: cards, placement, exec and delegate with approval routing, manifest-first transfer with snapshotted, range-resumable pulls, pairing with signed requests, TLS listeners, discovery over mDNS, profiles and secrets in the OS keychain, doctor, setup and the device login, the signed self-update with its handoff and rollback, leases, and the daemon as a launchd, systemd or logon-task service; every `reeve.*` method of [PROTOCOL.md](PROTOCOL.md) section 7 is served, with a test per gate.
 
 Open:
 

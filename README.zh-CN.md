@@ -12,7 +12,7 @@ Reeve 是一个 MCP server：让 Claude Code、Codex 或任何 MCP client 在你
 
 [![CI](https://github.com/EdwardShen125/reeve/actions/workflows/ci.yml/badge.svg)](https://github.com/EdwardShen125/reeve/actions/workflows/ci.yml) [![Release](https://img.shields.io/github/v/release/EdwardShen125/reeve)](https://github.com/EdwardShen125/reeve/releases) MIT · 单个 Go 二进制，无 cgo · macOS、Linux、Windows
 
-**16** 个 MCP 工具，全部已发布 · **859** 个测试，CI 跑在 **3** 种 OS 上 · **1** 个 Go 二进制，无 cgo · 一行安装，从签名 release 自升级
+**16** 个 MCP 工具，全部已发布 · **873** 个测试，CI 跑在 **3** 种 OS 上 · **1** 个 Go 二进制，无 cgo · 一行安装，从签名 release 自升级
 
 快速导航：[问题所在](#问题所在) · [适合谁](#适合谁) · [安装](#安装) · [五条命令连起两台机器](#五条命令连起两台机器) · [命令](#命令) · [工具](#工具) · [安全](#安全) · [为什么不是&nbsp;X](#为什么不是-x) · [契约](#契约) · [路线图](#路线图)  
 文档：[CONTRIBUTING.md](CONTRIBUTING.md) · [DESIGN.md](DESIGN.md) · [PROTOCOL.md](PROTOCOL.md) · [ARCHITECTURE.md](ARCHITECTURE.md) · [THREAT_MODEL.md](THREAT_MODEL.md) · [发布一个版本](#发布一个版本)
@@ -463,7 +463,7 @@ minisign -Vm manifest.json -P <the key line>
 
 ## 路线图
 
-已落地：卡片、placement、带审批路由的 exec 和 delegate、manifest 先行的传输、带签名请求的配对、TLS 监听、mDNS 发现、profile 和系统钥匙串里的秘密、doctor、setup 和设备登录、带交接和回滚的签名自升级、租约，以及作为 launchd、systemd 或登录任务服务的守护进程；[PROTOCOL.md](PROTOCOL.md) 第 7 节的每个 `reeve.*` 方法都已实现，每道门一个测试。
+已落地：卡片、placement、带审批路由的 exec 和 delegate、manifest 先行的传输（拉取走快照、可断点续传）、带签名请求的配对、TLS 监听、mDNS 发现、profile 和系统钥匙串里的秘密、doctor、setup 和设备登录、带交接和回滚的签名自升级、租约，以及作为 launchd、systemd 或登录任务服务的守护进程；[PROTOCOL.md](PROTOCOL.md) 第 7 节的每个 `reeve.*` 方法都已实现，每道门一个测试。
 
 未完成：
 
