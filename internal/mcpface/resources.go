@@ -25,7 +25,7 @@ import (
 // artifacts and the artifacts each one left; one template,
 // reeve://job/{jobId}/artifact/{+name}, that reads an artifact one page
 // at a time; and the file templates, reeve://home{+path} and
-// reeve://file{+path} on a daemon and reeve://node/{target}/… on a
+// reeve://file{+path} on a daemon and reeve://node/{target}/... on a
 // proxy, that read one file on a node one page at a time, a page being
 // at most InlineMax bytes. The paging facts ride the answer's
 // _meta.reeve: size, offset, the nextOffset while a page remains, and
@@ -127,7 +127,7 @@ type FilesBackend interface {
 	// they are listed.
 	FileTemplates() []string
 	// FilePage answers the page of the file at path, spelled as a pull's
-	// paths entry (home://…, ~/… or an absolute path; a relative one is
+	// paths entry (home://..., ~/... or an absolute path; a relative one is
 	// under the home), that starts at offset: at most InlineMax bytes,
 	// read from the file as it is. target names the node on a proxy and is
 	// empty on a daemon.
@@ -137,7 +137,7 @@ type FilesBackend interface {
 var jobIDRE = regexp.MustCompile(`^[A-Za-z0-9_-]{1,128}$`)
 
 // fileResourceDescription is what every file template says of itself.
-const fileResourceDescription = "One file on the node by its path, a page of at most 1 MiB: text when the bytes are text, blob otherwise, read under the pull's policy (PROTOCOL 8.4). _meta.reeve carries size, offset, nextOffset and url, a signed download for the whole file while it is under transfer.maxFileBytes; page with _meta.reeve.offset in the request. The file is read as it is: a file being written moves under the paging, and pull is the way to fetch a whole file verified against its manifest."
+const fileResourceDescription = "One file on the node by its path, a page of at most 1 MiB: text when the bytes are text, blob otherwise, read under the pull's policy (PROTOCOL 8.4). _meta.reeve carries size, offset, nextOffset and pageSha256 of the bytes carried, and on a daemon url, a signed download for the whole file while it is under transfer.maxFileBytes (a proxy answers none); page with _meta.reeve.offset in the request. The file is read as it is: a file being written moves under the paging, and pull is the way to fetch a whole file verified against its manifest."
 
 // fileTemplates are the four file templates the face knows, by the name
 // and title each is listed under. A backend naming anything else is

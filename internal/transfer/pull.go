@@ -84,6 +84,9 @@ func (s *Store) checkPullPaths(root string, paths []string) ([]pullSource, *wire
 		if info.IsDir() {
 			return nil, paramErr("path", "%s is a directory; list its files", p)
 		}
+		if !info.Mode().IsRegular() {
+			return nil, paramErr("path", "%s is not a regular file: a socket, a device or a pipe names no bytes to copy", p)
+		}
 		if rule := s.SensitivePath(p); rule != "" {
 			return nil, denied("transfer.sensitive", "%s matches the sensitive deny list (%s); exclude it or allow it in policy.transfer.sensitiveExtra", p, rule)
 		}
@@ -153,7 +156,9 @@ func Walk(dir string, skip func(rel string) bool) ([]string, error) {
 			}
 			return nil
 		}
-		if d.IsDir() {
+		// A directory, a link, a socket or a device is no file to list: the
+		// file a link points at is named by its own path.
+		if !d.Type().IsRegular() {
 			return nil
 		}
 		out = append(out, rel)

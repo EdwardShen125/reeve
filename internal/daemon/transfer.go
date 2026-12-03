@@ -185,11 +185,15 @@ func (s *Server) handleTransferMethod(req *wire.Request, principal wire.Principa
 			JobID  string `json:"jobId"`
 			Name   string `json:"name"`
 			Offset int64  `json:"offset"`
+			// URL false is the stdio proxy, which would only drop the
+			// signed download: none is signed, and a running job's large
+			// artifact is not snapshotted for it.
+			URL *bool `json:"url"`
 		}
 		if e := wire.DecodeParams(req, &p); e != nil {
 			return nil, e
 		}
-		return s.resourcesRead(principal, p.JobID, p.Name, p.Offset)
+		return s.resourcesRead(principal, p.JobID, p.Name, p.Offset, p.URL == nil || *p.URL)
 	case "reeve.resources.file":
 		// A large file's first page opens a pull to sign: sweep first, as
 		// a pull does. target is the proxy's routing, accepted and unused
@@ -604,13 +608,7 @@ func pullRootFor(paths []string) (string, *wire.Error) {
 	if len(rel) > 0 {
 		return "", wire.Errf(wire.CodeInvalidParams, "cwd", "a relative path needs a cwd beside an absolute one: %s", quoted(rel))
 	}
-	root := ""
-	for _, p := range abs {
-		d := filepath.ToSlash(filepath.Dir(p))
-		if root == "" || strings.Count(d, "/") < strings.Count(root, "/") {
-			root = d
-		}
-	}
+	root := shallowestDir(abs)
 	for _, p := range abs {
 		if escapesPath(filepath.FromSlash(root), filepath.FromSlash(p)) {
 			return "", wire.Errf(wire.CodeInvalidParams, "cwd", "%s is not under %s: pull the files of one directory at a time, or name the cwd", p, root)
@@ -619,10 +617,40 @@ func pullRootFor(paths []string) (string, *wire.Error) {
 	return root, nil
 }
 
+// shallowestDir is the directory of the fewest path components among the
+// paths' directories, ties by the first spelled: the root a pull of
+// absolute paths reads under. A component count, not a slash count, so a
+// drive root (C:/) is shallower than its subdirectory whatever the
+// order the paths came in.
+func shallowestDir(paths []string) string {
+	root := ""
+	best := 0
+	for _, p := range paths {
+		d := filepath.ToSlash(filepath.Dir(p))
+		n := len(fields(d))
+		if root == "" || n < best {
+			root, best = d, n
+		}
+	}
+	return root
+}
+
+// fields is a slash path's non-empty components.
+func fields(p string) []string {
+	var out []string
+	for _, f := range strings.Split(p, "/") {
+		if f != "" {
+			out = append(out, f)
+		}
+	}
+	return out
+}
+
 // expandGlob lists the files under root that the glob names, each as its
 // slash-relative path to root in the walk's lexical order, through
-// transfer.MatchGlob: directories are skipped whatever their names, and
-// a secret-looking name is skipped as a pull by job leaves it. The walk
+// transfer.MatchGlob: directories, links and other entries that are no
+// regular file are skipped whatever their names, and a secret-looking
+// name is skipped as a pull by job leaves it. The walk
 // starts where the pattern's literal prefix ends (`sub/*.txt` never reads
 // the rest of cwd; `**` reads all of it), stops once limit+1 files are
 // collected, so a glob over a tree of any size is refused as more than
@@ -654,7 +682,9 @@ func (s *Server) expandGlob(root, cwd, pattern string, limit int) ([]string, *wi
 		if time.Since(began) > globWalkDeadline {
 			return errGlobWalk
 		}
-		if d.IsDir() {
+		// A directory, a link, a socket or a device names no file to copy:
+		// the file a link points at is pulled by its real path.
+		if !d.Type().IsRegular() {
 			return nil
 		}
 		rel, err := filepath.Rel(root, p)
@@ -753,7 +783,7 @@ func resolveUnder(root, p string) (real, rel string, e *wire.Error) {
 	if herr != nil {
 		return "", "", outside("%s resolves outside the allowed roots", p)
 	}
-	if info, serr := os.Stat(real); serr != nil || info.IsDir() {
+	if info, serr := os.Stat(real); serr != nil || !info.Mode().IsRegular() {
 		return "", "", wire.Errf(wire.CodeInvalidParams, "path", "%s is not a file", p)
 	}
 	// The policy matched the path, not where its symlinks point.

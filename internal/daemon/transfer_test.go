@@ -947,7 +947,7 @@ func TestTransferPullByAJobsArtifactsIsInPlaceOnceEnded(t *testing.T) {
 
 // A snapshot lives policy.transfer.pullTTL: the pull's expiresAt is a TTL
 // from now, and the status reads expired once it passed.
-func TestTransferPullTTLFromConfig(t *testing.T) {
+func TestTransferPullTakesItsTTLFromConfig(t *testing.T) {
 	x := newXferSrv(t, surfaceResolver{}, func(c *config.Config) { c.Policy.Transfer.PullTTL = config.Duration(time.Hour) })
 	writeHome(t, "jobs/t-1/out/a.txt", "alpha", 0o644)
 	out, e := ownerRPC(t, x, "reeve.transfer.pull", map[string]any{"paths": []string{"home://jobs/t-1/out/a.txt"}})
@@ -1465,5 +1465,74 @@ func TestTransferPullOfAbsolutePathsNeedsNoCwd(t *testing.T) {
 	}
 	if files = out["manifest"].(map[string]any)["files"].([]any); len(files) != 2 || files[0].(map[string]any)["path"] != "artifacts/elsewhere/c.log" || files[1].(map[string]any)["path"] != "artifacts/pullsrc/a.log" {
 		t.Fatalf("relative to the cwd: %v", files)
+	}
+}
+
+// A glob skips what is no regular file: a link to a directory, a link to
+// a file and a dangling link under cwd keep a pull of ** whole, and a
+// link to a directory named directly is not a file either.
+func TestTransferPullGlobSkipsLinksAndOtherNonFiles(t *testing.T) {
+	x := newXferSrv(t, surfaceResolver{}, nil)
+	writeHome(t, "jobs/t-1/out/a.txt", "alpha", 0o644)
+	writeHome(t, "jobs/t-1/out/sub/b.txt", "beta", 0o644)
+	writeHome(t, "private/keep.txt", "k", 0o644)
+	for _, l := range [][2]string{{"jobs/t-1/out/linkdir", "private"}, {"jobs/t-1/out/link.txt", "private/keep.txt"}, {"jobs/t-1/out/dangling", "nowhere"}} {
+		if err := os.Symlink(homePath(t, l[1]), homePath(t, l[0])); err != nil {
+			t.Fatal(err)
+		}
+		defer os.Remove(homePath(t, l[0])) //nolint:errcheck // best effort
+	}
+	out, e := pullPaths(t, x, "home://jobs/t-1/out", "**")
+	if e != nil {
+		t.Fatalf("** with links under cwd: %v", e)
+	}
+	if got := manifestPaths(out); strings.Join(got, ",") != "a.txt,sub/b.txt" {
+		t.Fatalf("**: %v", got)
+	}
+	if _, e := pullPaths(t, x, "home://jobs/t-1/out", "linkdir"); e == nil || e.Code != wire.CodeInvalidParams || e.Data.Reason != "path" || !strings.Contains(e.Message, "is not a file") {
+		t.Fatalf("a link to a directory named directly: %v", e)
+	}
+	// A job's artifacts by glob are listed the same way: a link among them
+	// is no artifact, and the pull of ** stays whole.
+	writeArtifact(t, x.home, "j-1/out/a.txt", "alpha", 0o644)
+	writeArtifact(t, x.home, "j-1/out/sub/b.txt", "beta", 0o644)
+	if err := os.Symlink("..", filepath.Join(x.home, "artifacts", "j-1", "out", "linkdir")); err != nil {
+		t.Fatal(err)
+	}
+	if err := x.s.opt.Jobs.PutJob(wire.Job{JobID: "j-1", Op: "exec", State: wire.JobCompleted, Principal: "local"}); err != nil {
+		t.Fatal(err)
+	}
+	jobOut, e := ownerRPC(t, x, "reeve.transfer.pull", map[string]any{"jobId": "j-1", "glob": "**"})
+	if e != nil {
+		t.Fatalf("** over artifacts with a link: %v", e)
+	}
+	if got := manifestPaths(jobOut); strings.Join(got, ",") != "out/a.txt,out/sub/b.txt" {
+		t.Fatalf("** over the artifacts: %v", got)
+	}
+}
+
+// The root of absolute paths is the directory of the fewest components,
+// whatever the order: a drive root is shallower than its subdirectory.
+func TestShallowestDirIsOrderIndependent(t *testing.T) {
+	dir := func(p string) string { return filepath.ToSlash(filepath.Dir(p)) }
+	for _, tc := range []struct {
+		paths []string
+		want  string
+	}{
+		{[]string{"C:/x/a.txt", "C:/b.txt"}, dir("C:/b.txt")},
+		{[]string{"C:/b.txt", "C:/x/a.txt"}, dir("C:/b.txt")},
+		{[]string{"/var/log/a.log", "/var/b.log"}, "/var"},
+		{[]string{"/var/b.log", "/var/log/a.log"}, "/var"},
+		{[]string{"/a"}, "/"},
+		// A tie by slashes that only components settle, both ways round.
+		{[]string{"/a.log", "/a/b.log"}, "/"},
+		{[]string{"/a/b.log", "/a.log"}, "/"},
+	} {
+		if got := shallowestDir(tc.paths); got != tc.want {
+			t.Errorf("%v: %q, want %q", tc.paths, got, tc.want)
+		}
+	}
+	if runtime.GOOS == "windows" && shallowestDir([]string{"C:/x/a.txt", "C:/b.txt"}) != "C:/" {
+		t.Errorf("a drive root on windows: %q", shallowestDir([]string{"C:/x/a.txt", "C:/b.txt"}))
 	}
 }

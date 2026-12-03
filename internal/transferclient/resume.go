@@ -5,6 +5,7 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"errors"
+	"fmt"
 	"hash"
 	"io"
 	"io/fs"
@@ -14,6 +15,7 @@ import (
 	"runtime"
 	"strconv"
 	"strings"
+	"syscall"
 
 	"github.com/EdwardShen125/reeve/internal/wire"
 )
@@ -95,6 +97,9 @@ func (c *Client) download(ctx context.Context, u pullURL, target string, f wire.
 			if err := tmp.Close(); err != nil {
 				return transferErr("dest", "%s: %v", u.Path, err)
 			}
+			// The bytes are the file's: whatever keeps them from
+			// landing, they are worth the next attempt.
+			keep = true
 			return c.land(part, target, u.Path, f)
 		}
 		// Not the file's bytes: the partial is removed, and the
@@ -136,8 +141,8 @@ func (c *Client) download(ctx context.Context, u pullURL, target string, f wire.
 	case resp.StatusCode == http.StatusOK:
 		defer func() { _ = resp.Body.Close() }()
 		if n > 0 {
-			// The target would not resume (a pull served in place, or
-			// an ETag that changed): the partial starts over.
+			// The target would not resume (an ETag that changed, or a
+			// push's file, which streams): the partial starts over.
 			if err := rewind(tmp); err != nil {
 				return transferErr("dest", "%s: %v", u.Path, err)
 			}
@@ -147,7 +152,13 @@ func (c *Client) download(ctx context.Context, u pullURL, target string, f wire.
 		defer func() { _ = resp.Body.Close() }()
 		// The target confirmed the partial's bytes are the file's
 		// prefix (If-Range): they hash first, then the rest streams
-		// after them.
+		// after them. The rest must start where the partial ends: a
+		// range from elsewhere is not the file's continuation, and
+		// the bytes held are no proof against it.
+		if start, total, err := contentRange(resp); err != nil || start != n || (total >= 0 && total != f.Size) {
+			keep = true
+			return transferErr("pull_read", "%s: the target answered bytes from %d for a range from %d of %d (%v)", u.Path, start, n, f.Size, err)
+		}
 		if _, err := tmp.Seek(0, io.SeekStart); err != nil {
 			return transferErr("dest", "%s: %v", u.Path, err)
 		}
@@ -158,6 +169,13 @@ func (c *Client) download(ctx context.Context, u pullURL, target string, f wire.
 			return transferErr("dest", "%s: %v", u.Path, err)
 		}
 	default:
+		// An answer that is neither the file nor its rest (a URL that
+		// expired, a snapshot the store dropped, the target busy or
+		// failing) proves nothing about the bytes held: they stay for
+		// the next pull, which asks for a fresh URL. A 416 says the
+		// file is shorter than the partial: that one is not the file's
+		// prefix and goes.
+		keep = n > 0 && resp.StatusCode != http.StatusRequestedRangeNotSatisfiable
 		return errorAnswer(resp)
 	}
 	tick := func(int64) {}
@@ -186,7 +204,33 @@ func (c *Client) download(ctx context.Context, u pullURL, target string, f wire.
 	if got := sum(h); got != want {
 		return transferErr("pull_hash", "%s does not match its sha256 (%s)", u.Path, want)
 	}
+	// The bytes are the file's: whatever keeps them from landing, they
+	// are worth the next attempt.
+	keep = true
 	return c.land(part, target, u.Path, f)
+}
+
+// contentRange reads a 206's Content-Range: bytes start-end/total, the
+// total -1 when the target wrote * (unknown): the size check decides then.
+func contentRange(resp *http.Response) (start, total int64, err error) {
+	v := resp.Header.Get("Content-Range")
+	i := strings.IndexByte(v, '/')
+	if !strings.HasPrefix(v, "bytes ") || i < 0 {
+		return 0, 0, fmt.Errorf("no Content-Range on a 206")
+	}
+	span := v[len("bytes "):i]
+	dash := strings.IndexByte(span, '-')
+	if dash < 0 {
+		return 0, 0, fmt.Errorf("Content-Range %q", v)
+	}
+	if start, err = strconv.ParseInt(span[:dash], 10, 64); err != nil {
+		return 0, 0, err
+	}
+	if v[i+1:] == "*" {
+		return start, -1, nil
+	}
+	total, err = strconv.ParseInt(v[i+1:], 10, 64)
+	return start, total, err
 }
 
 // streamBody copies at most limit bytes of body into w, ticking after
@@ -219,10 +263,15 @@ func streamBody(w io.Writer, body io.Reader, limit int64, tick func(done int64))
 }
 
 // land moves a verified partial onto its target with the manifest's
-// mode, after the tick that says everything landed.
+// mode, after the tick that says everything landed. A target that appeared
+// under dest during the download is not replaced: dest_exists, as the
+// pull's first check answers it, and the verified partial stays beside it.
 func (c *Client) land(part, target, p string, f wire.ManifestFile) error {
 	if c.Progress != nil {
 		c.Progress(PullProgress{Path: p, Done: f.Size, Total: f.Size})
+	}
+	if _, err := os.Lstat(target); err == nil {
+		return destExists(p, target)
 	}
 	if runtime.GOOS != "windows" {
 		mode := fs.FileMode(f.Mode & 0o777)
@@ -233,10 +282,35 @@ func (c *Client) land(part, target, p string, f wire.ManifestFile) error {
 			return transferErr("dest", "%s: %v", p, err)
 		}
 	}
+	// A hard link onto the target refuses one that appeared since the
+	// look, atomically, where the filesystem has hard links; elsewhere
+	// the rename replaces, as a pull's landing always did.
+	if err := os.Link(part, target); err == nil {
+		if err := os.Remove(part); err != nil {
+			return transferErr("dest", "%s landed, its partial stayed: %v", p, err)
+		}
+		return nil
+	} else if errors.Is(err, fs.ErrExist) {
+		return destExists(p, target)
+	} else if !noLinks(err) {
+		return transferErr("dest", "%s: %v", p, err)
+	}
 	if err := os.Rename(part, target); err != nil {
 		return transferErr("dest", "%s: %v", p, err)
 	}
 	return nil
+}
+
+// destExists is land's answer to a target that is there already: the
+// pull's first check's reason; the verified partial stays beside it.
+func destExists(p, target string) error {
+	return transferErr("dest_exists", "%s appeared under %s during the download; pull into another directory", p, filepath.Dir(target))
+}
+
+// noLinks says the filesystem has no hard links for this landing (a FAT
+// or exFAT volume, a network share): the rename is the way then.
+func noLinks(err error) bool {
+	return errors.Is(err, fs.ErrPermission) || errors.Is(err, syscall.EPERM) || errors.Is(err, syscall.ENOTSUP) || errors.Is(err, syscall.EOPNOTSUPP) || errors.Is(err, syscall.EMLINK) || errors.Is(err, syscall.EXDEV)
 }
 
 // partialPath is the partial's name beside target.

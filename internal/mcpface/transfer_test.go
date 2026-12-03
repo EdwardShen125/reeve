@@ -49,7 +49,7 @@ func (f *progressTransfer) Pull(ctx context.Context, _ wire.Principal, _ PullReq
 // cannot say "dest, or txId alone": a pull by txId takes nothing else, a
 // new pull takes dest and one of a job or paths, waitSec is bounded, and
 // the schema itself requires nothing.
-func TestPullInputChecks(t *testing.T) {
+func TestPullChecksItsInput(t *testing.T) {
 	ctx := WithPrincipal(context.Background(), owner, true)
 	f := &fakeTransfer{}
 	cs := connect(t, ctx, f)
@@ -59,6 +59,9 @@ func TestPullInputChecks(t *testing.T) {
 	}{
 		{"txId with dest", "txId", map[string]any{"txId": "t-9", "dest": "/tmp/x"}},
 		{"txId with paths", "txId", map[string]any{"txId": "t-9", "paths": []any{"a.txt"}}},
+		{"txId with target", "txId", map[string]any{"txId": "t-9", "target": "mac-studio"}},
+		{"txId with glob", "txId", map[string]any{"txId": "t-9", "glob": "**/*"}},
+		{"txId with cwd", "txId", map[string]any{"txId": "t-9", "cwd": "home://"}},
 		{"no dest", "dest", map[string]any{"target": "mac-studio", "jobId": "j-1"}},
 		{"neither job nor paths", "paths", map[string]any{"target": "mac-studio", "dest": "/tmp/x"}},
 		{"both job and paths", "paths", map[string]any{"target": "mac-studio", "dest": "/tmp/x", "jobId": "j-1", "paths": []any{"a.txt"}}},

@@ -135,14 +135,14 @@ var pushTool = &mcp.Tool{
 
 var pullTool = &mcp.Tool{
 	Name:        ToolPull,
-	Description: "Fetch files from a node (PROTOCOL section 8.3): a job's artifacts by glob over their paths, or the paths under cwd on the node (a glob names many; a pull by paths is snapshotted on the node), each verified against its sha256 before it is written under dest, resuming a download cut before. Answers {status: done, files} when every file landed within waitSec, else {status: downloading, txId, files, bytes} while the pull goes on in the proxy: ask again with txId. Progress arrives as progress notifications.",
+	Description: "Fetch files from a node (PROTOCOL section 8.3): a job's artifacts by glob over their paths, or the paths under cwd on the node (a glob names many; a pull by paths is snapshotted on the node), each verified against its sha256 before it is written under dest, resuming a download cut before. Answers {status: done, files} when every file landed within waitSec; else {status: downloading, txId, files, bytes} while the pull goes on in the proxy: ask again with txId; or {status: failed, txId, files, error} when it ended on an error. Progress arrives as progress notifications.",
 	Annotations: &mcp.ToolAnnotations{ReadOnlyHint: false, DestructiveHint: boolPtr(false), IdempotentHint: false, OpenWorldHint: boolPtr(false)},
 	InputSchema: schema(map[string]any{
 		"target":  stringProperty("node name or node id"),
 		"jobId":   stringProperty("the job whose artifacts to fetch, over their paths under the job"),
 		"glob":    stringProperty("which of the job's artifacts, over their paths under the job (\"**/*\" for all)"),
 		"paths":   arrayProperty("files under cwd on the node, each a relative path or a glob (* ? [; ** for every depth), or an absolute path", "string"),
-		"cwd":     stringProperty("home://... or an absolute path on the node; the node's home when empty"),
+		"cwd":     stringProperty("home://... or an absolute path on the node; the node's home when empty, or the shallowest directory of the paths when every one is absolute"),
 		"dest":    stringProperty("the local directory to write them under, an absolute path"),
 		"txId":    stringProperty("the txId of a pull that answered downloading: asks its state, waits waitSec more"),
 		"waitSec": integerProperty("how long to wait for the last byte before the answer says downloading (0 to 600; 60 when omitted; 0 answers once the manifest is known)"),
@@ -182,8 +182,8 @@ func (f *face) pull(ctx context.Context, req *mcp.CallToolRequest, in PullReques
 	// txId: the shape is checked here, before the backend.
 	switch {
 	case in.TxID != "":
-		if in.JobID != "" || len(in.Paths) > 0 || in.Dest != "" {
-			return failure(wire.NewError(wire.CodeInvalidParams, "txId", "a pull by txId takes no job, paths or dest"))
+		if in.Target != "" || in.JobID != "" || in.Glob != "" || len(in.Paths) > 0 || in.Cwd != "" || in.Dest != "" {
+			return failure(wire.NewError(wire.CodeInvalidParams, "txId", "a pull by txId takes no target, job, glob, paths, cwd or dest"))
 		}
 	case in.Dest == "":
 		return failure(wire.NewError(wire.CodeInvalidParams, "dest", "name the directory to write under"))

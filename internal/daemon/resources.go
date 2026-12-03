@@ -199,7 +199,9 @@ func (s *Server) allowPull(principal wire.Principal, policyPaths []string) *wire
 // running job's through a snapshot, an ended job's in place), unless
 // the store would not take it (over transfer.maxFileBytes): that one is
 // read in pages only.
-func (s *Server) resourcesRead(principal wire.Principal, jobID, name string, offset int64) (mcpface.ArtifactPage, *wire.Error) {
+// A caller that takes no URL (wantURL false) opens no pull: nothing is
+// copied for a page it reads inline.
+func (s *Server) resourcesRead(principal wire.Principal, jobID, name string, offset int64, wantURL bool) (mcpface.ArtifactPage, *wire.Error) {
 	if e := s.resourcesReady(); e != nil {
 		return mcpface.ArtifactPage{}, e
 	}
@@ -218,7 +220,13 @@ func (s *Server) resourcesRead(principal wire.Principal, jobID, name string, off
 		s.auditTransfer(principal, "pull", "refused", e.Message, e.Data.Rule)
 		return mcpface.ArtifactPage{}, e
 	}
-	if rule := s.transfers().SensitivePath(name); rule != "" {
+	// The name asked for and the file it is are both checked: a link under
+	// the root aliasing a secret names no secret, and reads one.
+	rule := s.transfers().SensitivePath(name)
+	if rule == "" {
+		rule = s.transfers().SensitivePath(filepath.ToSlash(rel))
+	}
+	if rule != "" {
 		e := sensitiveRefusal(name, rule)
 		s.auditTransfer(principal, "pull", "refused", e.Message, e.Data.Rule)
 		return mcpface.ArtifactPage{}, e
@@ -244,10 +252,13 @@ func (s *Server) resourcesRead(principal wire.Principal, jobID, name string, off
 	if err != nil {
 		return mcpface.ArtifactPage{}, s.internal(err)
 	}
-	if size > mcpface.InlineMax && offset == 0 && size <= int64(s.opt.Config.Policy.Transfer.MaxFileBytes) {
+	if wantURL && size > mcpface.InlineMax && offset == 0 && size <= int64(s.opt.Config.Policy.Transfer.MaxFileBytes) {
 		url, e := s.signedArtifact(principal, jobID, root, filepath.ToSlash(rel))
 		if e != nil {
-			return mcpface.ArtifactPage{}, e
+			// The page was read and the read was allowed: the download
+			// the store refused is signedArtifact's audit row, and the
+			// next pull says why.
+			url = ""
 		}
 		page.URL = url
 	} else {
@@ -393,7 +404,13 @@ func (s *Server) resourcesFileRead(principal wire.Principal, path string, offset
 		s.auditTransfer(principal, "pull", "refused", e.Message, e.Data.Rule)
 		return mcpface.FilePage{}, e
 	}
-	if rule := s.transfers().SensitivePath(entry); rule != "" {
+	// The entry asked for and the file it is are both checked: a link
+	// aliasing a secret names no secret, and reads one.
+	rule := s.transfers().SensitivePath(entry)
+	if rule == "" {
+		rule = s.transfers().SensitivePath(filepath.ToSlash(rel))
+	}
+	if rule != "" {
 		e := sensitiveRefusal(entry, rule)
 		s.auditTransfer(principal, "pull", "refused", e.Message, e.Data.Rule)
 		return mcpface.FilePage{}, e
@@ -422,7 +439,10 @@ func (s *Server) resourcesFileRead(principal wire.Principal, path string, offset
 	if wantURL && size > mcpface.InlineMax && offset == 0 && size <= int64(s.opt.Config.Policy.Transfer.MaxFileBytes) {
 		url, e := s.signedFile(principal, root, filepath.ToSlash(rel))
 		if e != nil {
-			return mcpface.FilePage{}, e
+			// The page was read and the read was allowed: the download
+			// the store refused is signedArtifact's audit row, and the
+			// next pull says why.
+			url = ""
 		}
 		page.URL = url
 	} else {
@@ -474,13 +494,17 @@ func readFilePage(real string, size, offset int64, path string) (mcpface.FilePag
 	defer f.Close() //nolint:errcheck // read-only
 	n := min(size-offset, mcpface.InlineMax)
 	page := mcpface.FilePage{Size: size, Offset: offset}
+	// An empty page (an empty file's) carries the digest of no bytes, as
+	// every page carries the digest of what it holds.
+	buf := make([]byte, n)
 	if n > 0 {
-		buf := make([]byte, n)
 		if _, err := f.ReadAt(buf, offset); err != nil {
 			return mcpface.FilePage{}, err
 		}
-		sum := sha256.Sum256(buf)
-		page.PageSHA256 = "sha256:" + hex.EncodeToString(sum[:])
+	}
+	sum := sha256.Sum256(buf)
+	page.PageSHA256 = "sha256:" + hex.EncodeToString(sum[:])
+	if n > 0 {
 		if utf8.Valid(buf) {
 			page.Text = string(buf)
 		} else {

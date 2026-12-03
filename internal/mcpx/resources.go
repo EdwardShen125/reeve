@@ -42,11 +42,14 @@ func (b *Backend) Artifacts(ctx context.Context, _ wire.Principal, jobID string)
 // off the contract is an internal_error rather than a half answer.
 func (b *Backend) ArtifactPage(ctx context.Context, _ wire.Principal, jobID, name string, offset int64) (mcpface.ArtifactPage, error) {
 	var page mcpface.ArtifactPage
+	// No URL is asked for: the proxy answers none, and the node copies
+	// nothing for a running job's large artifact.
 	if err := b.callOn(ctx, b.clientFor(jobID), "reeve.resources.read", struct {
 		JobID  string `json:"jobId"`
 		Name   string `json:"name"`
 		Offset int64  `json:"offset"`
-	}{jobID, name, offset}, &page); err != nil {
+		URL    bool   `json:"url"`
+	}{jobID, name, offset, false}, &page); err != nil {
 		return mcpface.ArtifactPage{}, err
 	}
 	if err := checkPage(jobID, name, offset, &page); err != nil {

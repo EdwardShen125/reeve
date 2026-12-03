@@ -288,3 +288,55 @@ func entryNames(t *testing.T, dir string) string {
 	}
 	return strings.Join(names, ",")
 }
+
+// A copy in progress is no orphan: the record goes down before the first
+// byte and is refreshed while the copy goes on, so a sweep past
+// ReceivingTTL during the copy spares the snapshot and its manifest is
+// whole.
+func TestBeginPullSnapshotSurvivesASweepDuringTheCopy(t *testing.T) {
+	s, c, home := newStore(t, Config{})
+	root := t.TempDir()
+	for _, f := range []string{"a.txt", "b.txt", "c.txt"} {
+		writeFile(t, root, f, f, 0o644)
+	}
+	var swept []string
+	copyHook = func() {
+		// A week by the store's clock between two buffers, and the
+		// directory's own mtime set two hours before that clock: past
+		// ReceivingTTL by the date and by the mtime, whatever the wall
+		// clock says.
+		c.Advance(7 * 24 * time.Hour)
+		old := c.Now().Add(-2 * time.Hour)
+		if entries, _ := os.ReadDir(transfersDir(home)); len(entries) == 1 {
+			if err := os.Chtimes(filepath.Join(transfersDir(home), entries[0].Name()), old, old); err != nil {
+				t.Errorf("the directory's mtime: %v", err)
+			}
+		} else {
+			t.Errorf("transfers/ holds %d entries during the copy, want the one", len(entries))
+		}
+		gone, err := s.Sweep()
+		if err != nil {
+			t.Errorf("sweep during the copy: %v", err)
+		}
+		swept = append(swept, gone...)
+	}
+	defer func() { copyHook = nil }()
+	rec, e := s.BeginPullSnapshot("local", root, []string{"a.txt", "b.txt", "c.txt"})
+	if e != nil {
+		t.Fatalf("snapshot: %v", e)
+	}
+	for _, id := range swept {
+		if id == rec.TransferID {
+			t.Fatalf("the sweep removed the snapshot in progress (gone %v)", swept)
+		}
+	}
+	if rec.State != StateCommitted || len(rec.Manifest.Files) != 3 {
+		t.Fatalf("record %s with %d files", rec.State, len(rec.Manifest.Files))
+	}
+	for _, f := range rec.Manifest.Files {
+		info, err := os.Stat(filepath.Join(transfersDir(home), rec.TransferID, "snap", f.Path))
+		if err != nil || info.Size() != f.Size {
+			t.Fatalf("%s after the copy: %v", f.Path, err)
+		}
+	}
+}

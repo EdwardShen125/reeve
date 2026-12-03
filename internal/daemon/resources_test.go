@@ -1244,3 +1244,101 @@ func TestResourcesServeAnExecJobsOwnArtifacts(t *testing.T) {
 		t.Fatalf("GET: %d %q", resp.StatusCode, body)
 	}
 }
+
+// A link under the roots aliasing a secret is refused as the secret is:
+// the name asked for and the file it is are both against the deny list,
+// the policy allowing the secret's directory changes nothing, the page is
+// never read, and the refusal is audited.
+func TestResourcesFileRefusesASecretThroughALink(t *testing.T) {
+	x := newXferSrv(t, surfaceResolver{}, nil)
+	x.s.opt.Policy = fileRules(t, x, "home://logs/*", "home://secrets/*")
+	writeHome(t, "secrets/.env", "TOKEN=secret\n", 0o600)
+	writeHome(t, "logs/a.log", "alpha\n", 0o644)
+	if err := os.Symlink(homePath(t, "secrets/.env"), homePath(t, "logs/alias.txt")); err != nil {
+		t.Fatal(err)
+	}
+	page, e := fileRPC(t, x.ctl, "home://logs/alias.txt", 0)
+	if e == nil || e.Code != wire.CodePolicyDenied || e.Data.Rule != "transfer.sensitive" || !strings.Contains(e.Message, "home://logs/alias.txt") {
+		t.Fatalf("a link to a secret: %+v", e)
+	}
+	if page.Text != "" || page.Blob != nil {
+		t.Fatalf("the secret was read: %q", page.Text)
+	}
+	if row := lastAuditRow(t, x); row.Kind != "transfer" || row.Op != "pull" || row.Outcome != "refused" {
+		t.Fatalf("audit %+v", row)
+	}
+	// A job's artifact through a link, the same way.
+	putJob(t, x, "j-1", identity.Owner.Subject, time.Now())
+	writeArtifact(t, x.home, "j-1/.env", "TOKEN=secret\n", 0o600)
+	writeArtifact(t, x.home, "j-1/out/real.txt", "r\n", 0o644)
+	if err := os.Symlink(filepath.Join(x.home, "artifacts", "j-1", ".env"), filepath.Join(x.home, "artifacts", "j-1", "out", "alias.txt")); err != nil {
+		t.Fatal(err)
+	}
+	if p, e := readRPC(t, x.ctl, "j-1", "out/alias.txt", 0); e == nil || e.Data.Rule != "transfer.sensitive" || p.Text != "" {
+		t.Fatalf("an artifact through a link: %+v %v", p, e)
+	}
+}
+
+// An empty file's page carries the digest of no bytes, as every page
+// carries the digest of what it holds.
+func TestResourcesFileOfAnEmptyFileCarriesTheEmptyDigest(t *testing.T) {
+	x := newXferSrv(t, surfaceResolver{}, nil)
+	x.s.opt.Policy = fileRules(t, x, "home://logs/*")
+	writeHome(t, "logs/empty.log", "", 0o644)
+	page, e := fileRPC(t, x.ctl, "home://logs/empty.log", 0)
+	if e != nil {
+		t.Fatal(e)
+	}
+	if page.Size != 0 || page.Text != "" || page.Blob != nil || page.PageSHA256 != "sha256:e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855" {
+		t.Fatalf("page %+v", page)
+	}
+}
+
+// A page the read was allowed answers with no URL when the store refuses
+// the download (here over transfer.maxBytes): the page is not lost with
+// the URL, and the refusal is audited; the next pull says why.
+func TestResourcesFileAnswersThePageWhenTheStoreRefusesTheDownload(t *testing.T) {
+	x := newXferSrv(t, surfaceResolver{}, func(c *config.Config) {
+		c.Policy.Transfer.MaxBytes = mcpface.InlineMax + 1
+	})
+	x.s.opt.Policy = fileRules(t, x, "home://logs/*")
+	body := strings.Repeat("y", 2*mcpface.InlineMax)
+	writeHome(t, "logs/big.log", body, 0o644)
+	page, e := fileRPC(t, x.ctl, "home://logs/big.log", 0)
+	if e != nil {
+		t.Fatalf("the page: %v", e)
+	}
+	if page.URL != "" || page.Text != body[:mcpface.InlineMax] || page.Size != int64(len(body)) || page.NextOffset != mcpface.InlineMax {
+		t.Fatalf("page url %q size %d next %d text %d", page.URL, page.Size, page.NextOffset, len(page.Text))
+	}
+	if row := lastAuditRow(t, x); row.Kind != "transfer" || row.Op != "pull" || row.Outcome != "refused" || row.Rule != "transfer.maxBytes" {
+		t.Fatalf("audit %+v", row)
+	}
+	if entries, _ := os.ReadDir(transfer.Dir(x.home)); len(entries) != 0 {
+		t.Fatalf("a refused download stored %v", entries)
+	}
+}
+
+// A caller that asks no URL for an artifact (the stdio proxy, which would
+// only drop it) gets none, and a running job's large artifact is not
+// snapshotted for it: nothing is copied on the node for a page read inline.
+func TestResourcesReadWithoutTheURLOpensNoPull(t *testing.T) {
+	x := newXferSrv(t, surfaceResolver{}, nil)
+	big := bytes.Repeat([]byte{'y'}, 2*mcpface.InlineMax)
+	writeArtifact(t, x.home, "j-run/out/big.log", string(big), 0o644)
+	putJobState(t, x, "j-run", identity.Owner.Subject, wire.JobWorking, time.Now())
+	_, resp := rpc(t, x.ctl, "", "reeve.resources.read", map[string]any{"jobId": "j-run", "name": "out/big.log", "offset": 0, "url": false}, nil)
+	if resp.Error != nil {
+		t.Fatal(resp.Error)
+	}
+	var page mcpface.ArtifactPage
+	if err := resultInto(t, resp, &page); err != nil {
+		t.Fatal(err)
+	}
+	if page.URL != "" || page.Text != string(big[:mcpface.InlineMax]) || page.NextOffset != mcpface.InlineMax {
+		t.Fatalf("page url %q next %d text %d", page.URL, page.NextOffset, len(page.Text))
+	}
+	if entries, _ := os.ReadDir(transfer.Dir(x.home)); len(entries) != 0 {
+		t.Fatalf("a page without a URL stored %v", entries)
+	}
+}

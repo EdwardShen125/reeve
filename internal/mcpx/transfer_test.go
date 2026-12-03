@@ -684,7 +684,7 @@ func TestPullByTxIDRefusesAnUnknownOne(t *testing.T) {
 // A download the target refuses ends the pull failed with the daemon's
 // error in the answer, nothing lands, and a call by txId afterwards
 // answers failed again, the face serving the failed object.
-func TestPullFailedAnswersTheError(t *testing.T) {
+func TestPullAnswersFailedWithTheError(t *testing.T) {
 	t.Setenv("HOME", t.TempDir())
 	files := []pullFile{{"out/a.txt", filler(128<<10, 4)}}
 	d := startPullDaemon(t, files, time.Millisecond)

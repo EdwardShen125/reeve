@@ -81,7 +81,8 @@ func TestSweepDropsTheLeastRecentlyReadSnapshotOverTheCap(t *testing.T) {
 	}
 
 	// A push in receiving and an in-place pull are never in gone, even
-	// with a cap of one byte: only the snapshot is dropped.
+	// with a cap of one byte: only the snapshot is dropped, and the only
+	// snapshot stays even alone over the cap until a newer one comes.
 	s, c, home := newStore(t, Config{StoreMaxBytes: 1})
 	push, e := s.Begin(DirectionPush, "local", manifestFor(t, map[string]string{"a.bin": strings.Repeat("a", 100)}, "a.bin"))
 	if e != nil {
@@ -93,8 +94,8 @@ func TestSweepDropsTheLeastRecentlyReadSnapshotOverTheCap(t *testing.T) {
 	}
 	snap := snapshotOf(t, s, c, root, "c.bin")
 	gone, err := s.Sweep()
-	if err != nil || !slices.Equal(gone, []string{snap}) {
-		t.Fatalf("gone %v %v, want only the snapshot %s", gone, err, snap)
+	if err != nil || len(gone) != 0 {
+		t.Fatalf("gone %v %v, want nothing while the snapshot is the only one", gone, err)
 	}
 	if r, e := s.Get(push.TransferID); e != nil || r.State != StateReceiving {
 		t.Fatalf("the push after the sweep: %+v %v", r, e)
@@ -102,11 +103,19 @@ func TestSweepDropsTheLeastRecentlyReadSnapshotOverTheCap(t *testing.T) {
 	if r, e := s.Get(inPlace.TransferID); e != nil || r.Snapshot || r.Source != root || r.State != StateCommitted {
 		t.Fatalf("the in-place pull after the sweep: snapshot %v source %s state %s (%v)", r.Snapshot, r.Source, r.State, e)
 	}
-	if _, e := s.Get(snap); e == nil {
-		t.Fatal("the snapshot survived a cap of one byte")
+	writeFile(t, root, "d.bin", strings.Repeat("d", 60), 0o644)
+	snap2 := snapshotOf(t, s, c, root, "d.bin")
+	if gone, err = s.Sweep(); err != nil || !slices.Equal(gone, []string{snap}) {
+		t.Fatalf("gone %v %v, want only the older snapshot %s", gone, err, snap)
 	}
-	if entries, _ := os.ReadDir(transfersDir(home)); len(entries) != 2 {
-		t.Fatalf("transfers/ holds %d entries, want the push and the pull", len(entries))
+	if _, e := s.Get(snap); e == nil {
+		t.Fatal("the older snapshot survived a cap of one byte")
+	}
+	if r, e := s.Get(snap2); e != nil || !r.Snapshot {
+		t.Fatalf("the newer snapshot: %+v %v", r, e)
+	}
+	if entries, _ := os.ReadDir(transfersDir(home)); len(entries) != 3 {
+		t.Fatalf("transfers/ holds %d entries, want the push, the pull and the newer snapshot", len(entries))
 	}
 }
 
@@ -189,5 +198,34 @@ func TestSweepRemovesOrphansAndOldTemporaries(t *testing.T) {
 	setMtime(t, young, old)
 	if gone, _ := s.Sweep(); !slices.Equal(gone, []string{"t-0ba987654321"}) {
 		t.Fatalf("a directory with an unparsable state.json stayed: gone %v", gone)
+	}
+}
+
+// The newest snapshot stays even alone over the cap: its signed URLs
+// were answered a moment ago, and the next snapshot evicts it.
+func TestSweepKeepsTheNewestSnapshotAloneOverTheCap(t *testing.T) {
+	root := t.TempDir()
+	writeFile(t, root, "c.bin", strings.Repeat("c", 150), 0o644)
+	s, c, _ := newStore(t, Config{StoreMaxBytes: 50})
+	id := snapshotOf(t, s, c, root, "c.bin")
+	c.Advance(time.Second)
+	gone, err := s.Sweep()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(gone) != 0 {
+		t.Fatalf("the only snapshot went: %v", gone)
+	}
+	if r, e := s.Get(id); e != nil || r.State != StateCommitted {
+		t.Fatalf("the only snapshot: %v", e)
+	}
+	writeFile(t, root, "d.bin", strings.Repeat("d", 60), 0o644)
+	next := snapshotOf(t, s, c, root, "d.bin")
+	gone, err = s.Sweep()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !slices.Equal(gone, []string{id}) || next == "" {
+		t.Fatalf("with a newer snapshot the old one goes: %v", gone)
 	}
 }

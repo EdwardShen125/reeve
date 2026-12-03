@@ -248,6 +248,9 @@ type Store struct {
 	// access is when a download last read a transfer (Touch), for the
 	// order the byte cap drops snapshots in; in memory only.
 	access map[string]time.Time
+	// copying holds the ids of the snapshots being copied in this
+	// process: a sweep spares them, whatever their record's date says.
+	copying map[string]bool
 }
 
 // Open is a store over <home>/transfers with the given limits. The
@@ -855,6 +858,7 @@ func (s *Store) Discard(id string) *wire.Error {
 	if err := os.RemoveAll(s.transferDir(id)); err != nil {
 		return internal(err)
 	}
+	delete(s.access, id)
 	return nil
 }
 
@@ -881,6 +885,12 @@ func (s *Store) Sweep() ([]string, error) {
 	var gone []string
 	var live []*Record
 	for _, r := range recs {
+		if s.copying[r.TransferID] {
+			// A snapshot's copy holds it in this process; its date is
+			// the copy's to settle.
+			live = append(live, r)
+			continue
+		}
 		// Expiry is a date, not a stored state (Get answers the same way).
 		if r.State != StateExpired && !s.Now().After(r.ExpiresAt) {
 			live = append(live, r)

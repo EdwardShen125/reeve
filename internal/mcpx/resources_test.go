@@ -186,7 +186,9 @@ func TestArtifactPagesThroughTheProxy(t *testing.T) {
 	if meta := pageMeta(t, res); !reflect.DeepEqual(meta, map[string]any{"size": 25.0, "offset": 0.0, "sha256": "sha256:aa", "nextOffset": 11.0}) {
 		t.Fatalf("_meta.reeve %v", meta)
 	}
-	if p := f.last("reeve.resources.read").Params; !reflect.DeepEqual(p, map[string]any{"jobId": "j-1", "name": "out/a.txt", "offset": float64(0)}) {
+	// The proxy asks for no URL (it would only drop it), so the node
+	// copies nothing for a running job's large artifact.
+	if p := f.last("reeve.resources.read").Params; !reflect.DeepEqual(p, map[string]any{"jobId": "j-1", "name": "out/a.txt", "offset": float64(0), "url": false}) {
 		t.Fatalf("the read params %v", p)
 	}
 	// The last page names none.
@@ -200,7 +202,7 @@ func TestArtifactPagesThroughTheProxy(t *testing.T) {
 	if meta := pageMeta(t, res); !reflect.DeepEqual(meta, map[string]any{"size": 25.0, "offset": 11.0, "sha256": "sha256:aa"}) {
 		t.Fatalf("the last page's _meta.reeve %v", meta)
 	}
-	if p := f.last("reeve.resources.read").Params; !reflect.DeepEqual(p, map[string]any{"jobId": "j-1", "name": "out/a.txt", "offset": float64(11)}) {
+	if p := f.last("reeve.resources.read").Params; !reflect.DeepEqual(p, map[string]any{"jobId": "j-1", "name": "out/a.txt", "offset": float64(11), "url": false}) {
 		t.Fatalf("the paged read params %v", p)
 	}
 	// A blob page.
@@ -226,7 +228,7 @@ func TestArtifactPagesThroughTheProxy(t *testing.T) {
 	if meta := pageMeta(t, res); meta["offset"] != float64(1048576) || meta["nextOffset"] != float64(2097152) {
 		t.Fatalf("the second blob page's _meta.reeve %v", meta)
 	}
-	if p := f.last("reeve.resources.read").Params; !reflect.DeepEqual(p, map[string]any{"jobId": "j-1", "name": "out/blob.bin", "offset": float64(1048576)}) {
+	if p := f.last("reeve.resources.read").Params; !reflect.DeepEqual(p, map[string]any{"jobId": "j-1", "name": "out/blob.bin", "offset": float64(1048576), "url": false}) {
 		t.Fatalf("the MiB read params %v", p)
 	}
 	if want := []string{"reeve.resources.read", "reeve.resources.read", "reeve.resources.read", "reeve.resources.read"}; !slices.Equal(f.methods(), want) {
@@ -347,7 +349,7 @@ func TestArtifactsOfAJobOnAnotherNodeAreAskedThere(t *testing.T) {
 			}
 			return map[string]any{"jobs": []mcpface.JobArtifacts{{JobID: "j-b", State: wire.JobCompleted, Artifacts: []mcpface.Artifact{{Name: "out/a.txt", Size: 11, MIMEType: "text/plain"}}}}}, nil
 		case "reeve.resources.read":
-			if !reflect.DeepEqual(params, map[string]any{"jobId": "j-b", "name": "out/a.txt", "offset": float64(0)}) {
+			if !reflect.DeepEqual(params, map[string]any{"jobId": "j-b", "name": "out/a.txt", "offset": float64(0), "url": false}) {
 				return nil, wire.Errf(wire.CodeInvalidParams, "invalid_params", "%s %v", method, params)
 			}
 			return mcpface.ArtifactPage{Size: 11, Offset: 0, SHA256: "sha256:dd", MIMEType: "text/plain", Text: "hello node"}, nil
@@ -493,7 +495,7 @@ func startFileDaemon(t *testing.T) (*fakeDaemon, map[string]mcpface.FilePage) {
 	return f, pages
 }
 
-// A file on a node is asked of that node: reeve://node/TESTBOX/home/…
+// A file on a node is asked of that node: reeve://node/TESTBOX/home/...
 // resolves the target to this node and asks its daemon for
 // reeve.resources.file with the path spelled as a pull's entry and the
 // offset, and the page comes back inline with its facts in _meta.reeve

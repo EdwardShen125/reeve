@@ -6,6 +6,7 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"errors"
+	"fmt"
 	"net/http"
 	"net/url"
 	"os"
@@ -453,5 +454,108 @@ func TestPullByPathsFromADaemon(t *testing.T) {
 	}
 	if st := x.status(t, res.TxID); st.State != "committed" {
 		t.Errorf("the transfer is %s", st.State)
+	}
+}
+
+// An answer that proves nothing about the bytes held (a URL that expired,
+// a snapshot the store dropped, the target busy or failing) leaves the
+// partial for the next pull, which asks for a fresh URL; a 416 says the
+// file is shorter than the partial, and that one goes.
+func TestPullKeepsAPartialOnAnAnswerThatProvesNothing(t *testing.T) {
+	body := patterned(1 << 20)
+	const held = 100 << 10
+	for _, tc := range []struct {
+		status int
+		kept   bool
+	}{{http.StatusForbidden, true}, {http.StatusNotFound, true}, {http.StatusTooManyRequests, true}, {http.StatusBadGateway, true}, {http.StatusRequestedRangeNotSatisfiable, false}} {
+		var log getLog
+		f := aFile(t, "data.bin", body, log.handle(func(w http.ResponseWriter, _ *http.Request) {
+			w.WriteHeader(tc.status)
+		}))
+		dest := filepath.Join(t.TempDir(), "dest")
+		target := filepath.Join(dest, "data.bin")
+		part := partialName(target, hexOf(body))
+		writeFile(t, part, string(body[:held]), 0o600)
+		_, err := f.client(t).Pull(context.Background(), transferclient.PullSource{JobID: "j-1", Glob: "**/*"}, dest)
+		if err == nil {
+			t.Fatalf("%d: the pull landed", tc.status)
+		}
+		if _, statErr := os.Stat(target); !errors.Is(statErr, os.ErrNotExist) {
+			t.Fatalf("%d: the target exists: %v", tc.status, statErr)
+		}
+		_, statErr := os.Stat(part)
+		if tc.kept && (statErr != nil || info(t, part).Size() != held) {
+			t.Fatalf("%d: the partial was not kept: %v", tc.status, statErr)
+		}
+		if !tc.kept && !errors.Is(statErr, os.ErrNotExist) {
+			t.Fatalf("%d: a partial the file is shorter than stayed: %v", tc.status, statErr)
+		}
+		if gets := log.headers(); len(gets) != 1 || gets[0].Get("Range") != "bytes="+strconv.Itoa(held)+"-" {
+			t.Fatalf("%d: the GETs: %v", tc.status, gets)
+		}
+	}
+}
+
+// info is the file's stat, or the test ends.
+func info(t *testing.T, path string) os.FileInfo {
+	t.Helper()
+	i, err := os.Stat(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return i
+}
+
+// A target that appeared under dest during the download is not replaced:
+// dest_exists, the target as it is, and the verified partial beside it.
+func TestPullRefusesATargetThatAppearedDuringTheDownload(t *testing.T) {
+	body := patterned(64 << 10)
+	dest := filepath.Join(t.TempDir(), "dest")
+	target := filepath.Join(dest, "data.bin")
+	f := aFile(t, "data.bin", body, func(w http.ResponseWriter, _ *http.Request) {
+		if err := os.MkdirAll(dest, 0o755); err != nil {
+			t.Error(err)
+		}
+		if err := os.WriteFile(target, []byte("someone else's file"), 0o644); err != nil {
+			t.Error(err)
+		}
+		_, _ = w.Write(body)
+	})
+	_, err := f.client(t).Pull(context.Background(), transferclient.PullSource{JobID: "j-1", Glob: "**/*"}, dest)
+	if code, r := reason(err); code != wire.CodeTransferFailed || r != "dest_exists" {
+		t.Fatalf("a target that appeared: %d %s %v", code, r, err)
+	}
+	if got, _ := os.ReadFile(target); string(got) != "someone else's file" {
+		t.Fatalf("the target was replaced: %q", got)
+	}
+	if i := info(t, partialName(target, hexOf(body))); i.Size() != int64(len(body)) {
+		t.Fatalf("the verified partial was not kept beside it: %d bytes", i.Size())
+	}
+}
+
+// A 206 whose Content-Range does not start where the client asked is not
+// the rest of the bytes held: the pull fails, the partial stays, and
+// nothing lands.
+func TestPullRefusesARangeThatStartsElsewhere(t *testing.T) {
+	body := patterned(1 << 20)
+	const held = 100 << 10
+	f := aFile(t, "data.bin", body, func(w http.ResponseWriter, _ *http.Request) {
+		w.Header().Set("Content-Range", fmt.Sprintf("bytes %d-%d/%d", held/2, len(body)-1, len(body)))
+		w.WriteHeader(http.StatusPartialContent)
+		_, _ = w.Write(body[held/2:])
+	})
+	dest := filepath.Join(t.TempDir(), "dest")
+	target := filepath.Join(dest, "data.bin")
+	part := partialName(target, hexOf(body))
+	writeFile(t, part, string(body[:held]), 0o600)
+	_, err := f.client(t).Pull(context.Background(), transferclient.PullSource{JobID: "j-1", Glob: "**/*"}, dest)
+	if err == nil {
+		t.Fatal("a range from elsewhere landed")
+	}
+	if _, statErr := os.Stat(target); !errors.Is(statErr, os.ErrNotExist) {
+		t.Fatalf("the target exists: %v", statErr)
+	}
+	if i, statErr := os.Stat(part); statErr != nil || i.Size() != held {
+		t.Fatalf("the partial: %v", statErr)
 	}
 }
