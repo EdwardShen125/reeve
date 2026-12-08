@@ -38,6 +38,7 @@ import (
 
 	"go.yaml.in/yaml/v3"
 
+	"github.com/EdwardShen125/reeve/internal/fleet"
 	"github.com/EdwardShen125/reeve/internal/pairing"
 	"github.com/EdwardShen125/reeve/internal/secrets"
 )
@@ -256,6 +257,10 @@ type Secrets struct {
 // (default on), by which a daemon listening for other machines advertises
 // itself and every daemon finds the others on a LAN (PROTOCOL section 10).
 type Discovery struct {
+	// Static names peers on a network without multicast: host:port or an
+	// http URL base for a plaintext listener, or an https URL base with the
+	// node id its certificate must derive after `#` (a TLS listener's leaf
+	// is self-signed, so the entry is what pins it): `https://win:4747#ed19:…`.
 	Static []string `yaml:"static"`
 	MDNS   bool     `yaml:"mdns"`
 }
@@ -556,6 +561,9 @@ func (c *Config) Validate() error {
 			return fmt.Errorf("config: owner.nodes: %q is not a node id (ed19: plus 16 hex digits)", n)
 		}
 	}
+	if err := c.validateDiscovery(); err != nil {
+		return err
+	}
 	if p.Pairing.PendingTTL < MinPendingTTL {
 		return fmt.Errorf("config: policy.pairing.pendingTTL must be at least %s, got %s", time.Duration(MinPendingTTL), time.Duration(p.Pairing.PendingTTL))
 	}
@@ -571,6 +579,19 @@ func (c *Config) Validate() error {
 		return err
 	}
 	return one("policy.configure", p.Configure, ConfigureOwner, ConfigureApproval)
+}
+
+// validateDiscovery judges every static entry with the fleet's own parser,
+// so the daemon refuses at startup what Refresh would otherwise report on
+// every tick: an https entry without the node id it pins, a pin on a
+// plaintext entry, a pin that is not a node id.
+func (c *Config) validateDiscovery() error {
+	for _, e := range c.Discovery.Static {
+		if _, _, err := fleet.ParsePeer(e); err != nil {
+			return fmt.Errorf("config: discovery.static: %w", err)
+		}
+	}
+	return nil
 }
 
 // validateUpgrade checks upgrade.manifestURL: https anywhere, http only to

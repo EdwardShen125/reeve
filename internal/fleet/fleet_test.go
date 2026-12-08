@@ -596,11 +596,58 @@ func TestRefreshCallsKeysFromParallelFetches(t *testing.T) {
 }
 
 func TestBaseURL(t *testing.T) {
-	for in, want := range map[string]string{"mac-studio:4747": "http://mac-studio:4747", "https://win:4747/": "https://win:4747", "http://[::1]:4747": "http://[::1]:4747"} {
+	for in, want := range map[string]string{
+		"mac-studio:4747":                        "http://mac-studio:4747",
+		"https://win:4747/":                      "https://win:4747",
+		"http://[::1]:4747":                      "http://[::1]:4747",
+		"https://win:4747#ed19:0123456789abcdef": "https://win:4747", // the pin is not part of the address
+	} {
 		if got := BaseURL(in); got != want {
 			t.Errorf("%q: got %q want %q", in, got, want)
 		}
 	}
+}
+
+// A static-list entry is host:port, an http URL base, or an https URL base
+// with the node id its certificate must derive after `#`. An https entry
+// without that pin, a pin on a plaintext entry and a pin that is not a node
+// id are refused here, and the config refuses them at startup.
+func TestParsePeer(t *testing.T) {
+	t.Run("plaintext entries carry no pin", func(t *testing.T) {
+		for in, want := range map[string]string{"mac-studio:4747": "http://mac-studio:4747", "http://win:4747/": "http://win:4747", "win:4747": "http://win:4747"} {
+			addr, pin, err := ParsePeer(in)
+			if err != nil || pin != "" || addr != want {
+				t.Errorf("%q: got (%q, %q, %v) want (%q, \"\", nil)", in, addr, pin, err, want)
+			}
+		}
+	})
+	t.Run("an https entry is pinned to the node id after #", func(t *testing.T) {
+		addr, pin, err := ParsePeer("https://win-box:4747#ed19:0123456789abcdef")
+		if err != nil || addr != "https://win-box:4747" || pin != "ed19:0123456789abcdef" {
+			t.Fatalf("got (%q, %q, %v)", addr, pin, err)
+		}
+	})
+	t.Run("an https entry without a pin is refused", func(t *testing.T) {
+		for _, in := range []string{"https://win-box:4747", "https://win-box:4747/"} {
+			if _, _, err := ParsePeer(in); err == nil || !strings.Contains(err.Error(), "node id") {
+				t.Errorf("%q: err = %v, want one naming the node id", in, err)
+			}
+		}
+	})
+	t.Run("a pin on a plaintext entry is refused", func(t *testing.T) {
+		for _, in := range []string{"win-box:4747#ed19:0123456789abcdef", "http://win-box:4747#ed19:0123456789abcdef", "win-box:4747#"} {
+			if _, _, err := ParsePeer(in); err == nil || !strings.Contains(err.Error(), "https") {
+				t.Errorf("%q: err = %v, want one saying only an https entry carries a pin", in, err)
+			}
+		}
+	})
+	t.Run("a pin that is not a node id is refused", func(t *testing.T) {
+		for _, in := range []string{"https://win-box:4747#", "https://win-box:4747#nope", "https://win-box:4747#ED19:0123456789ABCDEF", "https://win-box:4747#ed19:0123456789abcdef#again"} {
+			if _, _, err := ParsePeer(in); err == nil || !strings.Contains(err.Error(), "node id") {
+				t.Errorf("%q: err = %v, want one naming the node id", in, err)
+			}
+		}
+	})
 }
 
 // A peer that was down when we started should be noticed in seconds, not on

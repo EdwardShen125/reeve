@@ -1,7 +1,8 @@
 // Package fleet keeps the cards of the nodes this daemon can reach: the
-// static list and the nodes mDNS shows (PROTOCOL section 10, depth 1). A
-// peer that cannot be reached keeps its last card, which goes stale by its
-// own clock; nothing is ever dropped for being quiet.
+// static list (plaintext entries, and https entries pinned to a node id) and
+// the nodes mDNS shows (PROTOCOL section 10, depth 1). A peer that cannot be
+// reached keeps its last card, which goes stale by its own clock; nothing
+// is ever dropped for being quiet.
 package fleet
 
 import (
@@ -39,7 +40,9 @@ var nodeIDRe = regexp.MustCompile(`^ed19:[0-9a-f]{16}$`)
 
 // Options wires the cache.
 type Options struct {
-	// Peers are discovery.static entries: host:port or a URL base.
+	// Peers are discovery.static entries: host:port, an http URL base, or
+	// an https URL base with the node id it is pinned to after `#`
+	// (ParsePeer).
 	Peers []string
 	// Keys returns the pinned key for a node id (pairing, M2). A signed card
 	// is cached only when it verifies against that key.
@@ -244,22 +247,56 @@ func (f *Fleet) pinnedClient(nodeID string) *http.Client {
 	return c
 }
 
-// BaseURL turns a static-list entry into a URL base.
+// BaseURL turns a static-list entry into the address the peer is fetched
+// from: the URL base without the node id an https entry pins itself to
+// after `#`. ParsePeer is the one that judges an entry; this only strips.
 func BaseURL(peer string) string {
-	peer = strings.TrimRight(strings.TrimSpace(peer), "/")
-	if !strings.Contains(peer, "://") {
-		return "http://" + peer
+	addr, _, _ := strings.Cut(strings.TrimSpace(peer), "#")
+	addr = strings.TrimRight(addr, "/")
+	if !strings.Contains(addr, "://") {
+		return "http://" + addr
 	}
-	return peer
+	return addr
 }
 
-// Refresh fetches every peer's card in parallel: the static list with the
-// configured client, the discovered peers with clients pinned to the node id
-// their record carried. Static failures are joined, in address order so the
-// log reads the same whichever fetch finished first, and returned, which is
-// what puts Run on the fast retry; the cache keeps whatever it had. A
-// discovered peer that fails is logged (once per outage) and not returned:
-// it is retried on the next slow tick, and its last card goes stale.
+// ParsePeer splits a static-list entry into the address the peer is fetched
+// from and the node id it is pinned to. An entry is host:port, an http URL
+// base, or an https URL base followed by `#` and the node id its certificate
+// must derive. The pin is a fact about the caller and never reaches the wire,
+// which is what a URL fragment is. An https entry without a pin is refused,
+// because the system roots say nothing about a reeve leaf; a pin on a
+// plaintext entry is refused, because there is no leaf to check it against.
+func ParsePeer(peer string) (addr, pin string, err error) {
+	entry := strings.TrimSpace(peer)
+	rest, frag, hasPin := strings.Cut(entry, "#")
+	addr = strings.TrimRight(rest, "/")
+	if !hasPin {
+		if strings.HasPrefix(addr, "https://") {
+			return "", "", fmt.Errorf("%q is https and names no node id: an https entry carries the node id after #", entry)
+		}
+		if !strings.Contains(addr, "://") {
+			addr = "http://" + addr
+		}
+		return addr, "", nil
+	}
+	if !strings.HasPrefix(addr, "https://") {
+		return "", "", fmt.Errorf("%q names a node id but is not an https entry: only https carries a pin", entry)
+	}
+	if !nodeIDRe.MatchString(frag) {
+		return "", "", fmt.Errorf("%q: %q is not a node id (ed19: plus 16 lowercase hex digits)", entry, frag)
+	}
+	return addr, frag, nil
+}
+
+// Refresh fetches every peer's card in parallel: the static list (a
+// plaintext entry over the configured client, an https entry over TLS
+// pinned to its node id), the discovered peers with clients pinned to the
+// node id their record carried. Static failures, a malformed entry among
+// them, are joined, in address order so the log reads the same whichever
+// fetch finished first, and returned, which is what puts Run on the fast
+// retry; the cache keeps whatever it had. A discovered peer that fails is
+// logged (once per outage) and not returned: it is retried on the next slow
+// tick, and its last card goes stale.
 func (f *Fleet) Refresh(ctx context.Context) error {
 	type failure struct {
 		addr, peer string
@@ -277,9 +314,9 @@ func (f *Fleet) Refresh(ctx context.Context) error {
 		wg.Add(1)
 		go func(peer string) {
 			defer wg.Done()
-			c, err := f.fetch(ctx, peer)
+			c, err := f.refreshStatic(ctx, peer)
 			if err == nil {
-				err = f.Put(peer, c, f.opt.Now())
+				err = f.put(peer, c, f.opt.Now())
 			}
 			if err != nil {
 				mu.Lock()
@@ -321,18 +358,11 @@ func (f *Fleet) Refresh(ctx context.Context) error {
 // at another machine is refused here. A peer that has never answered and
 // is older than a TTL is forgotten.
 func (f *Fleet) refreshDiscovered(ctx context.Context, addr string, dp discoveredPeer) error {
-	c, err := f.fetchWith(ctx, f.pinnedClient(dp.pin), addr)
+	accepted, err := f.fetchPinned(ctx, addr, dp.pin)
 	if err != nil {
 		if f.expire(addr, dp) {
 			return nil // forgotten, not an outage
 		}
-		return err
-	}
-	if c.NodeID != dp.pin {
-		return fmt.Errorf("card names %s, the record said %s", c.NodeID, dp.pin)
-	}
-	accepted, err := f.accept(c)
-	if err != nil {
 		return err
 	}
 	f.mu.Lock()
@@ -375,10 +405,37 @@ func (f *Fleet) noteDiscoveredFailure(addr string, err error) {
 	f.opt.Log.Debug("fleet: a discovered peer is still not answering", "peer", addr, "err", err.Error())
 }
 
-// fetch gets a peer's card. Only transport and decoding errors happen here;
-// whether the card may be cached is Put's decision.
-func (f *Fleet) fetch(ctx context.Context, peer string) (wire.Card, error) {
-	return f.fetchWith(ctx, f.opt.Client, peer)
+// refreshStatic fetches a static-list entry's card and returns it accepted:
+// over the configured client for a plaintext entry, over TLS pinned to the
+// entry's node id for an https one. A malformed entry is an error, so the
+// owner hears about it on every refresh instead of finding a silent skip.
+func (f *Fleet) refreshStatic(ctx context.Context, peer string) (wire.Card, error) {
+	addr, pin, err := ParsePeer(peer)
+	if err != nil {
+		return wire.Card{}, err
+	}
+	if pin == "" {
+		c, err := f.fetchWith(ctx, f.opt.Client, addr)
+		if err != nil {
+			return wire.Card{}, err
+		}
+		return f.accept(c)
+	}
+	return f.fetchPinned(ctx, addr, pin)
+}
+
+// fetchPinned fetches a card over TLS pinned to nodeID and returns it
+// accepted only when it names that node: the pin, the leaf and the card
+// must agree, whether the pin came from a record or from the owner's list.
+func (f *Fleet) fetchPinned(ctx context.Context, addr, nodeID string) (wire.Card, error) {
+	c, err := f.fetchWith(ctx, f.pinnedClient(nodeID), addr)
+	if err != nil {
+		return wire.Card{}, err
+	}
+	if c.NodeID != nodeID {
+		return wire.Card{}, fmt.Errorf("card names %s, the pin is %s", c.NodeID, nodeID)
+	}
+	return f.accept(c)
 }
 
 // fetchWith is fetch with the client the caller pins.
