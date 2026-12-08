@@ -10,7 +10,7 @@ One Go binary per machine. It tells an orchestrating agent what the machine **is
 
 [![CI](https://github.com/EdwardShen125/reeve/actions/workflows/ci.yml/badge.svg)](https://github.com/EdwardShen125/reeve/actions/workflows/ci.yml) [![Release](https://img.shields.io/github/v/release/EdwardShen125/reeve)](https://github.com/EdwardShen125/reeve/releases) MIT · one Go binary, no cgo · macOS, Linux, Windows
 
-**16** MCP tools, all shipped · **904** tests, run on **3** OSes in CI · **1** Go binary, no cgo · installs in one line, upgrades itself from a signed release
+**16** MCP tools, all shipped · **922** tests, run on **3** OSes in CI · **1** Go binary, no cgo · installs in one line, upgrades itself from a signed release
 
 Quick links: [The problem](#the-problem) · [Who&nbsp;it&nbsp;is&nbsp;for](#who-it-is-for) · [Install](#install) · [Two&nbsp;machines&nbsp;in&nbsp;five&nbsp;commands](#two-machines-in-five-commands) · [Verbs](#verbs) · [Tools](#tools) · [Security](#security) · [Why&nbsp;not&nbsp;X](#why-not-x) · [Contracts](#contracts) · [Roadmap](#roadmap)  
 Docs: [CONTRIBUTING.md](CONTRIBUTING.md) · [DESIGN.md](DESIGN.md) · [PROTOCOL.md](PROTOCOL.md) · [ARCHITECTURE.md](ARCHITECTURE.md) · [THREAT_MODEL.md](THREAT_MODEL.md) · [Publishing&nbsp;a&nbsp;release](#publishing-a-release)
@@ -244,7 +244,7 @@ reeve setup                              # registers reeve in the Claude Code or
 
 Open Claude Code or Codex in a project on the caller and ask it to run `go version` on `mac-studio` (which carries the same two policy lines as [Five minutes, one machine](#five-minutes-one-machine)): it calls `exec` there with the credential the caller holds, through the target's policy. An approval on another node is the owner's surface there: it works when that node paired the caller with `--owner`, and the refusal says so. The CLI fallback runs on this machine only (`reeve exec --cwd home://src -- 'go version'`); another machine is the agent's `target`.
 
-**When the LAN has no multicast** (guest and corporate networks often block UDP 5353), give the address instead of the name: `reeve pair request --to https://192.168.1.20:4747 --surface exec,delegate,transfer`, the address `reeve serve` printed on the target; over TLS the node id is printed on first contact, to compare with `reeve hello` there before approving. Once paired, `reeve list` shows the node by name and everything above is the same. Nodes that speak plaintext (a trusted network) are never advertised: the caller's `reeve.yaml` lists them under `discovery.static`.
+**When the LAN has no multicast** (guest and corporate networks often block UDP 5353), give the address instead of the name: `reeve pair request --to https://192.168.1.20:4747 --surface exec,delegate,transfer`, the address `reeve serve` printed on the target; over TLS the node id is printed on first contact, to compare with `reeve hello` there before approving. Once paired, `reeve list` shows the node by name and everything above is the same. Nodes that speak plaintext (a trusted network) are never advertised: the caller's `reeve.yaml` lists them under `discovery.static` as `host:port`. A TLS-only listener on such a network is listed with its node id after `#`, `https://192.168.1.20:4747#ed19:…` (the id `reeve hello` prints there), and its card is then held to that id like an mDNS peer's.
 
 Discovery only names a node. An mDNS record is anyone's to send, so the card behind it has to prove the node id; a name two nodes share is refused until you name the node id; `discovery.mdns: false` turns it off. [Security](#security) has the rest.
 
@@ -411,7 +411,7 @@ flowchart TD
 - **Vendor files stay untouched.** Model and endpoint changes are runtime overrides applied when the agent starts, verified by a live call, rolled back on failure.
 - **Paired callers sign every request.** RFC 9421 message signatures with a fresh nonce; a stolen token is useless without the node's key. On a network that carries identity, pairing is skipped.
 - **The audit log is hash-chained.** `reeve audit verify` fails on any edited, removed or reordered row, and the row is written before the job's end is.
-- **A discovered node is a name, not a trust.** An mDNS record is anyone's to send: the card behind it must be served over TLS by the node id in the record, the set a record feeds is capped and a peer that never answered is forgotten after one TTL, a plaintext listener is never advertised, and discovery grants no call.
+- **A discovered node is a name, not a trust.** An mDNS record is anyone's to send: the card behind it must be served over TLS by the node id in the record, the set a record feeds is capped and a peer that never answered is forgotten after one TTL, a plaintext listener is never advertised, and discovery grants no call. A static https entry is the owner's own pin: the leaf and the card must both match the node id after `#`.
 - **Updates are signed.** Release manifests carry a key pinned in the binary; assets are hash-verified; the previous binary is kept for rollback.
 
 [THREAT_MODEL.md](THREAT_MODEL.md) lists each attack with what stops it and what is residual today. Report a vulnerability privately through the repository's Security tab (Report a vulnerability), never in an issue; [SECURITY.md](.github/SECURITY.md) says what a report should carry.
@@ -461,11 +461,10 @@ What users may rely on, in every version:
 
 ## Roadmap
 
-Landed: cards, placement, exec and delegate with approval routing, manifest-first transfer with snapshotted, range-resumable pulls, pairing with signed requests, TLS listeners, discovery over mDNS, profiles and secrets in the OS keychain, doctor, setup and the device login, the signed self-update with its handoff and rollback, leases, and the daemon as a launchd, systemd or logon-task service; every `reeve.*` method of [PROTOCOL.md](PROTOCOL.md) section 7 is served, with a test per gate.
+Landed: cards, placement, exec and delegate with approval routing, manifest-first transfer with snapshotted, range-resumable pulls, pairing with signed requests, TLS listeners, discovery over mDNS and static peers over https pinned to the node id, profiles and secrets in the OS keychain, doctor, setup and the device login, the signed self-update with its handoff and rollback, leases, and the daemon as a launchd, systemd or logon-task service; every `reeve.*` method of [PROTOCOL.md](PROTOCOL.md) section 7 is served, with a test per gate.
 
 Open:
 
-- Static peers over https, pinned to the node id. Today `discovery.static` pulls cards over plain `http://`, so a TLS-only listener is in `list` and `place` through mDNS or a trusted plaintext network; a paired node is reached by name regardless.
 - The upgrade handoff on a real Windows machine: CI compiles and tests the files there, and the restart has run on macOS and Linux.
 
 ## License

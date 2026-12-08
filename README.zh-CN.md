@@ -12,7 +12,7 @@ Reeve 是一个 MCP server：让 Claude Code、Codex 或任何 MCP client 在你
 
 [![CI](https://github.com/EdwardShen125/reeve/actions/workflows/ci.yml/badge.svg)](https://github.com/EdwardShen125/reeve/actions/workflows/ci.yml) [![Release](https://img.shields.io/github/v/release/EdwardShen125/reeve)](https://github.com/EdwardShen125/reeve/releases) MIT · 单个 Go 二进制，无 cgo · macOS、Linux、Windows
 
-**16** 个 MCP 工具，全部已发布 · **904** 个测试，CI 跑在 **3** 种 OS 上 · **1** 个 Go 二进制，无 cgo · 一行安装，从签名 release 自升级
+**16** 个 MCP 工具，全部已发布 · **922** 个测试，CI 跑在 **3** 种 OS 上 · **1** 个 Go 二进制，无 cgo · 一行安装，从签名 release 自升级
 
 快速导航：[问题所在](#问题所在) · [适合谁](#适合谁) · [安装](#安装) · [五条命令连起两台机器](#五条命令连起两台机器) · [命令](#命令) · [工具](#工具) · [安全](#安全) · [为什么不是&nbsp;X](#为什么不是-x) · [契约](#契约) · [路线图](#路线图)  
 文档：[CONTRIBUTING.md](CONTRIBUTING.md) · [DESIGN.md](DESIGN.md) · [PROTOCOL.md](PROTOCOL.md) · [ARCHITECTURE.md](ARCHITECTURE.md) · [THREAT_MODEL.md](THREAT_MODEL.md) · [发布一个版本](#发布一个版本)
@@ -246,7 +246,7 @@ reeve setup                              # 在找到的 Claude Code 或 Codex �
 
 在调用方的某个项目里启动 Claude Code 或 Codex，让它到 `mac-studio` 上跑 `go version`（目标机也带[五分钟，一台机器](#五分钟一台机器)里那两行策略）：它带着调用方持有的凭据调用 `exec`，过目标机的策略。别的节点上的审批是那边所有者的调用面：那个节点用 `--owner` 配对了调用方时才行，拒绝时会说明。CLI 兜底只跑本机（`reeve exec --cwd home://src -- 'go version'`）；另一台机器是 agent 的 `target`。
 
-**局域网没有组播时**（访客网络和公司网常常屏蔽 UDP 5353），把地址给出来代替名字：`reeve pair request --to https://192.168.1.20:4747 --surface exec,delegate,transfer`，就是目标机 `reeve serve` 打印的地址；走 TLS 时首次接触会打印节点 id，批准前拿它和目标机上的 `reeve hello` 对一下。配对之后 `reeve list` 按名字列出它，其余完全一样。说明文的节点（可信网络）从不宣告：调用方的 `reeve.yaml` 在 `discovery.static` 下列出它们。
+**局域网没有组播时**（访客网络和公司网常常屏蔽 UDP 5353），把地址给出来代替名字：`reeve pair request --to https://192.168.1.20:4747 --surface exec,delegate,transfer`，就是目标机 `reeve serve` 打印的地址；走 TLS 时首次接触会打印节点 id，批准前拿它和目标机上的 `reeve hello` 对一下。配对之后 `reeve list` 按名字列出它，其余完全一样。说明文的节点（可信网络）从不宣告：调用方的 `reeve.yaml` 在 `discovery.static` 下以 `host:port` 列出它们。这样的网络上只走 TLS 的监听，条目在 `#` 后带上它的节点 id：`https://192.168.1.20:4747#ed19:…`（就是那边 `reeve hello` 打印的 id），它的卡片从此像 mDNS 对等节点一样被钉到那个 id。
 
 发现只是叫出名字。mDNS 记录谁都能发，所以记录背后的卡片必须证明那个节点 id；两台机器共用一个名字时会被拒绝、要改写节点 id；`discovery.mdns: false` 关掉。[安全](#安全)有其余的。
 
@@ -413,7 +413,7 @@ flowchart TD
 - **厂商文件不碰。** 模型和端点的改动是在 agent 启动时应用的运行时覆盖，一次真实调用验证，失败回滚。
 - **配对的调用者给每个请求签名。** RFC 9421 消息签名加新 nonce；偷到的 token 没有节点的密钥没用。在带身份的网络上，配对省掉。
 - **审计日志是哈希链。** `reeve audit verify` 对任何被改、被删、被重排的行都会失败，而且这一行写在作业终态之前。
-- **发现的节点只是名字，不是信任。** mDNS 记录谁都能发：记录背后的卡片必须由记录里的节点 id 经 TLS 提供，记录能喂进的集合有上限、从未应答的节点一个 TTL 后被忘掉，明文监听从不宣告，发现不授予任何调用。
+- **发现的节点只是名字，不是信任。** mDNS 记录谁都能发：记录背后的卡片必须由记录里的节点 id 经 TLS 提供，记录能喂进的集合有上限、从未应答的节点一个 TTL 后被忘掉，明文监听从不宣告，发现不授予任何调用。https 静态条目是所有者自己钉的：证书和卡片都必须对上 `#` 后的节点 id。
 - **更新是签名的。** Release manifest 带二进制里钉死的密钥；资产校验哈希；保留前一个二进制用于回滚。
 
 [THREAT_MODEL.md](THREAT_MODEL.md) 列了每种攻击、什么挡住它、今天什么是残余。漏洞请经仓库的 Security tab（Report a vulnerability）私下报告，不要开 issue；[SECURITY.md](.github/SECURITY.md) 说了报告该带什么。
@@ -463,11 +463,10 @@ minisign -Vm manifest.json -P <the key line>
 
 ## 路线图
 
-已落地：卡片、placement、带审批路由的 exec 和 delegate、manifest 先行的传输（拉取走快照、可断点续传）、带签名请求的配对、TLS 监听、mDNS 发现、profile 和系统钥匙串里的秘密、doctor、setup 和设备登录、带交接和回滚的签名自升级、租约，以及作为 launchd、systemd 或登录任务服务的守护进程；[PROTOCOL.md](PROTOCOL.md) 第 7 节的每个 `reeve.*` 方法都已实现，每道门一个测试。
+已落地：卡片、placement、带审批路由的 exec 和 delegate、manifest 先行的传输（拉取走快照、可断点续传）、带签名请求的配对、TLS 监听、mDNS 发现、钉到节点 id 的 https 静态对等节点、profile 和系统钥匙串里的秘密、doctor、setup 和设备登录、带交接和回滚的签名自升级、租约，以及作为 launchd、systemd 或登录任务服务的守护进程；[PROTOCOL.md](PROTOCOL.md) 第 7 节的每个 `reeve.*` 方法都已实现，每道门一个测试。
 
 未完成：
 
-- https 上的静态对等节点，钉到节点 id。今天 `discovery.static` 通过明文 `http://` 拉卡片，所以 TLS-only 监听要进 `list` 和 `place` 得靠 mDNS 或可信明文网络；配对过的节点按名字总能到达。
 - 真机 Windows 上的升级交接：CI 在那里编译并测试了这些文件，重启在 macOS 和 Linux 上跑过。
 
 ## 许可证
