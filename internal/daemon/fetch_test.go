@@ -676,7 +676,7 @@ func TestMCPFetchAnswersTheJobOrApprovalRequired(t *testing.T) {
 		t.Fatalf("the job is %s, not paused for a human", got.State)
 	}
 	// approve completes it through the same face.
-	_, _, text = callTool(t, cs, mcpface.ToolApprove, map[string]any{"jobId": paused.JobID, "requestId": paused.Request.RequestID, "outcome": map[string]any{"outcome": "selected", "optionId": "allow-once"}})
+	_, _, text = callTool(t, cs, mcpface.ToolApprove, map[string]any{"jobId": paused.JobID, "requestId": paused.Request.RequestID, "optionId": "allow-once"})
 	if got := waitTerminal(t, x.asExecSrv(), paused.JobID); got.State != wire.JobCompleted {
 		t.Fatalf("job ended %s: %s", got.State, text)
 	}

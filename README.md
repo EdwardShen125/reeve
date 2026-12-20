@@ -267,9 +267,9 @@ Day to day an MCP client calls the tools in [Tools](#tools); the CLI is the fall
 |---|---|
 | `exec [--cwd DIR] [--env KEY=VALUE]... [--timeout-sec N] [--egress] -- <command>` | run a command on this machine through the gates; asks at the terminal (or from `reeve approvals` + `reeve approve`); exits with the job's code |
 | `jobs [state]` | jobs on record, newest first |
-| `job <jobId> [--events]` | a job record, and with `--events` its events, one JSON line each |
-| `approvals` | approval requests waiting for a human |
-| `approve <jobId> <requestId> [--option ID\|cancel]` | answer one with an option it offered, or cancel |
+| `job <jobId> [--events] [--target node]` | a job record, and with `--events` its events, one JSON line each; on a paired node with `--target` |
+| `approvals [--target node]` | approval requests waiting for a human, here or on a paired node |
+| `approve <jobId> <requestId> [--option ID\|cancel] [--target node]` | answer one with an option it offered, or cancel; on a paired node with `--target` |
 | `audit verify` | check the hash chain; name the first line that does not hold |
 | `policy explain --cmd "…" [--cwd DIR] [--timeout-sec N] [--egress]` or `--delegate AGENT [--repo REPO]` | what the policy would do with a command or a delegate plan, before anything runs |
 
@@ -364,11 +364,11 @@ The public interface is MCP: sixteen tools, each with a declared schema and anno
 |---|---|
 | `describe` | one machine's card |
 | `place` | machines matching a structured filter, each with a reason |
-| `exec` | run a command on a target; may pause for approval |
+| `exec` | run a command on a target; waits for the result by default (30 s) and returns the job with `exitCode` and the output tails; may pause for approval |
 | `delegate` | hand a goal to the agent on a target; may pause for approval |
-| `job_events` | a job's events by cursor; long-poll with `waitMs`; the full job once terminal |
-| `approve` | answer an approval with one of the options it offered |
-| `push` | send a local directory to a target (local proxy only) |
+| `job_events` | a job's events by cursor; waits for the terminal state by default, or long-polls one round with `waitMs`; the full job once terminal |
+| `approve` | answer an approval with one of the options it offered, by `optionId` |
+| `push` | send a local directory to a target (local proxy only); the landed directory comes back as exec's `cwd` |
 | `pull` | fetch a job's artifacts, or files by their path, to this machine (local proxy only) |
 | `fetch` | have the target download a URL itself, hash-checked |
 | `doctor` | what is wrong on a machine, and the exact fix |

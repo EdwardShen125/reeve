@@ -17,14 +17,18 @@ import (
 // was asked so a test sees the arguments the face handed over.
 type fakeTransfer struct {
 	fakeBackend
-	push  PushRequest
-	pull  PullRequest
-	fetch FetchRequest
+	push   PushRequest
+	pull   PullRequest
+	fetch  FetchRequest
+	landed *PushResult // the answer of a landed step, when set
 }
 
 func (f *fakeTransfer) Push(_ context.Context, p wire.Principal, r PushRequest) (PushResult, error) {
 	f.seen(p)
 	f.push = r
+	if f.landed != nil {
+		return *f.landed, nil
+	}
 	return PushResult{TxID: "t-1", NeedsConfirm: true, ManifestHash: "sha256:aa", Root: "home://src/api", Files: []wire.ManifestFile{{Path: "Program.cs", Size: 1820, SHA256: "sha256:cc"}}, TotalBytes: 1820, Excluded: []wire.Excluded{{Path: ".env.local", Reason: "secret-pattern"}}}, nil
 }
 
@@ -228,6 +232,40 @@ func TestTransferToolsAreListedWithTheTablesAnnotations(t *testing.T) {
 	// The table's order, as far as it is shipped.
 	if !slices.Contains(ToolNames, ToolPush) || ToolNames[len(ToolNames)-1] != ToolFetch {
 		t.Fatalf("table order %v", ToolNames)
+	}
+}
+
+// A landed push answers the directory as an exec cwd: the next call after
+// it is an exec in that directory, with no translation in between — the
+// default inbox landing under home://, and a dest the caller spelled
+// absolute, on either OS, as it is.
+func TestPushLandedAnswersTheCwdToExecIn(t *testing.T) {
+	for staged, want := range map[string]string{
+		"inbox/t-1":                 "home://inbox/t-1",
+		"home://src/api-deploy":     "home://src/api-deploy",
+		"/opt/app":                  "/opt/app",
+		`C:\Users\x\src\api-deploy`: `C:\Users\x\src\api-deploy`,
+		"D:/work/api-deploy":        "D:/work/api-deploy",
+		"//server/share/api-deploy": "//server/share/api-deploy",
+	} {
+		f := &fakeTransfer{}
+		f.landed = &PushResult{TxID: "t-1", Root: "home://src/api", Files: []wire.ManifestFile{}, Excluded: []wire.Excluded{}, Staged: staged, Bytes: 1820}
+		ctx := WithPrincipal(context.Background(), owner, true)
+		cs := connect(t, ctx, f)
+		_, obj, text := call(t, cs, ctx, ToolPush, map[string]any{"target": "mac-studio", "src": "home://src/api", "txId": "t-1", "confirmHash": "sha256:aa"})
+		var got PushResult
+		if err := json.Unmarshal([]byte(text), &got); err != nil || got.Cwd != want || got.Staged != staged || got.Bytes != 1820 {
+			t.Errorf("staged %q: cwd %q, want %q: %s", staged, got.Cwd, want, text)
+		}
+		_ = obj
+	}
+	// A confirmation step has landed nothing and names no cwd.
+	f := &fakeTransfer{}
+	ctx := WithPrincipal(context.Background(), owner, true)
+	cs := connect(t, ctx, f)
+	_, obj, _ := call(t, cs, ctx, ToolPush, map[string]any{"target": "mac-studio", "src": "home://src/api"})
+	if _, ok := obj["cwd"]; ok {
+		t.Fatalf("a confirmation step answered a cwd: %s", obj["cwd"])
 	}
 }
 

@@ -2,6 +2,7 @@ package mcpface
 
 import (
 	"context"
+	"strings"
 
 	"github.com/modelcontextprotocol/go-sdk/mcp"
 
@@ -37,7 +38,9 @@ type PushRequest struct {
 
 // PushResult is the manifest summary, whether a human must confirm it, and
 // once landed where the files are. Files is empty when NeedsConfirm, since
-// the summary's hash is what the confirmation binds.
+// the summary's hash is what the confirmation binds. Cwd is Staged as an
+// exec cwd: the same directory spelled the way exec takes it, so the next
+// call after a push needs no translation.
 type PushResult struct {
 	TxID         string              `json:"txId"`
 	NeedsConfirm bool                `json:"needsConfirm"`
@@ -47,7 +50,20 @@ type PushResult struct {
 	TotalBytes   int64               `json:"totalBytes"`
 	Excluded     []wire.Excluded     `json:"excluded"`
 	Staged       string              `json:"staged,omitempty"`
+	Cwd          string              `json:"cwd,omitempty"`
 	Bytes        int64               `json:"bytes,omitempty"`
+}
+
+// StagedCwd is where a landed push is, as exec's cwd: a path under the
+// target's home (inbox/TX by default) is home:// over it; a path that is
+// already absolute or home:// — as the caller spelled dest — is itself,
+// whichever OS the target runs (the spelling is the target's, not the
+// proxy's, so nothing here asks the local filepath).
+func StagedCwd(staged string) string {
+	if staged == "" || strings.Contains(staged, "://") || strings.HasPrefix(staged, "/") || len(staged) > 2 && staged[1] == ':' && (staged[2] == '\\' || staged[2] == '/') {
+		return staged
+	}
+	return "home://" + staged
 }
 
 // PullRequest is the pull tool's input: a job's artifacts by glob, or the
@@ -174,6 +190,7 @@ func (f *face) push(ctx context.Context, _ *mcp.CallToolRequest, in PushRequest)
 	if err != nil {
 		return failure(err)
 	}
+	res.Cwd = StagedCwd(res.Staged)
 	return object(res)
 }
 

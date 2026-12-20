@@ -8,6 +8,7 @@ import (
 	"slices"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/modelcontextprotocol/go-sdk/mcp"
 
@@ -15,6 +16,8 @@ import (
 )
 
 // fakeBackend answers fixed values and records the principal each call saw.
+// pages scripts job_events: one page per call, the last one repeating; a
+// non-terminal page takes its waitMs, as a daemon's long-poll would.
 type fakeBackend struct {
 	principal  wire.Principal
 	called     int
@@ -22,6 +25,9 @@ type fakeBackend struct {
 	execErr    error
 	approve    wire.Job
 	approveErr error
+	pages      []EventsPage
+	waits      []int
+	outcomes   []wire.ApprovalOutcome
 }
 
 var owner = wire.Principal{Subject: "local", Kind: "local", Source: "control", Owner: true}
@@ -49,13 +55,25 @@ func (f *fakeBackend) Exec(_ context.Context, p wire.Principal, _ ExecRequest) (
 	return f.exec, nil
 }
 
-func (f *fakeBackend) JobEvents(_ context.Context, p wire.Principal, _, _ string, _, _ int) (EventsPage, error) {
+func (f *fakeBackend) JobEvents(_ context.Context, p wire.Principal, _, _ string, _, waitMs int) (EventsPage, error) {
 	f.seen(p)
-	return EventsPage{Events: []wire.Event{}, NextCursor: "0", State: wire.JobWorking}, nil
+	f.waits = append(f.waits, waitMs)
+	if len(f.pages) == 0 {
+		return EventsPage{Events: []wire.Event{}, NextCursor: "0", State: wire.JobWorking}, nil
+	}
+	page := f.pages[0]
+	if len(f.pages) > 1 {
+		f.pages = f.pages[1:]
+	}
+	if page.Job == nil && waitMs > 0 {
+		time.Sleep(time.Duration(min(waitMs, 5)) * time.Millisecond)
+	}
+	return page, nil
 }
 
-func (f *fakeBackend) Approve(_ context.Context, p wire.Principal, _, _ string, _ wire.ApprovalOutcome) (wire.Job, error) {
+func (f *fakeBackend) Approve(_ context.Context, p wire.Principal, _, _ string, o wire.ApprovalOutcome) (wire.Job, error) {
 	f.seen(p)
+	f.outcomes = append(f.outcomes, o)
 	if f.approveErr != nil {
 		return wire.Job{}, f.approveErr
 	}
@@ -256,14 +274,62 @@ func TestExecPausedReturnsApprovalRequiredWithTheWholeRequest(t *testing.T) {
 	if !b.principal.Owner || b.principal.Subject != "local" {
 		t.Fatalf("backend saw principal %+v", b.principal)
 	}
-	// The running shape is the Job itself.
+	// The running shape is the Job itself; waitMs 0 is the two-step form.
 	b.exec = ExecResult{Job: &wire.Job{JobID: "j-1", State: wire.JobSubmitted}}
-	_, obj, _ = call(t, cs, ctx, ToolExec, map[string]any{"target": "", "cmd": "go test"})
-	if string(obj["jobId"]) != `"j-1"` {
-		t.Fatalf("running shape %s", obj["jobId"])
+	_, obj, _ = call(t, cs, ctx, ToolExec, map[string]any{"target": "", "cmd": "go test", "waitMs": 0})
+	if string(obj["jobId"]) != `"j-1"` || b.called != 2 {
+		t.Fatalf("running shape %s after %d calls", obj["jobId"], b.called)
 	}
 	if _, ok := obj["status"]; ok {
 		t.Fatalf("a running job carries a status: %s", obj["status"])
+	}
+}
+
+// A short command is one call: by default exec waits for the terminal
+// state and returns the Job with its result — the exit code and the
+// output tails are on the record, not only on the terminal event — so no
+// second round trip to job_events is needed.
+func TestExecWaitsForTheTerminalStateAndReturnsTheResult(t *testing.T) {
+	ec := 0
+	done := wire.Job{JobID: "j-1", State: wire.JobCompleted, Result: &wire.JobResult{ExitCode: &ec, StdoutTail: "go version go1.26.12\n"}}
+	b := &fakeBackend{
+		exec: ExecResult{Job: &wire.Job{JobID: "j-1", State: wire.JobSubmitted}},
+		pages: []EventsPage{
+			{Events: []wire.Event{}, NextCursor: "2", State: wire.JobWorking},
+			{Events: []wire.Event{}, NextCursor: "5", State: wire.JobCompleted, Job: &done},
+		},
+	}
+	ctx := WithPrincipal(context.Background(), owner, true)
+	cs := connect(t, ctx, b)
+	_, obj, text := call(t, cs, ctx, ToolExec, map[string]any{"target": "", "cmd": "go version"})
+	if string(obj["jobId"]) != `"j-1"` || string(obj["state"]) != `"completed"` {
+		t.Fatalf("shape %s", text)
+	}
+	var r wire.JobResult
+	if err := json.Unmarshal(obj["result"], &r); err != nil || r.ExitCode == nil || *r.ExitCode != 0 || r.StdoutTail != "go version go1.26.12\n" {
+		t.Fatalf("result %s (%v)", obj["result"], err)
+	}
+	if len(b.waits) != 2 || b.waits[0] > maxWaitChunkMs || b.waits[1] > maxWaitChunkMs {
+		t.Fatalf("the wait was cut into %v ms rounds", b.waits)
+	}
+}
+
+// At the deadline a job still running comes back as it is — working,
+// with its id — and never as an error or an invented result.
+func TestExecAtTheDeadlineReturnsTheJobStillWorking(t *testing.T) {
+	b := &fakeBackend{exec: ExecResult{Job: &wire.Job{JobID: "j-1", State: wire.JobWorking}}}
+	ctx := WithPrincipal(context.Background(), owner, true)
+	cs := connect(t, ctx, b)
+	start := time.Now()
+	res, obj, text := call(t, cs, ctx, ToolExec, map[string]any{"target": "", "cmd": "go test ./...", "waitMs": 20})
+	if res.IsError || string(obj["state"]) != `"working"` || string(obj["jobId"]) != `"j-1"` {
+		t.Fatalf("shape %s", text)
+	}
+	if _, ok := obj["result"]; ok {
+		t.Fatalf("a working job carries a result: %s", text)
+	}
+	if d := time.Since(start); d > 2*time.Second || b.called < 2 {
+		t.Fatalf("returned after %v over %d calls", d, b.called)
 	}
 }
 
@@ -274,9 +340,7 @@ func TestAWireErrorIsAnErrorResultCarryingCodeAndRule(t *testing.T) {
 	e := wire.Errf(wire.CodeApprovalOutcomeInvalid, "approval_outcome_invalid", "option %q was not offered for request %q", "allow-all", "q-3")
 	ctx := WithPrincipal(context.Background(), owner, true)
 	cs := connect(t, ctx, &fakeBackend{approveErr: e})
-	res, obj, text := call(t, cs, ctx, ToolApprove, map[string]any{
-		"jobId": "j-8f2", "requestId": "q-3", "outcome": map[string]any{"outcome": "selected", "optionId": "allow-all"},
-	})
+	res, obj, text := call(t, cs, ctx, ToolApprove, map[string]any{"jobId": "j-8f2", "requestId": "q-3", "optionId": "allow-all"})
 	if !res.IsError {
 		t.Fatal("not an error result")
 	}
@@ -308,7 +372,7 @@ func TestAWireErrorIsAnErrorResultCarryingCodeAndRule(t *testing.T) {
 	}
 	// Anything else is internal_error and its text stays inside.
 	cs = connect(t, ctx, &fakeBackend{approveErr: errors.New("bolt: /Users/x/state.db locked")})
-	_, obj, text = call(t, cs, ctx, ToolApprove, map[string]any{"jobId": "j", "requestId": "q", "outcome": map[string]any{"outcome": "cancelled"}})
+	_, obj, text = call(t, cs, ctx, ToolApprove, map[string]any{"jobId": "j", "requestId": "q", "optionId": "reject-once"})
 	if text == "" || text == "bolt: /Users/x/state.db locked" || !contains(text, "inside") {
 		t.Fatalf("internal error leaked: %q", text)
 	}
@@ -327,7 +391,7 @@ func TestUnresolvedCallerIsPrincipalUnknownOnEveryTool(t *testing.T) {
 	cs := connect(t, WithPrincipal(context.Background(), wire.Principal{}, false), b)
 	bare := connect(t, context.Background(), b)
 	args := map[string]map[string]any{
-		ToolApprove:   {"jobId": "j", "requestId": "q", "outcome": map[string]any{"outcome": "cancelled"}},
+		ToolApprove:   {"jobId": "j", "requestId": "q", "optionId": "reject-once"},
 		ToolDescribe:  {},
 		ToolExec:      {"target": "", "cmd": "x"},
 		ToolFetch:     {"target": "", "url": "https://example.com/x", "dest": "home://x", "sha256": "sha256:ee"},
@@ -387,6 +451,92 @@ func TestJobEventsShape(t *testing.T) {
 	}
 	if _, ok := obj["job"]; ok {
 		t.Fatalf("a working job carries job: %s", text)
+	}
+	if b.called != 1 {
+		t.Fatalf("waitMs 0 made %d rounds", b.called)
+	}
+}
+
+// Without waitMs, job_events waits for the terminal state — up to its
+// default — and returns every event since the cursor in one page with the
+// job, so a polling client's last round is its only round.
+func TestJobEventsWaitsForTheTerminalStateByDefault(t *testing.T) {
+	e1 := wire.Event{Seq: 1, Kind: wire.EvJobPhase}
+	e2 := wire.Event{Seq: 2, Kind: wire.EvLogLine}
+	e3 := wire.Event{Seq: 3, Kind: wire.EvJobPhase}
+	done := wire.Job{JobID: "j-1", State: wire.JobFailed}
+	b := &fakeBackend{pages: []EventsPage{
+		{Events: []wire.Event{e1}, NextCursor: "1", State: wire.JobWorking},
+		{Events: []wire.Event{e2}, NextCursor: "2", State: wire.JobWorking},
+		{Events: []wire.Event{e3}, NextCursor: "3", State: wire.JobFailed, Job: &done},
+	}}
+	ctx := WithPrincipal(context.Background(), owner, true)
+	cs := connect(t, ctx, b)
+	_, _, text := call(t, cs, ctx, ToolJobEvents, map[string]any{"jobId": "j-1", "limit": 10})
+	var page struct {
+		Events     []wire.Event `json:"events"`
+		NextCursor string       `json:"nextCursor"`
+		State      string       `json:"state"`
+		Job        *wire.Job    `json:"job"`
+	}
+	if err := json.Unmarshal([]byte(text), &page); err != nil || len(page.Events) != 3 || page.NextCursor != "3" || page.State != wire.JobFailed || page.Job == nil || page.Job.State != wire.JobFailed {
+		t.Fatalf("page %s (%v)", text, err)
+	}
+	if len(b.waits) != 3 {
+		t.Fatalf("rounds %v", b.waits)
+	}
+}
+
+// A waitMs given is one long-poll round, as before: the page the backend
+// answered, however few events it holds.
+func TestJobEventsWithWaitMsIsOneRound(t *testing.T) {
+	e1 := wire.Event{Seq: 1, Kind: wire.EvJobPhase}
+	b := &fakeBackend{pages: []EventsPage{{Events: []wire.Event{e1}, NextCursor: "1", State: wire.JobWorking}}}
+	ctx := WithPrincipal(context.Background(), owner, true)
+	cs := connect(t, ctx, b)
+	_, obj, _ := call(t, cs, ctx, ToolJobEvents, map[string]any{"jobId": "j-1", "waitMs": 5000})
+	if string(obj["state"]) != `"working"` || b.called != 1 || b.waits[0] != 5000 {
+		t.Fatalf("rounds %d waits %v state %s", b.called, b.waits, obj["state"])
+	}
+}
+
+// A full page ends the wait before the terminal state does: the limit is
+// the limit, and the next cursor is where the client continues.
+func TestJobEventsStopsAtTheLimit(t *testing.T) {
+	e1 := wire.Event{Seq: 1, Kind: wire.EvJobPhase}
+	e2 := wire.Event{Seq: 2, Kind: wire.EvLogLine}
+	b := &fakeBackend{pages: []EventsPage{
+		{Events: []wire.Event{e1}, NextCursor: "1", State: wire.JobWorking},
+		{Events: []wire.Event{e2}, NextCursor: "2", State: wire.JobWorking},
+	}}
+	ctx := WithPrincipal(context.Background(), owner, true)
+	cs := connect(t, ctx, b)
+	_, obj, _ := call(t, cs, ctx, ToolJobEvents, map[string]any{"jobId": "j-1", "limit": 2})
+	if string(obj["events"]) == "" || b.called != 2 || string(obj["nextCursor"]) != `"2"` {
+		t.Fatalf("rounds %d cursor %s", b.called, obj["nextCursor"])
+	}
+}
+
+// approve takes the chosen option's id and sends it as a selected
+// outcome; the two-level outcome object is gone from the schema.
+func TestApproveTakesAnOptionIdAndSendsItSelected(t *testing.T) {
+	b := &fakeBackend{approve: wire.Job{JobID: "j-8f2", State: wire.JobWorking}}
+	ctx := WithPrincipal(context.Background(), owner, true)
+	cs := connect(t, ctx, b)
+	_, obj, text := call(t, cs, ctx, ToolApprove, map[string]any{"jobId": "j-8f2", "requestId": "q-3", "optionId": "allow-once"})
+	if len(b.outcomes) != 1 || b.outcomes[0].Outcome != wire.ApprovalSelected || b.outcomes[0].OptionID != "allow-once" {
+		t.Fatalf("outcomes %+v", b.outcomes)
+	}
+	if string(obj["jobId"]) != `"j-8f2"` {
+		t.Fatalf("shape %s", text)
+	}
+	res, _, _ := call(t, cs, ctx, ToolApprove, map[string]any{"jobId": "j-8f2", "requestId": "q-3", "outcome": map[string]any{"outcome": "selected", "optionId": "allow-once"}})
+	if !res.IsError || len(b.outcomes) != 1 {
+		t.Fatalf("the outcome object reached the backend: %+v", b.outcomes)
+	}
+	res, _, _ = call(t, cs, ctx, ToolApprove, map[string]any{"jobId": "j-8f2", "requestId": "q-3"})
+	if !res.IsError || len(b.outcomes) != 1 {
+		t.Fatalf("an approve without an option reached the backend: %+v", b.outcomes)
 	}
 }
 

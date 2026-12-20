@@ -13,10 +13,25 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"time"
 
 	"github.com/modelcontextprotocol/go-sdk/mcp"
 
 	"github.com/EdwardShen125/reeve/internal/wire"
+)
+
+// A call that waits for a job is cut into rounds of at most
+// maxWaitChunkMs, each one long-poll of the backend: a proxy's RPC client
+// has a timeout of its own, below a tool call's, and a daemon's long-poll
+// is capped at 30 s; the loop lives in the face so the daemon's and the
+// proxy's answer is the same. The default is a short command's length:
+// most probes and builds finish inside it, and what does not comes back
+// as it is, with its id, for job_events.
+const (
+	defaultWaitMs  = 30_000
+	maxWaitMs      = 60_000
+	maxWaitChunkMs = 5_000
+	waitPageLimit  = 100
 )
 
 // Name is the implementation name on initialize and server/discover.
@@ -256,7 +271,7 @@ type placeIn struct {
 
 var execTool = &mcp.Tool{
 	Name:        ToolExec,
-	Description: "Run a command on a node through the policy gates (PROTOCOL section 8.1): no shell, the plan is hashed and, when the policy asks, a human approves it. Returns the Job, or {status:\"approval_required\", jobId, request} when the job paused: show request (ACP-shaped, with options) to the user and answer with approve only with their choice, never on the user's behalf.",
+	Description: "Run a command on a node through the policy gates (PROTOCOL section 8.1): no shell, the plan is hashed and, when the policy asks, a human approves it. By default the call waits for the job to finish (waitMs, 30 000) and returns the Job with its result: state, result.exitCode, result.stdoutTail, result.stderrTail — one call for a short command. Returns {status:\"approval_required\", jobId, request} when the job paused: show request (ACP-shaped, with options) to the user and answer with approve only with their choice, never on the user's behalf. A job still running at the deadline comes back as it is; read it with job_events.",
 	Annotations: &mcp.ToolAnnotations{ReadOnlyHint: false, DestructiveHint: boolPtr(true), IdempotentHint: false, OpenWorldHint: boolPtr(true)},
 	InputSchema: schema(map[string]any{
 		"target":     stringProperty("node name or node id"),
@@ -265,6 +280,7 @@ var execTool = &mcp.Tool{
 		"env":        map[string]any{"type": "object", "additionalProperties": map[string]any{"type": "string"}},
 		"timeoutSec": integerProperty("the plan's timeout, capped by durations.maxSec"),
 		"egress":     booleanProperty("the command needs network access; egress: ask then needs approval"),
+		"waitMs":     integerProperty("wait for the job to finish for up to this many milliseconds (60 000 at most) and return it with its result; 0 returns the job as submitted; the default waits 30 000"),
 	}, "target", "cmd"),
 }
 
@@ -275,17 +291,21 @@ type execIn struct {
 	Env        map[string]string `json:"env"`
 	TimeoutSec int               `json:"timeoutSec"`
 	Egress     bool              `json:"egress"`
+	// WaitMs is nil when the caller gave none: the call then waits
+	// defaultWaitMs for the terminal state. A given 0 is the two-step
+	// form.
+	WaitMs *int `json:"waitMs"`
 }
 
 var jobEventsTool = &mcp.Tool{
 	Name:        ToolJobEvents,
-	Description: "Read a job's events after a cursor (a decimal seq); with waitMs, wait for an event or a terminal state. Returns {events, nextCursor, state, job?}; job is present once the state is terminal, so a polling client holds the whole result.",
+	Description: "Read a job's events after a cursor (a decimal seq). Without waitMs the call waits for the job to be terminal — up to 30 s, in rounds — and returns every event since the cursor in one page with the job; a full page (limit) ends it early. With waitMs, one long-poll of up to that many milliseconds (30 000 at most) for an event or a terminal state. Returns {events, nextCursor, state, job?}; job is present once the state is terminal, so a polling client holds the whole result.",
 	Annotations: &mcp.ToolAnnotations{ReadOnlyHint: true, OpenWorldHint: boolPtr(false)},
 	InputSchema: schema(map[string]any{
 		"jobId":  stringProperty("the job"),
 		"cursor": stringProperty("the decimal seq to read after; empty for the first event"),
 		"limit":  integerProperty("at most this many events in one page"),
-		"waitMs": integerProperty("long-poll up to this many milliseconds (30 000 at most)"),
+		"waitMs": integerProperty("one long-poll of up to this many milliseconds (30 000 at most) for an event or a terminal state; 0 returns at once; absent, wait for the terminal state up to 30 s"),
 	}, "jobId"),
 }
 
@@ -293,32 +313,26 @@ type jobEventsIn struct {
 	JobID  string `json:"jobId"`
 	Cursor string `json:"cursor"`
 	Limit  int    `json:"limit"`
-	WaitMs int    `json:"waitMs"`
+	// WaitMs is nil when the caller gave none: the call then waits for
+	// the terminal state in rounds. A given value is one round.
+	WaitMs *int `json:"waitMs"`
 }
 
 var approveTool = &mcp.Tool{
 	Name:        ToolApprove,
-	Description: "Answer an approval request with one of the options it offered: {outcome:\"selected\", optionId} or {outcome:\"cancelled\"}. An option that was not offered is approval_outcome_invalid (-32010) and is never read as approval. Returns the Job.",
+	Description: "Answer an approval request with one of the options it offered — request.options[].optionId, such as allow-once, allow-forever or reject-once — with the user's choice, never the agent's own: the option goes to the daemon as a selected outcome. An option that was not offered is approval_outcome_invalid (-32010) and is never read as approval. Returns the Job.",
 	Annotations: &mcp.ToolAnnotations{ReadOnlyHint: false, DestructiveHint: boolPtr(false), IdempotentHint: false, OpenWorldHint: boolPtr(false)},
 	InputSchema: schema(map[string]any{
 		"jobId":     stringProperty("the paused job"),
 		"requestId": stringProperty("the request's requestId, from exec's approval_required result or job_events"),
-		"outcome": map[string]any{
-			"type": "object",
-			"properties": map[string]any{
-				"outcome":  map[string]any{"type": "string", "enum": []any{wire.ApprovalSelected, wire.ApprovalCancelled}},
-				"optionId": stringProperty("one of the request's options; required when outcome is selected"),
-			},
-			"required":             []string{"outcome"},
-			"additionalProperties": false,
-		},
-	}, "jobId", "requestId", "outcome"),
+		"optionId":  stringProperty("the chosen option's optionId, one of request.options[]"),
+	}, "jobId", "requestId", "optionId"),
 }
 
 type approveIn struct {
-	JobID     string               `json:"jobId"`
-	RequestID string               `json:"requestId"`
-	Outcome   wire.ApprovalOutcome `json:"outcome"`
+	JobID     string `json:"jobId"`
+	RequestID string `json:"requestId"`
+	OptionID  string `json:"optionId"`
 }
 
 type face struct {
@@ -367,7 +381,7 @@ func (f *face) exec(ctx context.Context, _ *mcp.CallToolRequest, in execIn) (*mc
 	if err != nil {
 		return failure(err)
 	}
-	res, err := f.backend.Exec(ctx, p, ExecRequest(in))
+	res, err := f.backend.Exec(ctx, p, ExecRequest{Target: in.Target, Cmd: in.Cmd, Cwd: in.Cwd, Env: in.Env, TimeoutSec: in.TimeoutSec, Egress: in.Egress})
 	if err != nil {
 		return failure(err)
 	}
@@ -377,7 +391,52 @@ func (f *face) exec(ctx context.Context, _ *mcp.CallToolRequest, in execIn) (*mc
 	if res.Approval != nil {
 		return object(ApprovalRequired{Status: StatusApprovalRequired, JobID: res.Job.JobID, Request: *res.Approval})
 	}
+	wait := defaultWaitMs
+	if in.WaitMs != nil {
+		wait = min(max(*in.WaitMs, 0), maxWaitMs)
+	}
+	if wait > 0 {
+		job, err := f.awaitTerminal(ctx, p, res.Job, time.Duration(wait)*time.Millisecond)
+		if err != nil && ctx.Err() == nil {
+			return failure(err)
+		}
+		// A cancelled call answers with the job as last seen rather than
+		// an error: the job is the daemon's, not the caller's, and keeps
+		// running.
+		res.Job = job
+	}
 	return object(*res.Job)
+}
+
+// awaitTerminal reads the job in rounds until it is terminal — and then
+// it is the record with its result — or paused for a human, or wait has
+// passed, and returns the job as last seen.
+func (f *face) awaitTerminal(ctx context.Context, p wire.Principal, job *wire.Job, wait time.Duration) (*wire.Job, error) {
+	deadline := time.Now().Add(wait)
+	cursor := ""
+	for {
+		page, err := f.backend.JobEvents(ctx, p, job.JobID, cursor, waitPageLimit, waitChunk(deadline))
+		if err != nil {
+			return job, err
+		}
+		if page.Job != nil {
+			return page.Job, nil
+		}
+		if page.State != "" {
+			job.State = page.State
+		}
+		if page.State == wire.JobAuthRequired {
+			// The pause outlived Exec's own wait for it; job_events has
+			// the request.
+			return job, nil
+		}
+		if page.NextCursor != "" {
+			cursor = page.NextCursor
+		}
+		if terminal(page.State) || !time.Now().Before(deadline) {
+			return job, nil
+		}
+	}
 }
 
 func (f *face) jobEvents(ctx context.Context, _ *mcp.CallToolRequest, in jobEventsIn) (*mcp.CallToolResult, any, error) {
@@ -385,14 +444,62 @@ func (f *face) jobEvents(ctx context.Context, _ *mcp.CallToolRequest, in jobEven
 	if err != nil {
 		return failure(err)
 	}
-	page, err := f.backend.JobEvents(ctx, p, in.JobID, in.Cursor, in.Limit, in.WaitMs)
-	if err != nil {
-		return failure(err)
+	if in.WaitMs != nil {
+		page, err := f.backend.JobEvents(ctx, p, in.JobID, in.Cursor, in.Limit, *in.WaitMs)
+		if err != nil {
+			return failure(err)
+		}
+		if page.Events == nil {
+			page.Events = []wire.Event{}
+		}
+		return object(page)
 	}
-	if page.Events == nil {
-		page.Events = []wire.Event{}
+	// No waitMs: rounds until the job is terminal, the page is full or
+	// the default wait has passed, each round reading after the last
+	// event, so the page holds everything since the cursor.
+	limit := waitPageLimit
+	if in.Limit > 0 {
+		limit = in.Limit
+	}
+	deadline := time.Now().Add(defaultWaitMs * time.Millisecond)
+	page := EventsPage{Events: []wire.Event{}, NextCursor: in.Cursor}
+	for rounds := 0; ; rounds++ {
+		cur, err := f.backend.JobEvents(ctx, p, in.JobID, page.NextCursor, limit-len(page.Events), waitChunk(deadline))
+		if err != nil {
+			if rounds == 0 {
+				return failure(err)
+			}
+			// The rounds before this one hold a page; the caller keeps
+			// the cursor.
+			break
+		}
+		page.Events = append(page.Events, cur.Events...)
+		page.State = cur.State
+		page.Job = cur.Job
+		if cur.NextCursor != "" {
+			page.NextCursor = cur.NextCursor
+		}
+		if cur.Job != nil || cur.State == wire.JobAuthRequired || len(page.Events) >= limit || !time.Now().Before(deadline) {
+			break
+		}
 	}
 	return object(page)
+}
+
+// waitChunk is the long-poll of one round: the time left, at most
+// maxWaitChunkMs, and at least a millisecond.
+func waitChunk(deadline time.Time) int {
+	ms := int(time.Until(deadline).Milliseconds())
+	return min(max(ms, 1), maxWaitChunkMs)
+}
+
+// terminal is whether a job in this state will not change again.
+func terminal(state string) bool {
+	switch state {
+	case wire.JobCompleted, wire.JobFailed, wire.JobCanceled, wire.JobRejected:
+		return true
+	}
+	return false
 }
 
 func (f *face) approve(ctx context.Context, _ *mcp.CallToolRequest, in approveIn) (*mcp.CallToolResult, any, error) {
@@ -400,7 +507,7 @@ func (f *face) approve(ctx context.Context, _ *mcp.CallToolRequest, in approveIn
 	if err != nil {
 		return failure(err)
 	}
-	j, err := f.backend.Approve(ctx, p, in.JobID, in.RequestID, in.Outcome)
+	j, err := f.backend.Approve(ctx, p, in.JobID, in.RequestID, wire.ApprovalOutcome{Outcome: wire.ApprovalSelected, OptionID: in.OptionID})
 	if err != nil {
 		return failure(err)
 	}

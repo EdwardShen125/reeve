@@ -143,16 +143,16 @@ func TestMCPServeListsToolsAndRunsAPreApprovedCommand(t *testing.T) {
 	if isErr || json.Unmarshal(raw, &j) != nil || !strings.HasPrefix(j.JobID, "j-") || j.Op != "exec" {
 		t.Fatalf("exec: %s %s", text, raw)
 	}
-	// Poll to the end: the terminal page carries the job.
+	// The call waited: the Job came back completed with its result.
+	if j.State != wire.JobCompleted || j.Result == nil || j.Result.ExitCode == nil || *j.Result.ExitCode != 0 {
+		t.Fatalf("exec did not wait for the job: %s %s", text, raw)
+	}
+	// job_events without waitMs answers every event since the cursor with
+	// the terminal job, in one call.
+	raw, text, isErr = mcpCall(t, cs, mcpface.ToolJobEvents, map[string]any{"jobId": j.JobID})
 	var page mcpface.EventsPage
-	for deadline := time.Now().Add(30 * time.Second); time.Now().Before(deadline); {
-		raw, text, isErr = mcpCall(t, cs, mcpface.ToolJobEvents, map[string]any{"jobId": j.JobID, "waitMs": 500})
-		if isErr || json.Unmarshal(raw, &page) != nil {
-			t.Fatalf("job_events: %s %s", text, raw)
-		}
-		if page.State == wire.JobCompleted || page.State == wire.JobFailed || page.State == wire.JobRejected || page.State == wire.JobCanceled {
-			break
-		}
+	if isErr || json.Unmarshal(raw, &page) != nil {
+		t.Fatalf("job_events: %s %s", text, raw)
 	}
 	if page.State != wire.JobCompleted || page.Job == nil || page.Job.JobID != j.JobID || page.NextCursor == "" {
 		t.Fatalf("the job did not complete: %+v", page)
@@ -195,7 +195,7 @@ func TestMCPServeExecNeedingApprovalThenApprove(t *testing.T) {
 		t.Fatalf("the request offers %v", paused.Request.Options)
 	}
 	raw, text, isErr = mcpCall(t, cs, mcpface.ToolApprove, map[string]any{
-		"jobId": paused.JobID, "requestId": paused.Request.RequestID, "outcome": map[string]any{"outcome": "selected", "optionId": "not-offered"},
+		"jobId": paused.JobID, "requestId": paused.Request.RequestID, "optionId": "not-offered",
 	})
 	var env struct {
 		Error *wire.Error `json:"error"`
@@ -204,7 +204,7 @@ func TestMCPServeExecNeedingApprovalThenApprove(t *testing.T) {
 		t.Fatalf("an unoffered option: %s %s", text, raw)
 	}
 	raw, text, isErr = mcpCall(t, cs, mcpface.ToolApprove, map[string]any{
-		"jobId": paused.JobID, "requestId": paused.Request.RequestID, "outcome": map[string]any{"outcome": "selected", "optionId": "allow-once"},
+		"jobId": paused.JobID, "requestId": paused.Request.RequestID, "optionId": "allow-once",
 	})
 	var j wire.Job
 	if isErr || json.Unmarshal(raw, &j) != nil || j.JobID != paused.JobID {

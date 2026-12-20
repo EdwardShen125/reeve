@@ -2,10 +2,13 @@ package main
 
 import (
 	"bytes"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
 	"log/slog"
+	"net/http"
+	"net/http/httptest"
 	"os"
 	"path/filepath"
 	"runtime"
@@ -348,4 +351,81 @@ func pendingLine(out string) string {
 		}
 	}
 	return ""
+}
+
+// `reeve approvals`, `reeve approve` and `reeve job` take --target: a job
+// that paused on a paired node is listed, decided and read from this
+// machine, over the network face with the pairing's credential — one
+// terminal for the fleet. A node that is not paired says so before
+// anything is dialed.
+func TestApproveTargetDecidesOnThePairedNode(t *testing.T) {
+	isolateHome(t)
+	b := startPairedNode(t, "b", "always")
+	home := remoteHome(t, "reeve-a-")
+	pairWith(t, home, b, true)
+	// A job that needs a human, submitted on b as its owner.
+	resp, err := ctlCall(t, b.ctl, "reeve.exec.prepare", map[string]any{"cmd": "go version", "cwd": "home://src"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	raw, _ := json.Marshal(resp.Result)
+	var p wire.Plan
+	if err := json.Unmarshal(raw, &p); err != nil {
+		t.Fatal(err)
+	}
+	// reeve.exec.run takes an Idempotency-Key, as every submitting call does.
+	body, _ := json.Marshal(map[string]any{"jsonrpc": "2.0", "id": "t", "method": "reeve.exec.run", "params": map[string]any{"planId": p.PlanID}})
+	req := httptest.NewRequest(http.MethodPost, "/v1/rpc", bytes.NewReader(body))
+	req.Header.Set("Idempotency-Key", "t-approve-target")
+	rec := httptest.NewRecorder()
+	b.ctl.ServeHTTP(rec, req)
+	var env wire.Response
+	if err := json.Unmarshal(rec.Body.Bytes(), &env); err != nil || env.Error != nil {
+		t.Fatalf("exec.run: %v %s", err, rec.Body.String())
+	}
+	var submitted wire.Job
+	if raw, _ := json.Marshal(env.Result); json.Unmarshal(raw, &submitted) != nil || submitted.JobID == "" {
+		t.Fatalf("job %s", raw)
+	}
+	// Listed from here, with the option a human picks.
+	var jobID, requestID string
+	deadline := time.Now().Add(10 * time.Second)
+	for time.Now().Before(deadline) {
+		out, err := runRootIn(t, "", "approvals", "--target", "b", "--home", home)
+		if err != nil {
+			t.Fatalf("approvals on b: %v", err)
+		}
+		if f := strings.Fields(pendingLine(out)); len(f) >= 2 {
+			jobID, requestID = f[0], f[1]
+			break
+		}
+		time.Sleep(20 * time.Millisecond)
+	}
+	if jobID != submitted.JobID || requestID == "" {
+		t.Fatalf("pending %q %q, want job %s", jobID, requestID, submitted.JobID)
+	}
+	// Decided from here; the job runs on b and its record carries the result.
+	out, err := runRootIn(t, "", "approve", jobID, requestID, "--target", "b", "--home", home, "--option", "allow-once")
+	if err != nil || !strings.Contains(out, "decided: allow-once") {
+		t.Fatalf("approve on b: %v\n%s", err, out)
+	}
+	deadline = time.Now().Add(10 * time.Second)
+	for time.Now().Before(deadline) {
+		out, err = runRootIn(t, "", "job", jobID, "--target", "b", "--home", home)
+		if err != nil {
+			t.Fatalf("job on b: %v", err)
+		}
+		if strings.Contains(out, `"state": "completed"`) {
+			break
+		}
+		time.Sleep(20 * time.Millisecond)
+	}
+	if b.runs.Load() != 1 || !strings.Contains(out, `"exitCode": 0`) {
+		t.Fatalf("runs %d\n%s", b.runs.Load(), out)
+	}
+	// Not paired: said before anything is dialed.
+	_, err = runRootIn(t, "", "approve", jobID, requestID, "--target", "nowhere", "--home", home, "--option", "allow-once")
+	if err == nil || !strings.Contains(err.Error(), `not paired with "nowhere"`) {
+		t.Fatalf("an unpaired target: %v", err)
+	}
 }

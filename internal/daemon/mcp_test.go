@@ -106,8 +106,9 @@ func wantToolError(t *testing.T, res *mcp.CallToolResult, text string) toolError
 }
 
 // A pre-approved exec over the control face runs through the gates with the
-// fake runner and the Job the tool returns reaches completed; job_events
-// pages with a decimal nextCursor and carries the job once terminal.
+// fake runner, and the call waits: the Job the tool returns is completed
+// with its result on it; job_events pages with a decimal nextCursor and
+// carries the job once terminal.
 func TestMCPExecPreApprovedCompletesAndJobEventsCarriesTheJob(t *testing.T) {
 	fr := &fakeRunner{lines: []string{"hello", "world"}, result: exec.Result{ExitCode: 0, Duration: time.Millisecond}}
 	ts := newExecServer(t, onRisk(), fr, time.Minute)
@@ -118,11 +119,8 @@ func TestMCPExecPreApprovedCompletesAndJobEventsCarriesTheJob(t *testing.T) {
 	if err := json.Unmarshal(raw, &j); err != nil {
 		t.Fatal(err)
 	}
-	if j.JobID == "" || j.Op != "exec" || (j.State != wire.JobSubmitted && j.State != wire.JobWorking) || j.Principal != identity.Owner.Subject {
+	if j.JobID == "" || j.Op != "exec" || j.State != wire.JobCompleted || j.Principal != identity.Owner.Subject || j.Result == nil || j.Result.ExitCode == nil || *j.Result.ExitCode != 0 || len(j.Artifacts) != 2 {
 		t.Fatalf("job %s", raw)
-	}
-	if got := waitTerminal(t, ts, j.JobID); got.State != wire.JobCompleted {
-		t.Fatalf("job ended %s", got.State)
 	}
 	if fr.calls != 1 {
 		t.Fatalf("runner calls %d", fr.calls)
@@ -225,9 +223,7 @@ func TestMCPExecNeedingApprovalThenApprove(t *testing.T) {
 	}
 
 	// An option that was not offered is never read as approval.
-	res, _, text = callTool(t, cs, mcpface.ToolApprove, map[string]any{
-		"jobId": paused.JobID, "requestId": req.RequestID, "outcome": map[string]any{"outcome": "selected", "optionId": "allow-always"},
-	})
+	res, _, text = callTool(t, cs, mcpface.ToolApprove, map[string]any{"jobId": paused.JobID, "requestId": req.RequestID, "optionId": "allow-always"})
 	if e := wantToolError(t, res, text); e.Code != wire.CodeApprovalOutcomeInvalid || e.Reason != "approval_outcome_invalid" {
 		t.Fatalf("unoffered option: %+v", e)
 	}
@@ -236,9 +232,7 @@ func TestMCPExecNeedingApprovalThenApprove(t *testing.T) {
 	}
 
 	// The offered option completes the job.
-	res, raw, text = callTool(t, cs, mcpface.ToolApprove, map[string]any{
-		"jobId": paused.JobID, "requestId": req.RequestID, "outcome": map[string]any{"outcome": "selected", "optionId": "allow-once"},
-	})
+	res, raw, text = callTool(t, cs, mcpface.ToolApprove, map[string]any{"jobId": paused.JobID, "requestId": req.RequestID, "optionId": "allow-once"})
 	if res.IsError {
 		t.Fatalf("approve: %s", text)
 	}
@@ -253,9 +247,7 @@ func TestMCPExecNeedingApprovalThenApprove(t *testing.T) {
 		t.Fatalf("job ended %s after %d runs", got.State, fr.calls)
 	}
 	// Deciding the same request again is refused.
-	res, _, text = callTool(t, cs, mcpface.ToolApprove, map[string]any{
-		"jobId": paused.JobID, "requestId": req.RequestID, "outcome": map[string]any{"outcome": "selected", "optionId": "allow-once"},
-	})
+	res, _, text = callTool(t, cs, mcpface.ToolApprove, map[string]any{"jobId": paused.JobID, "requestId": req.RequestID, "optionId": "allow-once"})
 	if e := wantToolError(t, res, text); e.Code != wire.CodeInvalidParams {
 		t.Fatalf("second decision: %+v", e)
 	}

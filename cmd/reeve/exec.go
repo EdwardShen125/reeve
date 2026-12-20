@@ -256,16 +256,16 @@ func newJobsCmd() *cobra.Command {
 }
 
 // `reeve job <id> [--events]` prints a job record, and its events as JSON
-// lines when asked.
+// lines when asked; --target reads the job on a paired node's daemon.
 func newJobCmd() *cobra.Command {
-	var home string
+	var home, target string
 	var withEvents bool
 	cmd := &cobra.Command{
 		Use:   "job <jobId>",
 		Short: "Print a job record; --events prints its events",
 		Args:  cobra.ExactArgs(1),
 		RunE: func(cmd *cobra.Command, args []string) error {
-			c, root, err := clientFor("", home)
+			c, root, err := clientForNode(target, home)
 			if err != nil {
 				return err
 			}
@@ -305,20 +305,22 @@ func newJobCmd() *cobra.Command {
 			return nil
 		},
 	}
-	cmd.Flags().StringVar(&home, "home", "", "data root whose daemon to ask (default $REEVE_HOME or ~/reeve)")
+	cmd.Flags().StringVar(&home, "home", "", dataRootFlag)
+	cmd.Flags().StringVar(&target, "target", "", nodeTargetFlag)
 	cmd.Flags().BoolVar(&withEvents, "events", false, "also print the job's events, one JSON line each")
 	return cmd
 }
 
-// `reeve approvals` lists requests waiting for a human.
+// `reeve approvals` lists requests waiting for a human, here or on a paired
+// node.
 func newApprovalsCmd() *cobra.Command {
-	var home string
+	var home, target string
 	cmd := &cobra.Command{
 		Use:   "approvals",
 		Short: "List approval requests waiting for a human",
 		Args:  cobra.NoArgs,
 		RunE: func(cmd *cobra.Command, _ []string) error {
-			c, root, err := clientFor("", home)
+			c, root, err := clientForNode(target, home)
 			if err != nil {
 				return err
 			}
@@ -337,14 +339,16 @@ func newApprovalsCmd() *cobra.Command {
 			return nil
 		},
 	}
-	cmd.Flags().StringVar(&home, "home", "", "data root whose daemon to ask (default $REEVE_HOME or ~/reeve)")
+	cmd.Flags().StringVar(&home, "home", "", dataRootFlag)
+	cmd.Flags().StringVar(&target, "target", "", nodeTargetFlag)
 	return cmd
 }
 
 // `reeve approve <jobId> <requestId> --option <optionId>` answers a
-// request with one of the options it offered; `--option cancel` cancels.
+// request with one of the options it offered; `--option cancel` cancels;
+// --target decides on a paired node's daemon.
 func newApproveCmd() *cobra.Command {
-	var home, option string
+	var home, option, target string
 	cmd := &cobra.Command{
 		Use:   "approve <jobId> <requestId>",
 		Short: "Answer an approval request with one of its offered options",
@@ -353,7 +357,7 @@ func newApproveCmd() *cobra.Command {
 			if option == "" {
 				return errors.New("give --option, one of the offered optionIds (see `reeve approvals`), or cancel")
 			}
-			c, root, err := clientFor("", home)
+			c, root, err := clientForNode(target, home)
 			if err != nil {
 				return err
 			}
@@ -371,7 +375,8 @@ func newApproveCmd() *cobra.Command {
 			return nil
 		},
 	}
-	cmd.Flags().StringVar(&home, "home", "", "data root whose daemon to ask (default $REEVE_HOME or ~/reeve)")
+	cmd.Flags().StringVar(&home, "home", "", dataRootFlag)
+	cmd.Flags().StringVar(&target, "target", "", nodeTargetFlag)
 	cmd.Flags().StringVar(&option, "option", "", "an offered optionId, or cancel")
 	return cmd
 }

@@ -305,20 +305,21 @@ func TestMCPServeRunsOnAnotherPairedNode(t *testing.T) {
 		t.Fatalf("ran %d times before the approval", b.runs.Load())
 	}
 	raw, text, isErr = mcpCall(t, cs, mcpface.ToolApprove, map[string]any{
-		"jobId": paused.JobID, "requestId": paused.Request.RequestID, "outcome": map[string]any{"outcome": "selected", "optionId": "allow-once"},
+		"jobId": paused.JobID, "requestId": paused.Request.RequestID, "optionId": "allow-once",
 	})
 	var j wire.Job
 	if isErr || json.Unmarshal(raw, &j) != nil || j.JobID != paused.JobID {
 		t.Fatalf("approve on b through the proxy: %s %s", text, raw)
 	}
+	// Without waitMs the call waits for the terminal state over TLS — in
+	// rounds under the RPC client's own timeout — and returns the job
+	// with its result, so one call holds the outcome.
+	raw, text, isErr = mcpCall(t, cs, mcpface.ToolJobEvents, map[string]any{"jobId": j.JobID})
 	var page mcpface.EventsPage
-	for deadline := time.Now().Add(30 * time.Second); time.Now().Before(deadline) && page.Job == nil; {
-		raw, text, isErr = mcpCall(t, cs, mcpface.ToolJobEvents, map[string]any{"jobId": j.JobID, "waitMs": 500})
-		if isErr || json.Unmarshal(raw, &page) != nil {
-			t.Fatalf("job_events: %s %s", text, raw)
-		}
+	if isErr || json.Unmarshal(raw, &page) != nil {
+		t.Fatalf("job_events: %s %s", text, raw)
 	}
-	if page.State != wire.JobCompleted || page.Job == nil || b.runs.Load() != 1 {
+	if page.State != wire.JobCompleted || page.Job == nil || page.Job.Result == nil || page.Job.Result.ExitCode == nil || *page.Job.Result.ExitCode != 0 || b.runs.Load() != 1 {
 		t.Fatalf("the job did not run on b: %+v runs=%d", page, b.runs.Load())
 	}
 	// The audit chain on b has the approval and the policy decision.
@@ -362,7 +363,7 @@ func TestMCPServeApproveOnAnotherNodeNeedsOwner(t *testing.T) {
 		t.Fatalf("ran %d times without an approval", b.runs.Load())
 	}
 	raw, text, isErr = mcpCall(t, cs, mcpface.ToolApprove, map[string]any{
-		"jobId": job.JobID, "requestId": "r-none", "outcome": map[string]any{"outcome": "selected", "optionId": "allow-once"},
+		"jobId": job.JobID, "requestId": "r-none", "optionId": "allow-once",
 	})
 	var env struct {
 		Error *wire.Error `json:"error"`

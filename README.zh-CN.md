@@ -269,9 +269,9 @@ reeve setup                              # 在找到的 Claude Code 或 Codex �
 |---|---|
 | `exec [--cwd DIR] [--env KEY=VALUE]... [--timeout-sec N] [--egress] -- <command>` | 在本机过门跑一条命令；在终端问你（或从 `reeve approvals` + `reeve approve`）；以作业的退出码退出 |
 | `jobs [state]` | 记录在案的作业，最新的在前 |
-| `job <jobId> [--events]` | 一条作业记录，带 `--events` 时是它的事件，每行一个 JSON |
-| `approvals` | 等人决定的审批请求 |
-| `approve <jobId> <requestId> [--option ID\|cancel]` | 用它提供的一个选项作答，或取消 |
+| `job <jobId> [--events] [--target node]` | 一条作业记录，带 `--events` 时是它的事件，每行一个 JSON；带 `--target` 时读已配对的节点 |
+| `approvals [--target node]` | 等人决定的审批请求，本机或已配对的节点 |
+| `approve <jobId> <requestId> [--option ID\|cancel] [--target node]` | 用它提供的一个选项作答，或取消；带 `--target` 时在已配对的节点上 |
 | `audit verify` | 校验哈希链；指出第一条不成立的行 |
 | `policy explain --cmd "…" [--cwd DIR] [--timeout-sec N] [--egress]` 或 `--delegate AGENT [--repo REPO]` | 对一条命令或一个 delegate 方案，策略会怎么判，在任何东西运行之前 |
 
@@ -366,11 +366,11 @@ sequenceDiagram
 |---|---|
 | `describe` | 一台机器的卡片 |
 | `place` | 匹配结构化过滤器的机器，每台带理由 |
-| `exec` | 在目标机上跑命令；可能停下等审批 |
+| `exec` | 在目标机上跑命令；默认等结果（30 秒），带回带 `exitCode` 和输出尾部的作业；可能停下等审批 |
 | `delegate` | 把目标交给目标机上的 agent；可能停下等审批 |
-| `job_events` | 按游标取作业事件；`waitMs` 长轮询；终态时给完整作业 |
-| `approve` | 用它提供的选项之一答一个审批 |
-| `push` | 把本地目录送到目标机（仅本地代理） |
+| `job_events` | 按游标取作业事件；默认等到终态，给了 `waitMs` 则长轮询一轮；终态时给完整作业 |
+| `approve` | 用它提供的选项之一、按 `optionId` 答一个审批 |
+| `push` | 把本地目录送到目标机（仅本地代理）；落地的目录作为 exec 的 `cwd` 带回 |
 | `pull` | 把作业产物或按路径指定的文件取到本机（仅本地代理） |
 | `fetch` | 让目标机自己下载一个 URL，校验哈希 |
 | `doctor` | 机器上哪里不对，以及精确修法 |

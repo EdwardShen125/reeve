@@ -129,6 +129,20 @@ func clientFor(target, home string) (*rpcclient.Client, string, error) {
 	return c, root, err
 }
 
+// clientForNode is clientFor for a verb whose --target names a paired
+// node rather than an address: the job verbs (list, read, approve) read
+// and decide on another machine's daemon over the network face, with the
+// pairing's credential, as an owner must. explain has nothing to explain
+// there: a pairing that is missing says so before anything is dialed, and
+// the node's own errors pass through.
+func clientForNode(target, home string) (*rpcclient.Client, string, error) {
+	if target == "" {
+		return clientFor("", home)
+	}
+	c, err := pairedClient(target, home)
+	return c, "", err
+}
+
 // explain turns a transport failure against the control endpoint into "no
 // daemon", with the way out; a daemon's own error answer passes through as
 // the protocol error it is.
