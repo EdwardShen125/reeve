@@ -126,7 +126,7 @@ go install github.com/EdwardShen125/reeve/cmd/reeve@latest
 | 身份 | Tailscale 节点身份、mTLS，或配对 | 同左 | 同左 |
 | 真机跑过 | 安装、升级、回滚、一次 delegate 作业 | 安装；CI 和容器里的测试 | CI 里的安装脚本和服务测试（schtasks 走桩，任务 XML 在 Windows runner 上交给真 schtasks）；升级交接还没在真机上跑过 |
 
-Agent：Codex（`codex-cli` 0.144.6：跑过真实的 delegate 作业）和 Claude Code（2.1.296：检测到、读到登录态、真机上一次以 `auth_required` 结束的 delegate 作业；turn 协议按厂商文档的形态验证）。
+Agent：Codex（`codex-cli` 0.144.6：跑过真实的 delegate 作业；schema 包取自 0.179.0，它没改 adapter 读的任何东西，更新的 minor 版本只在 doctor 里给一条说明而不是拒绝）和 Claude Code（2.1.296：检测到、读到登录态、真机上一次以 `auth_required` 结束的 delegate 作业；turn 协议按厂商文档的形态验证）。
 
 ### 五分钟，一台机器
 

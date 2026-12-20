@@ -124,7 +124,7 @@ go install github.com/EdwardShen125/reeve/cmd/reeve@latest
 | Identity | Tailscale peer identity, mTLS, or pairing | the same | the same |
 | Run for real | install, upgrade, rollback, a delegate job | install, tests in CI and a container | the install script and the service tests in CI (schtasks through stubs, and the task XML handed to the real schtasks on the Windows runner); the upgrade handoff has not run on a real machine yet |
 
-Agents: Codex (`codex-cli` 0.144.6: a real delegate job ran) and Claude Code (2.1.296: detected, its login state read, a delegate job ending `auth_required` on a real machine; the turn protocol against the vendor's documented shape).
+Agents: Codex (`codex-cli` 0.144.6: a real delegate job ran; the schema bundle is from 0.179.0, which changed nothing the adapter reads, and a newer minor runs with a doctor note rather than a refusal) and Claude Code (2.1.296: detected, its login state read, a delegate job ending `auth_required` on a real machine; the turn protocol against the vendor's documented shape).
 
 ### Five minutes, one machine
 
