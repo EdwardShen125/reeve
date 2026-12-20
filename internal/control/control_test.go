@@ -284,3 +284,32 @@ func TestOwnerSeesThisUserOnBothEnds(t *testing.T) {
 		t.Fatal("an unknown uid (-1) passed as the owner")
 	}
 }
+
+// Alive is the liveness the service verbs wait for: nothing under the root
+// answers false, a listener behind the endpoint true, and the endpoint
+// gone again with its listener. The connection it makes sends nothing:
+// the listener sees a client that closes.
+func TestAliveIsAListenerBehindTheEndpoint(t *testing.T) {
+	home := tempHome(t)
+	if Alive(home) {
+		t.Fatal("nothing listens and Alive said yes")
+	}
+	ln, err := Listen(home)
+	if err != nil {
+		t.Fatal(err)
+	}
+	server := serveEcho(t, ln)
+	if !Alive(home) {
+		t.Fatal("a listener is behind the endpoint and Alive said no")
+	}
+	select {
+	case s := <-server:
+		s.Close()
+	case <-time.After(2 * time.Second):
+		t.Fatal("the listener never saw Alive's connection")
+	}
+	_ = ln.Close()
+	if Alive(home) {
+		t.Fatal("the listener is gone and Alive said yes")
+	}
+}

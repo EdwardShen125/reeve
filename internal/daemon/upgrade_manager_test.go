@@ -11,18 +11,25 @@ import (
 	"github.com/EdwardShen125/reeve/internal/wire"
 )
 
-// A daemon that runs under launchd or systemd is restarted by the manager
-// when it exits, so the handoff of a self-update spawns nothing: the job
-// id goes into the marker the next start reads, and this daemon is only
-// asked to stop. A spawned handoff beside the manager's restart would
-// race it for the address.
+// A daemon that runs under launchd, systemd or the Windows task is
+// restarted by the manager when it exits, so the handoff of a self-update
+// spawns nothing: the job id goes into the marker the next start reads,
+// and this daemon is only asked to stop. A spawned handoff beside the
+// manager's restart would race it for the address, and under the task
+// the scheduler's job would take the child with the old process.
 func TestUpgradeUnderAManagerLeavesTheMarkerAndStops(t *testing.T) {
+	for _, manager := range []string{"launchd", "systemd", "schtasks"} {
+		t.Run(manager, func(t *testing.T) { upgradeUnderAManagerLeavesTheMarkerAndStops(t, manager) })
+	}
+}
+
+func upgradeUnderAManagerLeavesTheMarkerAndStops(t *testing.T, manager string) {
 	t.Setenv("REEVE_UPGRADE_STUB", "1.2.3")
 	archive := upgradetest.BinaryArchive(t, runtime.GOOS, runtime.GOARCH, upgradetest.ThisBinary(t))
 	rel := upgradetest.NewRelease(t, "1.2.3", []upgradetest.Archive{archive})
 	old := []byte("#!/bin/sh\necho old\n")
 	ts := newUpgradeServer(t, identity.Chain{}, upgradeRules("allow", "on-risk"), rel.URL(), rel.Pub, old)
-	ts.s.opt.ServiceManager = "launchd"
+	ts.s.opt.ServiceManager = manager
 	plan, e := upgradePrepareRPC(t, ts.ctl, wire.UpgradePrepareParams{})
 	if e != nil {
 		t.Fatal(e)

@@ -1,7 +1,7 @@
 // Package servicetest puts the service managers' stubs on the PATH for the
 // tests of what runs them (internal/service, cmd/reeve's `reeve service`):
 // the test binary itself, copied under each manager's name (launchctl,
-// systemctl, schtasks, ps) through Main, so the argv a test reads is the
+// systemctl, schtasks, netsh, ps) through Main, so the argv a test reads is the
 // real one, byte for byte, on every platform and without a shell script.
 // Each stub records its call as one JSON line in the Stubs' log and
 // answers as the test's script says. Production code never imports it.
@@ -29,9 +29,10 @@ const (
 	scriptEnv = "REEVE_SERVICETEST_SCRIPT"
 )
 
-// The names a test binary may be started under: the service managers, and
-// ps, which reads a running daemon's start time on macOS.
-var stubNames = []string{"launchctl", "systemctl", "schtasks", "ps"}
+// The names a test binary may be started under: the service managers,
+// netsh (the firewall's client, Windows), and ps, which reads a running
+// daemon's start time on macOS.
+var stubNames = []string{"launchctl", "systemctl", "schtasks", "netsh", "ps"}
 
 // Call is one run of a stub: the name it was started under and its argv.
 type Call struct {

@@ -98,12 +98,17 @@ func TestDoctorReportsEveryFindingWithItsFix(t *testing.T) {
 	if f := r.Findings[3]; !strings.HasPrefix(f.Fix, dead+" does not answer: ") {
 		t.Fatalf("endpoint fix %q", f.Fix)
 	}
-	// The fix is the vendor's line on another platform too.
+	// The fix is the vendor's line on another platform too, and on
+	// Windows the listener others reach brings the firewall row with it.
 	platform(t, "windows", "winget")
 	r, _ = doctor(t, ts, false, nil)
 	if r.Findings[1].Fix != "winget install -e --id OpenAI.Codex, or: reeve setup codex" {
 		t.Fatalf("windows fix %q", r.Findings[1].Fix)
 	}
+	if f := r.Findings[2]; f.Subject != "firewall" || f.State != "unknown" || !strings.Contains(f.Fix, "this program on tcp/4747") {
+		t.Fatalf("the firewall row: %+v", f)
+	}
+	platform(t, "darwin", "brew")
 	// The secret, once set, is no finding; the endpoint, once trusted or
 	// TLS, is none either.
 	ts.s.opt.Secrets = memSecrets{"LLAM_KEY": "x"}

@@ -41,6 +41,11 @@ func userSID() string {
 	return u.User.Sid.String()
 }
 
+// UserSID is the current process token's user sid, the same the pipe is
+// named by: the Task Scheduler's task for this daemon is scoped to it
+// (internal/service).
+func UserSID() string { return userSID() }
+
 func dialContext(ctx context.Context, home string) (net.Conn, error) {
 	c, err := winio.DialPipeContext(ctx, path(home))
 	if err != nil {

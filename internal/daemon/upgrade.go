@@ -849,11 +849,17 @@ func (s *Server) upgradeRollback(principal wire.Principal, target string) (wire.
 }
 
 // managed reports whether a service manager restarts this daemon when it
-// exits: launchd (KeepAlive) and systemd (Restart=always) do; a logon
-// task on Windows does not, so there the handoff is a process of this
-// daemon's own, as with no manager at all.
+// exits: launchd (KeepAlive), systemd (Restart=always) and the Windows
+// task (its every-minute repetition starts what is not running) do, so
+// the handoff is the marker the next start reads, not a process of this
+// daemon's own; under the task a child would die with the old process
+// anyway, since the scheduler tears the job it runs in down with it.
 func (s *Server) managed() bool {
-	return s.opt.ServiceManager == "launchd" || s.opt.ServiceManager == "systemd"
+	switch s.opt.ServiceManager {
+	case "launchd", "systemd", "schtasks":
+		return true
+	}
+	return false
 }
 
 // startDetached is Spawn's default; upgrade_unix.go and upgrade_windows.go.

@@ -4,12 +4,21 @@ package daemon
 
 // The detached start of the daemon a self-update hands over to (PROTOCOL
 // section 8.9), on Windows: the new binary starts in a new process group,
-// so a Ctrl+C on the old daemon's console is not delivered to it, and in
-// no job object of this process's making, so nothing closes on the old
-// daemon's exit that would kill it. (A job object with kill-on-close
-// around the old daemon itself, by whatever started it, is inherited by
-// every child unless breakaway is allowed; a service or a plain start
-// from Explorer has none.) Its output goes to the upgrade log.
+// so a Ctrl+C on the old daemon's console is not delivered to it, and
+// outside every job object the old daemon runs in (CREATE_BREAKAWAY_FROM_JOB),
+// so nothing closes on the old daemon's exit that would kill it. A job
+// object with kill-on-close around the old daemon is inherited by every
+// child unless breakaway is allowed, and a Task Scheduler task's action
+// runs in one the scheduler tears down when that process exits, taking
+// every process still in it (another daemon's run on a real machine found
+// its restart child killed that way, leaving no daemon). Outside a job
+// the flag has no effect. A job that forbids breakaway fails the start
+// with access denied, which upgrade.run answers by putting the previous
+// binary back and going on serving: better than a child that dies with
+// its parent. Under a task this reeve registered (service.json names
+// schtasks) the handoff spawns nothing at all: managed() leaves the
+// marker, and the task's repetition makes the next start. Its output
+// goes to the upgrade log.
 
 import (
 	"errors"
@@ -31,6 +40,10 @@ func AddrInUse(err error) bool {
 	return errors.Is(err, windows.WSAEADDRINUSE) || errors.Is(err, syscall.EADDRINUSE)
 }
 
+// creationFlags are the Start's: a new process group, and breakaway from
+// the parent's job object (a var for a test to read).
+var creationFlags = uint32(syscall.CREATE_NEW_PROCESS_GROUP) | windows.CREATE_BREAKAWAY_FROM_JOB
+
 func startDetachedWindows(sp Spawn) error {
 	cmd := exec.Command(sp.Path, sp.Args...) // #nosec G204 -- the daemon's own binary path, from the plan
 	cmd.Env = append(os.Environ(), sp.Env...)
@@ -41,8 +54,11 @@ func startDetachedWindows(sp Spawn) error {
 	} else {
 		cmd.Stdout, cmd.Stderr = nil, nil
 	}
-	cmd.SysProcAttr = &syscall.SysProcAttr{CreationFlags: syscall.CREATE_NEW_PROCESS_GROUP}
+	cmd.SysProcAttr = &syscall.SysProcAttr{CreationFlags: creationFlags}
 	if err := cmd.Start(); err != nil {
+		if errors.Is(err, syscall.ERROR_ACCESS_DENIED) {
+			return fmt.Errorf("start %s: the job object this daemon runs in forbids breakaway (a Task Scheduler task an older reeve registered, or a service's job); re-run `reeve service install`: %w", sp.Path, err)
+		}
 		return fmt.Errorf("start %s: %w", sp.Path, err)
 	}
 	go func() { _ = cmd.Wait() }()

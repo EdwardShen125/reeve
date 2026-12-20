@@ -11,6 +11,7 @@ import (
 	"context"
 	"errors"
 	"net"
+	"time"
 )
 
 // ErrRunning is returned by Listen when another daemon owns the endpoint.
@@ -44,6 +45,27 @@ func Listen(home string) (net.Listener, error) {
 // DialContext connects a client (the CLI) to the control endpoint.
 func DialContext(ctx context.Context, home string) (net.Conn, error) {
 	return dialContext(ctx, home)
+}
+
+// aliveTimeout bounds Alive's dial: the endpoint is local, and a listener
+// that is there accepts at once.
+const aliveTimeout = 250 * time.Millisecond
+
+// Alive reports whether a daemon holds the control endpoint under home: a
+// connection the endpoint accepts is a listener behind it, and the
+// endpoint goes with its process. Nothing is sent on the connection. It
+// is the liveness `reeve service` waits for: a manager's own word
+// (launchctl, systemctl, schtasks) says what the manager believes about
+// its unit, this says whether a daemon is there to answer.
+func Alive(home string) bool {
+	ctx, cancel := context.WithTimeout(context.Background(), aliveTimeout)
+	defer cancel()
+	c, err := dialContext(ctx, home)
+	if err != nil {
+		return false
+	}
+	_ = c.Close()
+	return true
 }
 
 // isOwner is the unix peer-credential decision on its own, so it can be

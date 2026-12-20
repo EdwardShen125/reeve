@@ -1,14 +1,14 @@
 // Package service registers the daemon with the user's service manager
 // (PROTOCOL section 8.9, "Running as a service"), so nobody starts
 // `reeve serve` by hand: a LaunchAgent on macOS (launchd), a user unit on
-// Linux (systemd --user), a Scheduled Task at logon on Windows (schtasks).
-// Per user only, no administrator: the unit runs the reeve that installed
-// it, by absolute path, as `serve --home <root>`, under the user's own
-// session, so the data root, the keychain and the vendor CLIs are the
-// user's. Each platform's file holds its manager's words; this one holds
-// what they share: the definition, the result, the arguments of the unit,
-// and the way a manager's failure is reported, with the command to run by
-// hand.
+// Linux (systemd --user), a Scheduled Task at logon on Windows (the Task
+// Scheduler's XML through schtasks, taskdefinition.go). Per user only, no
+// administrator: the unit runs the reeve that installed it, by absolute
+// path, as `serve --home <root>`, under the user's own session, so the
+// data root, the keychain and the vendor CLIs are the user's. Each
+// platform's file holds its manager's words; this one holds what they
+// share: the definition, the result, the arguments of the unit, and the
+// way a manager's failure is reported, with the command to run by hand.
 package service
 
 import (
@@ -64,6 +64,12 @@ type Result struct {
 	// Note is one line more: the manager's name, what uninstall did, or
 	// why nothing is registered.
 	Note string
+	// More is what the install leaves for the owner, text to print after
+	// the status with its lines as they are: what needed an administrator
+	// and did not get one (on Windows, the firewall rule for a listener
+	// other machines reach), with the commands to run from an elevated
+	// terminal. Empty when nothing is left.
+	More string
 }
 
 // args is the unit's command after the binary: `serve --home <Home>`

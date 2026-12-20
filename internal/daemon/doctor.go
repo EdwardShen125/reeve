@@ -9,6 +9,7 @@ import (
 	"maps"
 	"net"
 	"net/url"
+	"os"
 	"slices"
 	"strconv"
 	"strings"
@@ -19,6 +20,7 @@ import (
 	"github.com/EdwardShen125/reeve/internal/card"
 	"github.com/EdwardShen125/reeve/internal/config"
 	"github.com/EdwardShen125/reeve/internal/secrets"
+	"github.com/EdwardShen125/reeve/internal/service"
 	"github.com/EdwardShen125/reeve/internal/wire"
 )
 
@@ -53,6 +55,9 @@ const (
 	stateSecretMissing       = "secret-missing"
 	stateEmpty               = "empty"
 	stateOutdated            = "outdated"
+	// stateUnknown is a finding the daemon cannot check and does not
+	// guess at: the Windows firewall, which it does not read.
+	stateUnknown = "unknown"
 
 	// subjectRepos is the exec roots' subject: with none allowed, every
 	// exec plan (an installer's included) is refused.
@@ -61,6 +66,11 @@ const (
 	// subjectNetwork is the network finding's subject; the fix is the key
 	// to set (network.tls: auto).
 	subjectNetwork = "network.tls"
+
+	// subjectFirewall is the Windows firewall finding's subject
+	// (ARCHITECTURE, the platform limits row): the allow rule the
+	// listener needs, which needs an administrator.
+	subjectFirewall = "firewall"
 
 	// subjectReeve is the release finding's subject (PROTOCOL section
 	// 8.9): the reeve this daemon runs, when a newer release is published.
@@ -111,6 +121,9 @@ func (s *Server) doctor(ctx context.Context, target string) (DoctorResult, *wire
 	out = append(out, s.agentFindings(ctx)...)
 	out = append(out, s.profileFindings(ctx)...)
 	if f, ok := s.networkFinding(); ok {
+		out = append(out, f)
+	}
+	if f, ok := s.firewallFinding(); ok {
 		out = append(out, f)
 	}
 	if f, ok := s.reposFinding(); ok {
@@ -316,6 +329,40 @@ func loopbackListen(listen string) bool {
 	}
 	ip := net.ParseIP(host)
 	return ip != nil && ip.IsLoopback()
+}
+
+// firewallFinding is the Windows firewall (ARCHITECTURE, the platform
+// limits row "Windows Firewall"): a listener other machines reach is
+// dropped until an allow rule names the program, and the rule needs an
+// administrator, so the fix is the two netsh lines for an elevated
+// terminal. The firewall is not the daemon's to read, so the state is
+// unknown, never a guess. Loopback (which the firewall lets through),
+// another platform, or no listen address (the daemon reads its config)
+// is no finding.
+func (s *Server) firewallFinding() (Finding, bool) {
+	if setupGOOS != "windows" || s.opt.Config.Listen == "" || loopbackListen(s.opt.Config.Listen) {
+		return Finding{}, false
+	}
+	exe, err := os.Executable()
+	if err != nil {
+		return Finding{}, false
+	}
+	lines := service.FirewallLines(exe, s.opt.Config.Listen)
+	if len(lines) == 0 {
+		return Finding{}, false
+	}
+	fix := fmt.Sprintf("an inbound allow rule for this program on %s, which needs an administrator (`reeve service install --listen %s` from an elevated terminal makes it); from an elevated terminal: %s; a dismissed firewall prompt leaves a block rule, which beats any allow rule until it is deleted, and the first line clears them",
+		"tcp/"+portOf(s.opt.Config.Listen), s.opt.Config.Listen, strings.Join(lines, "; then: "))
+	return Finding{Subject: subjectFirewall, State: stateUnknown, Fix: fix}, true
+}
+
+// portOf is the port of a listen address, empty when it has none.
+func portOf(listen string) string {
+	_, port, err := net.SplitHostPort(listen)
+	if err != nil {
+		return ""
+	}
+	return port
 }
 
 // secretFindings names every secret a profile names that this target does

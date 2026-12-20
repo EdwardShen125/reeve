@@ -2,44 +2,89 @@
 
 package service
 
-// schtasks: the daemon as a Scheduled Task that runs at logon (\schtasks
-// /SC ONLOGON), the per-user way on Windows that needs no administrator.
-// A real Windows service needs a wrapper that talks to the service control
-// manager, which a Go daemon started as a plain process is not; the task is
-// the documented shape. It runs the reeve that installed it as
-// `serve --home <root>` under the user's own logon. The task is held by
-// the Task Scheduler, so there is no unit file: Path is empty and the
-// result carries neither a pid nor a start time, since schtasks gives
-// neither. Its words are the English ones (the Status line of its LIST
-// output, the error of a task that does not exist); on a Windows in another
-// language a running task reads as registered and not running, and a
-// missing one as an error, never as "not registered" by mistake.
+// schtasks registers the daemon as a Scheduled Task from the Task
+// Scheduler's XML (taskdefinition.go): a logon trigger scoped to the
+// installing user, which is what registers without an administrator; the
+// minute's repetition, which is the daemon's restart; the settings a
+// daemon needs against the schema's short-job defaults. A real Windows
+// service needs a wrapper that talks to the service control manager,
+// which a Go daemon started as a plain process is not; the task is the
+// documented shape. It runs the reeve that installed it as `serve --home
+// <root>` under the user's own logon, never elevated. The scheduler holds
+// the task, so there is no unit file of the manager's own (Path is empty;
+// the XML sent to it stays under the data root), and the result carries
+// neither a pid nor a start time. The scheduler's words are localized
+// and never read: the task's existence is the first column of its CSV
+// listing, the daemon's liveness the control endpoint answering.
+//
+// The firewall rule for a listener other machines reach is made here too,
+// since it has to be in place before the task's first start: elevated,
+// netsh runs; not elevated, the lines go into Result.More for an elevated
+// terminal.
 
-import "strings"
+import (
+	"fmt"
+	"os"
+	"path/filepath"
+	"strings"
+	"time"
 
-// The task's name as the Task Scheduler knows it.
-const taskName = "reeve serve"
+	"golang.org/x/sys/windows"
 
-// schtasks's words for a task that does not exist.
-const notRegistered = "cannot find the file specified"
+	"github.com/EdwardShen125/reeve/internal/control"
+)
 
-// schtasks runs the Task Scheduler's client.
-func schtasks(args ...string) (string, string, error) { return run("schtasks", args...) }
+// managerWindows is the manager `service install` records under the data
+// root (service.json): the daemon reads it to know that the task's
+// repetition restarts it, so a self-update leaves the marker and stops
+// instead of starting a child the scheduler's job would take with the
+// old process.
+const managerWindows = "schtasks"
 
-// create, run, query and delete are the commands the verbs run, each a
-// prefix of the words the error names.
+// taskFile is the task's XML under the data root once registered: what
+// was sent to the scheduler, kept so the command to run by hand names a
+// file that is there.
+const taskFile = "run/task.xml"
+
+// The schtasks commands, each a prefix of the words an error names: end
+// stops the task's instance, create registers the XML (/F over a task of
+// the same name), run starts it now (the logon trigger fires at logons
+// only), query lists every task as CSV rows without the header, delete
+// removes it.
 var (
-	create = []string{"/Create", "/F", "/SC", "ONLOGON", "/TN", taskName}
+	end    = []string{"/End", "/TN", taskName}
+	create = []string{"/Create", "/F", "/TN", taskName, "/XML"}
 	runNow = []string{"/Run", "/TN", taskName}
-	query  = []string{"/Query", "/TN", taskName, "/FO", "LIST"}
+	query  = []string{"/Query", "/FO", "CSV", "/NH"}
 	del    = []string{"/Delete", "/F", "/TN", taskName}
 )
 
-// Install creates the task (overwriting one of the same name, /F) with the
-// daemon's command, creates the data root and its run directory, and runs
-// the task now, which starts the daemon; it runs again at every logon. A
-// schtasks command that fails is an error naming the command to run by
-// hand. The answer is the task's status once the scheduler has started it.
+// Vars for the tests: the installing user's sid, whether this process is
+// elevated, the clock the repetition starts from, and the daemon's
+// liveness under a data root.
+var (
+	userSID  = control.UserSID
+	elevated = isElevated
+	now      = time.Now
+	alive    = control.Alive
+)
+
+// isElevated is whether this process's token is elevated (an administrator
+// who said yes to UAC): what the firewall rule needs.
+func isElevated() bool { return windows.GetCurrentProcessToken().IsElevated() }
+
+// schtasks and netsh run the Task Scheduler's and the firewall's clients.
+func schtasks(args ...string) (stdout, stderr string, err error) { return run("schtasks", args...) }
+func netsh(args ...string) (stdout, stderr string, err error)    { return run("netsh", args...) }
+
+// Install ends an instance of an earlier definition, registers the task
+// from its XML (overwriting a task of the same name), records the
+// manager under the data root, makes the firewall rule when the listen
+// address needs one and this process may, runs the task now, and waits
+// for the daemon to answer on its control endpoint; the answer is the
+// task's status then. A schtasks command that fails is an error naming
+// the command to run by hand; the XML stays under the data root, so the
+// command names a file that is there.
 func Install(d Definition) (Result, error) {
 	if err := d.validate(); err != nil {
 		return Result{}, err
@@ -47,85 +92,137 @@ func Install(d Definition) (Result, error) {
 	if err := d.prepare(); err != nil {
 		return Result{}, err
 	}
-	createArgs := append(append([]string(nil), create...), "/TR", taskCommand(d))
-	if _, stderr, err := schtasks(createArgs...); err != nil {
-		return Result{}, manual("schtasks", createArgs, stderr, err, "", commandLine("schtasks", createArgs...))
+	// The scheduler ignores /Run while an instance runs, so a daemon
+	// started by an earlier install would go on with the old command;
+	// its instance ends first. A task that is not there, or not running,
+	// answers an error, which is nothing to act on: the daemon itself is
+	// the CLI's to stop first (reeve.stop), and one outside the task,
+	// a handoff's child, is reached by that alone.
+	_, _, _ = schtasks(end...)
+	path := filepath.Join(d.Home, taskFile)
+	if err := writeFile(path, []byte(taskXML(d, userSID(), now())), 0o600); err != nil {
+		return Result{}, err
 	}
+	createArgs := append(append([]string(nil), create...), path)
+	if _, stderr, err := schtasks(createArgs...); err != nil {
+		return Result{}, manual("schtasks", createArgs, stderr, err, path, commandLine("schtasks", createArgs...))
+	}
+	if err := Record(d.Home, managerWindows); err != nil {
+		return Result{}, err
+	}
+	more := firewall(d)
 	if _, stderr, err := schtasks(runNow...); err != nil {
 		return Result{}, manual("schtasks", runNow, stderr, err, "", commandLine("schtasks", runNow...))
 	}
-	r, err := awaitRunning(func() (Result, error) { return Status(d) })
-	r.Note = "schtasks"
-	return r, err
-}
-
-// Uninstall deletes the task; a task that does not exist is `not
-// registered`, not an error. A delete that fails names the command.
-func Uninstall(_ Definition) (Result, error) {
-	_, stderr, err := schtasks(del...)
-	if err == nil {
-		return Result{Note: "removed"}, nil
-	}
-	if strings.Contains(stderr, notRegistered) {
-		return Result{Note: "not registered"}, nil
-	}
-	return Result{Registered: true}, manual("schtasks", del, stderr, err, "", commandLine("schtasks", del...))
-}
-
-// Status reads the task from the scheduler and starts nothing: not
-// registered (the task does not exist), registered and not running (a
-// task whose status is Ready, Disabled, or anything but Running), running
-// (Status: Running). A schtasks that cannot answer is an error naming the
-// command, never "not registered".
-func Status(_ Definition) (Result, error) {
-	out, stderr, err := schtasks(query...)
+	// Liveness is the control endpoint answering, never the scheduler's
+	// word for its instance: a daemon that fails its bind exits at once
+	// and the task reads Ready a moment later, while a daemon started
+	// outside the task answers hello with an address of its own.
+	ran, _ := awaitRunning(func() (Result, error) { return Result{Running: d.Home != "" && alive(d.Home)}, nil })
+	r, err := Status(d)
 	if err != nil {
-		if strings.Contains(stderr, notRegistered) {
-			return Result{Note: "schtasks"}, nil
-		}
-		return Result{Note: "schtasks"}, manual("schtasks", query, stderr, err, "", commandLine("schtasks", query...))
+		return Result{}, err
 	}
-	r := Result{Registered: true, Note: "schtasks"}
-	if statusField(out) == "Running" {
-		r.Running = true
-	}
+	r.Running = r.Running || ran.Running
+	r.More = more
 	return r, nil
 }
 
-// taskCommand is the task's /TR value: the command the scheduler runs as
-// the user's command line reads it, the binary and the data root by
-// absolute path in double quotes (a path with a space in it is otherwise
-// cut in two) and the listen address quoted when it needs it.
-func taskCommand(d Definition) string {
-	quoted := func(w string) string { return `"` + strings.ReplaceAll(w, `"`, `\"`) + `"` }
-	words := []string{quoted(d.Binary), "serve", "--home", quoted(d.Home)}
-	if d.Listen != "" {
-		words = append(words, "--listen", quoteWord(d.Listen))
+// Uninstall removes the record first (a daemon the task will no longer
+// restart must not stop for a restart), ends the task's instance, deletes
+// the task and the XML under the data root, and takes the firewall rule
+// out when this process may; nothing registered is `not registered`, not
+// an error, with the record and the file gone all the same. A delete that
+// fails names the command.
+func Uninstall(d Definition) (Result, error) {
+	out, stderr, err := schtasks(query...)
+	if err != nil {
+		return Result{Note: "schtasks"}, manual("schtasks", query, stderr, err, "", commandLine("schtasks", query...))
 	}
-	return strings.Join(words, " ")
-}
-
-// statusField reads the Status line of schtasks's LIST output (`Status:`
-// and the value, padded with spaces), empty when there is none.
-func statusField(text string) string {
-	for _, line := range strings.Split(text, "\n") {
-		if v, ok := strings.CutPrefix(line, "Status:"); ok {
-			return strings.TrimSpace(v)
+	if !csvHasTask(out) {
+		if err := Forget(d.Home); err != nil {
+			return Result{}, err
 		}
+		_ = os.Remove(filepath.Join(d.Home, taskFile))
+		return Result{Note: "not registered"}, nil
 	}
-	return ""
+	if err := Forget(d.Home); err != nil {
+		return Result{Registered: true}, err
+	}
+	_, _, _ = schtasks(end...)
+	if _, stderr, err := schtasks(del...); err != nil {
+		return Result{Registered: true}, manual("schtasks", del, stderr, err, "", commandLine("schtasks", del...))
+	}
+	_ = os.Remove(filepath.Join(d.Home, taskFile))
+	return Result{Note: "removed", More: firewallRemoved()}, nil
 }
 
-// quoteWord is a word for cmd.exe and the scheduler on this platform: bare
-// when plain, else in double quotes with a quote inside escaped and a
-// trailing backslash doubled so it does not escape the closing quote.
-func quoteWord(w string) string {
-	if !strings.ContainsAny(w, " \t\"") {
-		return w
+// Status lists the scheduler's tasks and dials the control endpoint, and
+// starts nothing: not registered (no row names the task), registered and
+// not running (a row, no answer), running (a row and an answer; an
+// answer without a row is a daemon outside the task, which the line
+// says nothing about: not registered). A schtasks that cannot answer is
+// an error naming the command, never "not registered".
+func Status(d Definition) (Result, error) {
+	out, stderr, err := schtasks(query...)
+	if err != nil {
+		return Result{Note: "schtasks"}, manual("schtasks", query, stderr, err, "", commandLine("schtasks", query...))
 	}
-	w = strings.ReplaceAll(w, `"`, `\"`)
-	if strings.HasSuffix(w, `\`) {
-		w += `\`
-	}
-	return `"` + w + `"`
+	registered := csvHasTask(out)
+	return Result{Registered: registered, Running: registered && d.Home != "" && alive(d.Home), Note: "schtasks"}, nil
 }
+
+// firewall lets other machines reach a listener that is not loopback, as
+// far as this process may: elevated, the two netsh commands run (every
+// inbound rule for the program goes, so a dismissed prompt's block rules
+// go with them, then the allow rule); not elevated, the lines go into
+// More for an elevated terminal. The rule is in place before the task is
+// run, so the daemon's first listen meets no prompt. A netsh that fails
+// is said in More the same way, never an error: the task is registered
+// and the daemon starts, and the rule is the owner's to make.
+func firewall(d Definition) string {
+	clear, add := firewallArgv(d.Binary, d.Listen)
+	if add == nil {
+		return ""
+	}
+	if elevated() {
+		if _, stderr, err := netsh(clear...); err != nil {
+			return firewallManual(clear, stderr, err)
+		}
+		if _, stderr, err := netsh(add...); err != nil {
+			return firewallManual(add, stderr, err)
+		}
+		return ""
+	}
+	var b strings.Builder
+	fmt.Fprintf(&b, "the daemon listens on %s: Windows Firewall drops what other machines send until an allow rule names the program, and the rule needs an administrator. From an elevated terminal (a dismissed firewall prompt leaves a block rule, which beats any allow rule until it is deleted; the first line clears them):\n", d.Listen)
+	for _, line := range FirewallLines(d.Binary, d.Listen) {
+		fmt.Fprintf(&b, "  %s\n", line)
+	}
+	return b.String()
+}
+
+// firewallRemoved takes the rule a former install made out, elevated;
+// not elevated, the line for an elevated terminal. A rule that was never
+// made is nothing netsh finds, and nothing to report.
+func firewallRemoved() string {
+	if elevated() {
+		_, _, _ = netsh(firewallRemoveArgv()...)
+		return ""
+	}
+	return "the firewall rule named \"reeve serve\", if an elevated install made one, stays: from an elevated terminal: " + windowsCommandLine("netsh", firewallRemoveArgv()...) + "\n"
+}
+
+// firewallManual is a netsh command that did not succeed, for More: the
+// command's own words and the line to run by hand.
+func firewallManual(args []string, stderr string, err error) string {
+	reason := strings.TrimSpace(stderr)
+	if reason == "" {
+		reason = err.Error()
+	}
+	return fmt.Sprintf("the firewall rule was not made: netsh %s failed: %s\n  run it by hand: %s\n", strings.Join(args, " "), reason, windowsCommandLine("netsh", args...))
+}
+
+// quoteWord is a word for cmd.exe and the scheduler on this platform:
+// bare when plain, else in double quotes (quoteArgument).
+func quoteWord(w string) string { return quoteArgument(w) }
