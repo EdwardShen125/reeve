@@ -242,12 +242,12 @@ func (s *Server) runLogin(ctx context.Context, rr *run, j wire.Job, agent, cmd s
 	dir := filepath.Join(s.opt.Home, "artifacts", j.JobID)
 	// #nosec G302 -- a directory needs the owner's exec bit; 0700 keeps others out.
 	if err := os.MkdirAll(dir, 0o700); err != nil {
-		s.finish(j, wire.JobFailed, "artifact_dir", exec.Result{}, err)
+		s.finish(j, wire.JobFailed, "artifact_dir", exec.Result{ExitCode: notRun}, err)
 		return
 	}
 	outF, errF, err := loginOutputs(dir)
 	if err != nil {
-		s.finish(j, wire.JobFailed, "artifact_dir", exec.Result{}, err)
+		s.finish(j, wire.JobFailed, "artifact_dir", exec.Result{ExitCode: notRun}, err)
 		return
 	}
 	defer func() { _ = outF.Close() }()

@@ -366,15 +366,35 @@ func (s *Server) execRun(ctx context.Context, principal wire.Principal, planID s
 type phasePayload struct {
 	Phase      string `json:"phase"`
 	Reason     string `json:"reason,omitempty"`
+	Rule       string `json:"rule,omitempty"`
+	Detail     string `json:"detail,omitempty"`
 	ExitCode   *int   `json:"exitCode,omitempty"`
 	DurationMs *int64 `json:"durationMs,omitempty"`
 	StdoutTail string `json:"stdoutTail,omitempty"`
 	StderrTail string `json:"stderrTail,omitempty"`
 }
 
-func tail4k(s string) string {
-	if len(s) > 4096 {
-		return s[len(s)-4096:]
+// tailRecord is the output kept on the job's record (Job.Result): more
+// than the event's 4 KiB, since a sync exec's answer is the record and a
+// test's output is often longer than a page; the full streams stay in the
+// artifacts.
+const tailRecord = 64 << 10
+
+// notRun is the exit code of a job that never started a process — a
+// policy denial, a cancellation before the start, an artifact directory
+// that could not be made — so the record claims no exit code and no
+// duration for it. A zero there read as success on a job that ran
+// nothing: the probe on a policy_denied job printed exitCode 0.
+const notRun = -1
+
+func tail4k(s string) string { return tail(s, 4096) }
+
+func tail64k(s string) string { return tail(s, tailRecord) }
+
+// tail is the last n bytes of s.
+func tail(s string, n int) string {
+	if len(s) > n {
+		return s[len(s)-n:]
 	}
 	return s
 }
@@ -434,13 +454,17 @@ func (s *Server) runJob(ctx context.Context, rr *run, j wire.Job, plan wire.Plan
 	// through the policy again against its resolved directory.
 	d, derr := s.recheck(principal, plan)
 	if derr != nil {
+		// The directory's failure goes on the record as a denial with
+		// its rule, as prepare's refusals do, so the job alone says why.
+		we := wire.NewError(wire.CodePolicyDenied, "policy_denied", derr.Error())
+		we.Data.Rule, we.Data.Detail = "cwd", derr.Error()
 		s.auditDecision(principal, "exec.run", plan.Exec.Cmd, policy.Decision{Rule: "cwd", Detail: derr.Error()})
-		s.finish(j, wire.JobRejected, "policy_denied", exec.Result{}, derr)
+		s.finish(j, wire.JobRejected, "policy_denied", exec.Result{ExitCode: notRun}, we)
 		return
 	}
 	if !d.Allowed {
 		s.auditDecision(principal, "exec.run", plan.Exec.Cmd, d)
-		s.finish(j, wire.JobRejected, "policy_denied", exec.Result{}, nil)
+		s.finish(j, wire.JobRejected, "policy_denied", exec.Result{ExitCode: notRun}, d.Err(j.PlanID))
 		return
 	}
 	if plan.NeedsApproval {
@@ -448,11 +472,11 @@ func (s *Server) runJob(ctx context.Context, rr *run, j wire.Job, plan wire.Plan
 		// must not run (rejected, canceled), or "" when it was approved.
 		state, reason := s.awaitApprovals(ctx, rr, j, plan)
 		if state != "" {
-			s.finish(j, state, reason, exec.Result{}, nil)
+			s.finish(j, state, reason, exec.Result{ExitCode: notRun}, nil)
 			return
 		}
 	} else if ctx.Err() != nil {
-		s.finish(j, wire.JobCanceled, "canceled", exec.Result{}, nil)
+		s.finish(j, wire.JobCanceled, "canceled", exec.Result{ExitCode: notRun}, nil)
 		return
 	}
 	// The effective timeout: the plan's, capped at durations.maxSec, which
@@ -466,20 +490,20 @@ func (s *Server) runJob(ctx context.Context, rr *run, j wire.Job, plan wire.Plan
 	dir := filepath.Join(s.opt.Home, "artifacts", j.JobID)
 	// #nosec G302 -- a directory needs the owner's exec bit; 0700 keeps others out.
 	if err := os.MkdirAll(dir, 0o700); err != nil {
-		s.finish(j, wire.JobFailed, "artifact_dir", exec.Result{}, err)
+		s.finish(j, wire.JobFailed, "artifact_dir", exec.Result{ExitCode: notRun}, err)
 		return
 	}
 	// #nosec G304 -- artifacts under the user's own reeve data root.
 	outF, err := os.OpenFile(filepath.Join(dir, "stdout"), os.O_CREATE|os.O_WRONLY|os.O_TRUNC, 0o600)
 	if err != nil {
-		s.finish(j, wire.JobFailed, "artifact_dir", exec.Result{}, err)
+		s.finish(j, wire.JobFailed, "artifact_dir", exec.Result{ExitCode: notRun}, err)
 		return
 	}
 	defer func() { _ = outF.Close() }()
 	// #nosec G304 -- artifacts under the user's own reeve data root.
 	errF, err := os.OpenFile(filepath.Join(dir, "stderr"), os.O_CREATE|os.O_WRONLY|os.O_TRUNC, 0o600)
 	if err != nil {
-		s.finish(j, wire.JobFailed, "artifact_dir", exec.Result{}, err)
+		s.finish(j, wire.JobFailed, "artifact_dir", exec.Result{ExitCode: notRun}, err)
 		return
 	}
 	defer func() { _ = errF.Close() }()
@@ -766,13 +790,20 @@ func (s *Server) decidePending(j wire.Job, req wire.ApprovalRequest, kind string
 	s.auditApproval(j, req, kind)
 }
 
-// finish writes the terminal state, the artifacts and the summary event.
+// finish writes the terminal state, the artifacts and the summary event,
+// and the same summary on the record (Job.Result): the exit code and
+// duration when a process ran, the reason — and the rule and detail of a
+// policy denial when err carries them — when it did not.
 func (s *Server) finish(j wire.Job, state, reason string, res exec.Result, err error) {
 	now := s.opt.Now().UTC()
 	if err != nil {
 		s.opt.Log.Error("job", "id", j.JobID, "err", err)
 	}
 	pp := phasePayload{Phase: state, Reason: reason, StdoutTail: tail4k(res.StdoutTail), StderrTail: tail4k(res.StderrTail)}
+	var we *wire.Error
+	if errors.As(err, &we) && we.Data != nil {
+		pp.Rule, pp.Detail = we.Data.Rule, we.Data.Detail
+	}
 	if res.ExitCode >= 0 || res.TimedOut {
 		ec := res.ExitCode
 		pp.ExitCode = &ec
@@ -795,6 +826,13 @@ func (s *Server) finish(j wire.Job, state, reason string, res exec.Result, err e
 	}
 	s.updateJob(j.JobID, func(stored *wire.Job) {
 		stored.State, stored.UpdatedAt, stored.Artifacts, stored.Phase = state, now, artifacts, phaseFor(state)
+		r := &wire.JobResult{ExitCode: pp.ExitCode, DurationMs: pp.DurationMs, StdoutTail: tail64k(res.StdoutTail), StderrTail: tail64k(res.StderrTail), Reason: reason, Rule: pp.Rule, Detail: pp.Detail}
+		if prior := stored.Result; prior != nil {
+			// A login's device-code text was written before the terminal
+			// state and outlives it.
+			r.FinalMessage = prior.FinalMessage
+		}
+		stored.Result = r
 	})
 }
 

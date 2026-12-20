@@ -512,6 +512,20 @@ type JobResult struct {
 	HeadCommit   string `json:"headCommit,omitempty"`
 	Diffstat     string `json:"diffstat,omitempty"`
 	FinalMessage string `json:"finalMessage,omitempty"`
+
+	// ExitCode, DurationMs, StdoutTail, StderrTail, Reason, Rule and
+	// Detail are an exec job's terminal summary, the job.phase payload
+	// of its terminal event (PROTOCOL section 4), on the record so a
+	// client that reads the job after the fact holds it without paging
+	// events: the exit code and duration when a process ran, the reason
+	// — and the rule and detail of a policy denial — when it did not.
+	ExitCode   *int   `json:"exitCode,omitempty"`
+	DurationMs *int64 `json:"durationMs,omitempty"`
+	StdoutTail string `json:"stdoutTail,omitempty"`
+	StderrTail string `json:"stderrTail,omitempty"`
+	Reason     string `json:"reason,omitempty"`
+	Rule       string `json:"rule,omitempty"`
+	Detail     string `json:"detail,omitempty"`
 }
 
 // Usage is what the delegate cost.

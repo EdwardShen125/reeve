@@ -352,6 +352,12 @@ func TestRunCompletesWithEventsAndArtifacts(t *testing.T) {
 	if err := json.Unmarshal(last.Payload, &sum); err != nil || sum.Phase != "completed" || sum.ExitCode != 0 {
 		t.Fatalf("terminal summary %s", last.Payload)
 	}
+	// The record holds the same summary, so a client that reads the job
+	// after the fact has the exit code and the output without paging
+	// events: a sync exec's answer is the Job.
+	if r := j.Result; r == nil || r.ExitCode == nil || *r.ExitCode != 0 || r.DurationMs == nil || r.StdoutTail != "hello\nworld" || r.StderrTail != "" || r.Reason != "" || r.Rule != "" {
+		t.Fatalf("the job's result %+v", r)
+	}
 	if len(j.Artifacts) != 2 || j.Artifacts[0].Name != "stdout" {
 		t.Fatalf("artifacts %+v", j.Artifacts)
 	}
@@ -983,6 +989,22 @@ func TestRunRejectsACwdThatNoLongerResolves(t *testing.T) {
 	j := waitTerminal(t, ts, runOK(t, ts, p.PlanID).JobID)
 	if j.State != wire.JobRejected || fr.calls != 0 {
 		t.Fatalf("%s calls %d", j.State, fr.calls)
+	}
+	// The denial's rule and detail are on the terminal event and on the
+	// record, where prepare's refusal carried them all along — an agent
+	// reading the job alone learns it was the directory, and no exit
+	// code is claimed for a process that never ran.
+	var sum struct {
+		Rule     string `json:"rule"`
+		Detail   string `json:"detail"`
+		ExitCode *int   `json:"exitCode"`
+	}
+	lastPhase := events(t, ts, j.JobID)
+	if err := json.Unmarshal(lastPhase[len(lastPhase)-1].Payload, &sum); err != nil || sum.Rule != "cwd" || !strings.Contains(sum.Detail, missing) || sum.ExitCode != nil {
+		t.Fatalf("terminal payload %+v (%s)", sum, lastPhase[len(lastPhase)-1].Payload)
+	}
+	if r := j.Result; r == nil || r.Reason != "policy_denied" || r.Rule != "cwd" || !strings.Contains(r.Detail, missing) || r.ExitCode != nil {
+		t.Fatalf("the job's result %+v", r)
 	}
 	rows := auditRows(t, ts.home)
 	if last := rows[len(rows)-1]; last.Outcome != "denied" || last.Rule != "cwd" || !strings.Contains(last.Detail, missing) {
