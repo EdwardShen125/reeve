@@ -208,7 +208,7 @@ func TestMCPExecNeedingApprovalThenApprove(t *testing.T) {
 	if req.RequestID == "" || req.Kind != "command" || req.PlanID == "" || req.Title != "./scripts/release.sh" {
 		t.Fatalf("request %+v", req)
 	}
-	if len(req.Options) != 2 || req.Options[0].OptionID != "allow-once" || req.Options[0].Kind != wire.ApprovalKindAllowOnce || req.Options[1].Kind != wire.ApprovalKindRejectOnce {
+	if len(req.Options) != 3 || req.Options[0].OptionID != "allow-once" || req.Options[0].Kind != wire.ApprovalKindAllowOnce || req.Options[1].OptionID != "allow-for-session" || req.Options[1].Kind != wire.ApprovalKindAllowAlways || req.Options[2].Kind != wire.ApprovalKindRejectOnce {
 		t.Fatalf("options %+v", req.Options)
 	}
 	var subject map[string]any

@@ -157,6 +157,9 @@ type Server struct {
 	// idem is the registry of the Idempotency-Keys whose request is in
 	// flight (PROTOCOL section 4); see beginIdempotency.
 	idem idemRegistry
+	// remembered is the allow-for-session memory (remember.go): in
+	// process, never nil.
+	remembered *memory
 }
 
 type wellKnown struct {
@@ -249,7 +252,7 @@ func New(opt Options) *Server {
 	if opt.Home != "" {
 		opt.Methods = withMethods(opt.Methods, transferMethods...)
 	}
-	s := &Server{opt: opt, log: opt.Log, mux: http.NewServeMux(), profiles: opt.Profiles}
+	s := &Server{opt: opt, log: opt.Log, mux: http.NewServeMux(), profiles: opt.Profiles, remembered: newMemory(opt.Now)}
 	if opt.Jobs != nil {
 		s.wirePairing()
 	}

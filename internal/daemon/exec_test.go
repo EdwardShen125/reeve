@@ -463,6 +463,149 @@ func TestApprovalWaitsAndOnlyAnOfferedOptionRuns(t *testing.T) {
 	}
 }
 
+// allow-for-session is the third option of a command request, and what
+// it covers is the exact plan: the same command in the same cwd for the
+// same principal runs again without a request, on the record; another
+// command, or the same one somewhere else, asks again.
+func TestAllowForSessionRemembersTheExactPlan(t *testing.T) {
+	r := onRisk()
+	r.ExecApproval = "always"
+	fr := &fakeRunner{result: exec.Result{ExitCode: 0}}
+	ts := newExecServer(t, r, fr, time.Minute)
+	p := prepareOK(t, ts, map[string]any{"cmd": "go test ./...", "cwd": "home://src"})
+	j := waitState(t, ts, runOK(t, ts, p.PlanID).JobID, wire.JobAuthRequired)
+	_, resp := rpc(t, ts.ctl, "", "reeve.approvals.list", map[string]any{"jobId": j.JobID}, nil)
+	var list []struct {
+		Request wire.ApprovalRequest `json:"request"`
+	}
+	if err := json.Unmarshal(okResult(t, resp), &list); err != nil || len(list) != 1 {
+		t.Fatalf("approvals %v", resp.Result)
+	}
+	req := list[0].Request
+	if len(req.Options) != 3 || req.Options[1].OptionID != "allow-for-session" || req.Options[1].Kind != wire.ApprovalKindAllowAlways || req.Options[1].Name == "" {
+		t.Fatalf("the options %+v", req.Options)
+	}
+	_, resp = rpc(t, ts.ctl, "", "reeve.approvals.decide", map[string]any{"jobId": j.JobID, "requestId": req.RequestID, "outcome": wire.ApprovalOutcome{Outcome: wire.ApprovalSelected, OptionID: "allow-for-session"}}, nil)
+	if resp.Error != nil {
+		t.Fatalf("allow-for-session: %+v", resp.Error)
+	}
+	if j = waitTerminal(t, ts, j.JobID); j.State != wire.JobCompleted || fr.calls != 1 {
+		t.Fatalf("after allow-for-session: %s calls %d", j.State, fr.calls)
+	}
+
+	// The same plan again runs with no request.
+	p = prepareOK(t, ts, map[string]any{"cmd": "go test ./...", "cwd": "home://src"})
+	j = waitTerminal(t, ts, runOK(t, ts, p.PlanID).JobID)
+	if j.State != wire.JobCompleted || fr.calls != 2 {
+		t.Fatalf("the remembered plan: %s calls %d", j.State, fr.calls)
+	}
+	var paused bool
+	for _, e := range events(t, ts, j.JobID) {
+		paused = paused || e.Kind == wire.EvApprovalRequested
+	}
+	if paused {
+		t.Fatal("the remembered plan asked again")
+	}
+
+	// Another command, and the same one with another environment, ask:
+	// the decision covers the whole plan, not its first line.
+	for _, plan := range []map[string]any{{"cmd": "go vet ./...", "cwd": "home://src"}, {"cmd": "go test ./...", "cwd": "home://src", "env": map[string]string{"GOFLAGS": "-mod=mod"}}} {
+		q := prepareOK(t, ts, plan)
+		if k := waitState(t, ts, runOK(t, ts, q.PlanID).JobID, wire.JobAuthRequired); k.State != wire.JobAuthRequired {
+			t.Fatalf("%v did not ask: %s", plan, k.State)
+		}
+	}
+
+	// What was skipped is on the record, between the request and the
+	// decision that stand behind it.
+	var outcomes []string
+	for _, row := range auditRows(t, ts.home) {
+		if row.Kind == "approval" {
+			outcomes = append(outcomes, row.Outcome)
+		}
+	}
+	if strings.Join(outcomes, ",") != "requested,allow_always,remembered,requested,requested" {
+		t.Fatalf("approval audit rows %v", outcomes)
+	}
+}
+
+// allow-for-session answers the command request it was decided on and
+// nothing else: the same plan with egress asks for the egress again, and
+// only that.
+func TestAllowForSessionAnswersTheCommandNotTheEgress(t *testing.T) {
+	fr := &fakeRunner{result: exec.Result{ExitCode: 0}}
+	ts := newExecServer(t, onRisk(), fr, time.Minute)
+	plan := map[string]any{"cmd": "make build", "cwd": "home://src", "egress": true}
+	decide := func(j wire.Job, kind, option string) {
+		t.Helper()
+		_, resp := rpc(t, ts.ctl, "", "reeve.approvals.list", map[string]any{"jobId": j.JobID}, nil)
+		var list []struct {
+			Request wire.ApprovalRequest `json:"request"`
+			Decided bool                 `json:"decided"`
+		}
+		if err := json.Unmarshal(okResult(t, resp), &list); err != nil {
+			t.Fatal(err)
+		}
+		for _, a := range list {
+			if a.Request.Kind == kind {
+				_, resp = rpc(t, ts.ctl, "", "reeve.approvals.decide", map[string]any{"jobId": j.JobID, "requestId": a.Request.RequestID, "outcome": wire.ApprovalOutcome{Outcome: wire.ApprovalSelected, OptionID: option}}, nil)
+				if resp.Error != nil {
+					t.Fatalf("%s %s: %+v", kind, option, resp.Error)
+				}
+				return
+			}
+		}
+		t.Fatalf("no %s request on %s", kind, j.JobID)
+	}
+	p := prepareOK(t, ts, plan)
+	j := waitState(t, ts, runOK(t, ts, p.PlanID).JobID, wire.JobAuthRequired)
+	decide(j, policy.KindCommand, "allow-for-session")
+	decide(j, policy.KindEgress, "allow-once")
+	if j = waitTerminal(t, ts, j.JobID); j.State != wire.JobCompleted || fr.calls != 1 {
+		t.Fatalf("first run: %s calls %d", j.State, fr.calls)
+	}
+	p = prepareOK(t, ts, plan)
+	j = waitState(t, ts, runOK(t, ts, p.PlanID).JobID, wire.JobAuthRequired)
+	_, resp := rpc(t, ts.ctl, "", "reeve.approvals.list", map[string]any{"jobId": j.JobID}, nil)
+	var list []struct {
+		Request wire.ApprovalRequest `json:"request"`
+	}
+	if err := json.Unmarshal(okResult(t, resp), &list); err != nil || len(list) != 1 || list[0].Request.Kind != policy.KindEgress {
+		t.Fatalf("the remembered command was asked again, or the egress was not: %v", resp.Result)
+	}
+	decide(j, policy.KindEgress, "allow-once")
+	if j = waitTerminal(t, ts, j.JobID); j.State != wire.JobCompleted || fr.calls != 2 {
+		t.Fatalf("second run: %s calls %d", j.State, fr.calls)
+	}
+}
+
+// allow-once remembers nothing: the same plan asks again.
+func TestAllowOnceRemembersNothing(t *testing.T) {
+	r := onRisk()
+	r.ExecApproval = "always"
+	fr := &fakeRunner{result: exec.Result{ExitCode: 0}}
+	ts := newExecServer(t, r, fr, time.Minute)
+	for i := 0; i < 2; i++ {
+		p := prepareOK(t, ts, map[string]any{"cmd": "go test ./...", "cwd": "home://src"})
+		j := waitState(t, ts, runOK(t, ts, p.PlanID).JobID, wire.JobAuthRequired)
+		_, resp := rpc(t, ts.ctl, "", "reeve.approvals.list", map[string]any{"jobId": j.JobID}, nil)
+		var list []struct {
+			Request wire.ApprovalRequest `json:"request"`
+		}
+		_ = json.Unmarshal(okResult(t, resp), &list)
+		_, resp = rpc(t, ts.ctl, "", "reeve.approvals.decide", map[string]any{"jobId": j.JobID, "requestId": list[0].Request.RequestID, "outcome": wire.ApprovalOutcome{Outcome: wire.ApprovalSelected, OptionID: "allow-once"}}, nil)
+		if resp.Error != nil {
+			t.Fatalf("allow-once: %+v", resp.Error)
+		}
+		if j = waitTerminal(t, ts, j.JobID); j.State != wire.JobCompleted {
+			t.Fatalf("after allow-once: %s", j.State)
+		}
+	}
+	if fr.calls != 2 {
+		t.Fatalf("calls %d", fr.calls)
+	}
+}
+
 // No answer within the window denies: the job is rejected, with the reason
 // in its last event.
 func TestApprovalTimeoutRejects(t *testing.T) {

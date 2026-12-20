@@ -149,7 +149,7 @@ reeve doctor
 
 然后在任何项目里打开 Claude Code 或 Codex，让它在本机的 `home://src` 跑 `go version`。它调用 `exec`；`go version` 是预批准的，作业直接跑，输出回到 agent 的回答里。让它跑 `uname -a`：请求——命令、目录、选项——直接在你客户端自己的对话框里弹出来，就在那次 `exec` 调用里（Claude Code 的终端和 Codex 的 TUI 会画它）；你选「允许一次」，同一个调用接着跑完并把输出带回来，这一来一回里没有 agent。在不画对话框的客户端里，`exec` 回的是 `approval_required`：agent 把请求摆给你，等你一句话；你说「允许一次」，它调用 `approve`，作业才跑。跑过什么都有记录：`reeve jobs`、`reeve job <id> --events`、`reeve audit verify`。
 
-`home://src` 是你家目录下的一个目录；换成你有的——cwd 必须真实存在。默认每个目录都对 exec、`pull` 和 `setup` 开放（`repos.allow: ["*"]`）：审批才是闸，`commands.allow` 里的条目是跳过它的方式。`git status/log/diff`、`ls`、`dir`、`ver`、`whoami`、`go version`、`dotnet --version` 和 `node --version` 出厂预批（带 shell 控制字符的命令行永远不预批）；你写的 `commands.allow` 追加在它们之后，`commands.deny` 可以去掉其中一条。要把一台机器圈起来，写 `repos: { allow: [home://src] }`：其他目录都会以 `repos.allow` 被拒，列表为空时 `doctor` 会这么说。每个键都在 [PROTOCOL.md](PROTOCOL.md)。
+`home://src` 是你家目录下的一个目录；换成你有的——cwd 必须真实存在。默认每个目录都对 exec、`pull` 和 `setup` 开放（`repos.allow: ["*"]`）：审批才是闸，`commands.allow` 里的条目是跳过它的方式。`git status/log/diff`、`ls`、`dir`、`ver`、`whoami`、`go version`、`dotnet --version` 和 `node --version` 出厂预批（带 shell 控制字符的命令行永远不预批）；你写的 `commands.allow` 追加在它们之后，`commands.deny` 可以去掉其中一条。一条每轮都要问你的命令，对话框里有第三个选择——「本次会话都允许」：daemon 只为那个目录里的那条命令记住它，记在审计里，直到它重启或八小时过去；要永久，靠 `commands.allow` 的条目。要把一台机器圈起来，写 `repos: { allow: [home://src] }`：其他目录都会以 `repos.allow` 被拒，列表为空时 `doctor` 会这么说。每个键都在 [PROTOCOL.md](PROTOCOL.md)。
 
 身边没有 agent 时，同样的门也可以从终端走——CLI 是兜底，也是所有者的工具：配对、在另一个终端审批、升级：
 

@@ -468,12 +468,18 @@ func (s *Server) runJob(ctx context.Context, rr *run, j wire.Job, plan wire.Plan
 		return
 	}
 	if plan.NeedsApproval {
-		// awaitApprovals answers with the terminal state when the plan
-		// must not run (rejected, canceled), or "" when it was approved.
-		state, reason := s.awaitApprovals(ctx, rr, j, plan)
-		if state != "" {
-			s.finish(j, state, reason, exec.Result{ExitCode: notRun}, nil)
-			return
+		// A kind an allow-for-session decision already answers is not
+		// asked again (remember.go); the rest is. awaitApprovals answers
+		// with the terminal state when the plan must not run (rejected,
+		// canceled), or "" when it was approved.
+		if ask := s.unrememberedKinds(j, plan); len(ask) > 0 {
+			asked := plan
+			asked.ApprovalKinds = ask
+			state, reason := s.awaitApprovals(ctx, rr, j, asked)
+			if state != "" {
+				s.finish(j, state, reason, exec.Result{ExitCode: notRun}, nil)
+				return
+			}
 		}
 	} else if ctx.Err() != nil {
 		s.finish(j, wire.JobCanceled, "canceled", exec.Result{ExitCode: notRun}, nil)
@@ -713,6 +719,16 @@ func approvalRequest(kind string, plan wire.Plan) wire.ApprovalRequest {
 	req.Options = []wire.ApprovalOption{
 		{OptionID: "allow-once", Name: "Allow once", Kind: wire.ApprovalKindAllowOnce},
 		{OptionID: "reject-once", Name: "Reject", Kind: wire.ApprovalKindRejectOnce},
+	}
+	if kind == policy.KindCommand {
+		// Only a command is offered to be remembered: an allow-for-session
+		// decision covers exactly this plan for this principal until it
+		// expires (remember.go). An install or an egress asks every time.
+		req.Options = []wire.ApprovalOption{
+			{OptionID: "allow-once", Name: "Allow once", Kind: wire.ApprovalKindAllowOnce},
+			{OptionID: "allow-for-session", Name: "Allow for this session", Kind: wire.ApprovalKindAllowAlways},
+			{OptionID: "reject-once", Name: "Reject", Kind: wire.ApprovalKindRejectOnce},
+		}
 	}
 	return req
 }
@@ -1051,6 +1067,12 @@ func (s *Server) approvalDecide(principal wire.Principal, jobID, requestID strin
 		return wire.Job{}, s.internal(err)
 	}
 	s.auditApproval(j, a.Request, kind)
+	if kind == wire.ApprovalKindAllowAlways {
+		// An allow-for-session decision stands behind the exact plan it
+		// was asked about, for the principal whose plan it was, until it
+		// expires (remember.go).
+		s.remember(j, a.Request)
+	}
 	if rr := s.runs.get(jobID); rr != nil {
 		select {
 		case rr.wake <- struct{}{}:
