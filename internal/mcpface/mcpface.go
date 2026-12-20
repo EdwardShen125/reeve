@@ -84,6 +84,7 @@ type ExecRequest struct {
 	Env        map[string]string `json:"env,omitempty"`
 	TimeoutSec int               `json:"timeoutSec,omitempty"`
 	Egress     bool              `json:"egress,omitempty"`
+	Shell      bool              `json:"shell,omitempty"`
 }
 
 // ExecResult is what Exec answers: the job, and when that job is paused
@@ -296,7 +297,7 @@ type placeIn struct {
 
 var execTool = &mcp.Tool{
 	Name:        ToolExec,
-	Description: "Run a command on a node through the policy gates (PROTOCOL section 8.1): no shell, the plan is hashed and, when the policy asks, a human approves it. By default the call waits for the job to finish (waitMs, 30 000) and returns the Job with its result: state, result.exitCode, result.stdoutTail, result.stderrTail — one call for a short command. When the job paused for an approval and the client can ask the user, the request is put to them in the client's own dialog inside this call and the call carries on to the finished Job; do not answer that dialog yourself. Returns {status:\"approval_required\", jobId, request} only when nobody was asked: show request (ACP-shaped, with options) to the user and answer with approve only with their choice, never on the user's behalf. A job still running at the deadline comes back as it is; read it with job_events.",
+	Description: "Run a command on a node through the policy gates (PROTOCOL section 8.1): by default the line is split into words with no shell, the plan is hashed and, when the policy asks, a human approves it; shell: true hands the line to the platform shell whole, for a shell builtin (ver, dir, echo on Windows), a pipe or an &&, and such a line asks unless commands.allow names it exactly. By default the call waits for the job to finish (waitMs, 30 000) and returns the Job with its result: state, result.exitCode, result.stdoutTail, result.stderrTail — one call for a short command. When the job paused for an approval and the client can ask the user, the request is put to them in the client's own dialog inside this call and the call carries on to the finished Job; do not answer that dialog yourself. Returns {status:\"approval_required\", jobId, request} only when nobody was asked: show request (ACP-shaped, with options) to the user and answer with approve only with their choice, never on the user's behalf. A job still running at the deadline comes back as it is; read it with job_events.",
 	Annotations: &mcp.ToolAnnotations{ReadOnlyHint: false, DestructiveHint: boolPtr(true), IdempotentHint: false, OpenWorldHint: boolPtr(true)},
 	InputSchema: schema(map[string]any{
 		"target":     stringProperty("node name or node id"),
@@ -305,6 +306,7 @@ var execTool = &mcp.Tool{
 		"env":        map[string]any{"type": "object", "additionalProperties": map[string]any{"type": "string"}},
 		"timeoutSec": integerProperty("the plan's timeout, capped by durations.maxSec"),
 		"egress":     booleanProperty("the command needs network access; egress: ask then needs approval"),
+		"shell":      booleanProperty("hand the line to the platform shell whole (cmd.exe on Windows, /bin/sh elsewhere) instead of splitting it into words: for a shell builtin such as ver, dir or echo on Windows, a pipe or an &&. The line asks for approval unless commands.allow names the whole line exactly"),
 		"waitMs":     integerProperty("wait for the job to finish for up to this many milliseconds (60 000 at most) and return it with its result; 0 returns the job as submitted; the default waits 30 000"),
 	}, "target", "cmd"),
 }
@@ -316,6 +318,7 @@ type execIn struct {
 	Env        map[string]string `json:"env"`
 	TimeoutSec int               `json:"timeoutSec"`
 	Egress     bool              `json:"egress"`
+	Shell      bool              `json:"shell"`
 	// WaitMs is nil when the caller gave none: the call then waits
 	// defaultWaitMs for the terminal state. A given 0 is the two-step
 	// form.
@@ -406,7 +409,7 @@ func (f *face) exec(ctx context.Context, req *mcp.CallToolRequest, in execIn) (*
 	if err != nil {
 		return failure(err)
 	}
-	res, err := f.backend.Exec(ctx, p, ExecRequest{Target: in.Target, Cmd: in.Cmd, Cwd: in.Cwd, Env: in.Env, TimeoutSec: in.TimeoutSec, Egress: in.Egress})
+	res, err := f.backend.Exec(ctx, p, ExecRequest{Target: in.Target, Cmd: in.Cmd, Cwd: in.Cwd, Env: in.Env, TimeoutSec: in.TimeoutSec, Egress: in.Egress, Shell: in.Shell})
 	if err != nil {
 		return failure(err)
 	}

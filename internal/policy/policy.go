@@ -273,11 +273,23 @@ func (e *Engine) exec(x *wire.ExecPlan, installer bool) Decision {
 	if g := matchAny(x.Cmd, e.r.CommandsDeny); g != "" {
 		return deny("commands.deny", "the command matches %q (policy.commands.deny)", g)
 	}
-	if c := shellControl(x.Cmd); c != "" && !matchWith(x.Cmd, e.r.CommandsAllow, c) {
-		return deny("commands.shell", "the command contains %q, a shell control character; allow this exact shape in policy.commands.allow or run the steps as separate commands", c)
-	}
-	if p := program(x.Cmd); isBatch(p) && !allowsBatch(e.r.CommandsAllow) {
-		return deny("commands.shell", "%s is a batch script, which cmd.exe runs with its own parsing of the whole line; allow it by name in policy.commands.allow if the owner wants it", p)
+	preApproved := ""
+	if x.Shell {
+		// A shell plan hands its line to the platform shell whole, so the
+		// rules that keep a line with no shell honest — a control
+		// character, a batch script — do not apply: the shell is there to
+		// parse them. And no glob pre-approves it, since a prefix cannot
+		// see past an &&: only an exact commands.allow entry for the whole
+		// line does. Anything else asks.
+		preApproved = exactAllow(x.Cmd, e.r.CommandsAllow)
+	} else {
+		if c := shellControl(x.Cmd); c != "" && !matchWith(x.Cmd, e.r.CommandsAllow, c) {
+			return deny("commands.shell", "the command contains %q, a shell control character; allow this exact shape in policy.commands.allow or run the steps as separate commands", c)
+		}
+		if p := program(x.Cmd); isBatch(p) && !allowsBatch(e.r.CommandsAllow) {
+			return deny("commands.shell", "%s is a batch script, which cmd.exe runs with its own parsing of the whole line; allow it by name in policy.commands.allow if the owner wants it", p)
+		}
+		preApproved = matchAny(x.Cmd, e.r.CommandsAllow)
 	}
 	d := Decision{Allowed: true}
 	switch e.r.Egress {
@@ -290,7 +302,6 @@ func (e *Engine) exec(x *wire.ExecPlan, installer bool) Decision {
 			d.ApprovalKinds = append(d.ApprovalKinds, KindEgress)
 		}
 	}
-	preApproved := matchAny(x.Cmd, e.r.CommandsAllow) != ""
 	redirect := redirectKey(x.Env)
 	if redirect != "" && e.r.ExecApproval == "never" {
 		return deny("env.redirect", "policy.execApproval is never, so no plan may set %s, which redirects what the command runs or loads", redirect)
@@ -300,11 +311,14 @@ func (e *Engine) exec(x *wire.ExecPlan, installer bool) Decision {
 	case "always":
 		needsCommand = true
 	case "never":
-		if !preApproved {
+		if preApproved == "" {
+			if x.Shell {
+				return deny("commands.shell", "policy.execApproval is never, so a shell line runs only when policy.commands.allow names the whole line; %q is not in it", x.Cmd)
+			}
 			return deny("commands.allow", "policy.execApproval is never, so only policy.commands.allow runs; %q is not in it", x.Cmd)
 		}
 	default: // on-risk
-		if !preApproved {
+		if preApproved == "" {
 			needsCommand = true
 		}
 	}
@@ -450,6 +464,19 @@ func matchWith(s string, patterns []string, c string) bool {
 func matchAny(s string, patterns []string) string {
 	for _, p := range patterns {
 		if glob(p, s) {
+			return p
+		}
+	}
+	return ""
+}
+
+// exactAllow is the commands.allow entry that names s whole, or "": a
+// pattern with no glob character in it, equal to the line (glob is
+// case-insensitive where the file system is). It is what may pre-approve
+// a shell line, which a pattern with a wildcard never does.
+func exactAllow(s string, patterns []string) string {
+	for _, p := range patterns {
+		if !strings.ContainsAny(p, "*?") && glob(p, s) {
 			return p
 		}
 	}

@@ -364,6 +364,12 @@ type ExecPlan struct {
 	TimeoutSec int               `json:"timeoutSec,omitempty"`
 	Egress     bool              `json:"egress,omitempty"`
 	Stdin      *string           `json:"stdin,omitempty"`
+	// Shell hands the line to the platform shell whole (cmd.exe on
+	// Windows, /bin/sh elsewhere) instead of splitting it into words with
+	// no shell: the shell's builtins, pipes and && are then the shell's
+	// to parse. Off by default, so the hash of every plan before it is
+	// unchanged.
+	Shell bool `json:"shell,omitempty"`
 }
 
 // DelegatePlan is a task for the agent installed on the target.

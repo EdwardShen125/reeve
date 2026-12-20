@@ -147,7 +147,7 @@ reeve doctor
 
 Then open Claude Code or Codex in any project and ask it to run `go version` on this machine in `home://src`. It calls `exec`; `go version` is pre-approved, so the job runs and the output comes back in the agent's answer. Ask for `uname -a`: the request — the command, the directory, the options — comes up in your client's own dialog inside that `exec` call (Claude Code's terminal and Codex's TUI draw it); you pick *allow once*, and the same call carries on and returns the output. The agent is not in that exchange. In a client that draws no dialog, `exec` answers `approval_required` instead: the agent shows you the request and waits for your word; say *allow once*, it calls `approve`, and the job runs. What ran is on record: `reeve jobs`, `reeve job <id> --events`, `reeve audit verify`.
 
-`home://src` is a directory under your home; name one you have — the cwd has to exist. Every directory is open to an exec, a `pull` and `setup` by default (`repos.allow: ["*"]`): the approval is the gate, and a `commands.allow` entry is what skips it. `git status/log/diff`, `ls`, `dir`, `ver`, `whoami`, `go version`, `dotnet --version` and `node --version` ship pre-approved (a line with a shell control character never is); your `commands.allow` adds to them and `commands.deny` takes one out. A command you would otherwise be asked for every turn has a third choice in the dialog, *allow for this session*: the daemon remembers it for exactly that command in that directory, on the audit record, until it restarts or eight hours pass — a `commands.allow` entry is what makes it permanent. To fence a machine in, write `repos: { allow: [home://src] }`: every other directory is then refused as `repos.allow`, and `doctor` says so when the list is empty. Every key is in [PROTOCOL.md](PROTOCOL.md).
+`home://src` is a directory under your home; name one you have — the cwd has to exist. Every directory is open to an exec, a `pull` and `setup` by default (`repos.allow: ["*"]`): the approval is the gate, and a `commands.allow` entry is what skips it. `git status/log/diff`, `ls`, `dir`, `ver`, `whoami`, `go version`, `dotnet --version` and `node --version` ship pre-approved (a line with a shell control character never is); your `commands.allow` adds to them and `commands.deny` takes one out. A command you would otherwise be asked for every turn has a third choice in the dialog, *allow for this session*: the daemon remembers it for exactly that command in that directory, on the audit record, until it restarts or eight hours pass — a `commands.allow` entry is what makes it permanent. By default `exec` splits the line into words with no shell; pass `shell: true` (or `reeve exec --shell`) to hand the line to the platform shell — `cmd.exe` on Windows, `/bin/sh` elsewhere — for a builtin such as `ver` or `dir` on Windows, a pipe or an `&&`. Such a line asks unless `commands.allow` names it whole; a wildcard never pre-approves it, since a prefix cannot see past an `&&`. To fence a machine in, write `repos: { allow: [home://src] }`: every other directory is then refused as `repos.allow`, and `doctor` says so when the list is empty. Every key is in [PROTOCOL.md](PROTOCOL.md).
 
 The same gates from the terminal, for when no agent is around — the CLI is the fallback, and the owner's tools for pairing, approvals and upgrades:
 
@@ -265,13 +265,13 @@ Day to day an MCP client calls the tools in [Tools](#tools); the CLI is the fall
 
 | Verb | Does |
 |---|---|
-| `exec [--cwd DIR] [--env KEY=VALUE]... [--timeout-sec N] [--egress] -- <command>` | run a command on this machine through the gates; asks at the terminal (or from `reeve approvals` + `reeve approve`); exits with the job's code |
+| `exec [--cwd DIR] [--env KEY=VALUE]... [--timeout-sec N] [--egress] [--shell] -- <command>` | run a command on this machine through the gates; asks at the terminal (or from `reeve approvals` + `reeve approve`); exits with the job's code |
 | `jobs [state]` | jobs on record, newest first |
 | `job <jobId> [--events] [--target node]` | a job record, and with `--events` its events, one JSON line each; on a paired node with `--target` |
 | `approvals [--target node]` | approval requests waiting for a human, here or on a paired node |
 | `approve <jobId> <requestId> [--option ID\|cancel] [--target node]` | answer one with an option it offered, or cancel; on a paired node with `--target` |
 | `audit verify` | check the hash chain; name the first line that does not hold |
-| `policy explain --cmd "…" [--cwd DIR] [--timeout-sec N] [--egress]` or `--delegate AGENT [--repo REPO]` | what the policy would do with a command or a delegate plan, before anything runs |
+| `policy explain --cmd "…" [--cwd DIR] [--timeout-sec N] [--egress] [--shell]` or `--delegate AGENT [--repo REPO]` | what the policy would do with a command or a delegate plan, before anything runs |
 
 ### Pairing
 

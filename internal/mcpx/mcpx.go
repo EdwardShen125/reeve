@@ -318,7 +318,8 @@ func (b *Backend) Exec(ctx context.Context, _ wire.Principal, r mcpface.ExecRequ
 		Env        map[string]string `json:"env,omitempty"`
 		TimeoutSec int               `json:"timeoutSec,omitempty"`
 		Egress     bool              `json:"egress,omitempty"`
-	}{target, r.Cmd, r.Cwd, r.Env, r.TimeoutSec, r.Egress}, &plan); err != nil {
+		Shell      bool              `json:"shell,omitempty"`
+	}{target, r.Cmd, r.Cwd, r.Env, r.TimeoutSec, r.Egress, r.Shell}, &plan); err != nil {
 		return mcpface.ExecResult{}, err
 	}
 	return b.runPlan(ctx, c, plan)

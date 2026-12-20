@@ -278,6 +278,41 @@ func TestAStarAloneAdmitsEveryDirectory(t *testing.T) {
 	}
 }
 
+// A shell plan's line is the shell's to parse: no control character or
+// batch refusal, and no glob pre-approves it — a prefix cannot see past
+// an && — only an exact commands.allow entry for the whole line does.
+// Anything else asks for a command approval, under execApproval never it
+// is denied, and commands.deny still wins. The same rules without the
+// shell are as before.
+func TestAShellLineIsPreApprovedOnlyByItsExactLine(t *testing.T) {
+	r := rules()
+	r.CommandsAllow = append(r.CommandsAllow, "ver")
+	e := New(r)
+	shell := func(cmd string) wire.Plan {
+		p := execPlan(cmd, "home://src")
+		p.Exec.Shell = true
+		return p
+	}
+	if d := e.Evaluate(owner, shell("ver")); !d.Allowed || d.NeedsApproval {
+		t.Errorf("an exact entry does not pre-approve: %+v", d)
+	}
+	d := e.Evaluate(owner, shell("go test ./... && echo done"))
+	if !d.Allowed || !d.NeedsApproval || strings.Join(d.ApprovalKinds, ",") != KindCommand {
+		t.Errorf("a glob entry pre-approved a shell line, or it did not ask: %+v", d)
+	}
+	mustDeny(t, e.Evaluate(owner, shell("dotnet build --no-restore")), "commands.deny")
+	never := r
+	never.ExecApproval = "never"
+	mustDeny(t, New(never).Evaluate(owner, shell("echo hi")), "commands.shell")
+	if d := New(never).Evaluate(owner, shell("ver")); !d.Allowed || d.NeedsApproval {
+		t.Errorf("under never, the exact line still runs: %+v", d)
+	}
+	if d := e.Evaluate(owner, execPlan("go test ./...", "home://src")); !d.Allowed || d.NeedsApproval {
+		t.Errorf("without the shell the glob still pre-approves: %+v", d)
+	}
+	mustDeny(t, e.Evaluate(owner, execPlan("go test ./... && echo done", "home://src")), "commands.shell")
+}
+
 // An installer plan (the setup tool's, plan.Setup set) runs in home://
 // by the daemon's choice, so a narrowed repos.allow is not asked of it —
 // the owner who allowed only home://src still installs the agent — while

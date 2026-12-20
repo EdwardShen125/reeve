@@ -32,13 +32,13 @@ func policyRules(p config.Policy) policy.Rules {
 func newPolicyCmd() *cobra.Command {
 	var home, cmdLine, cwd, agent, repo string
 	var timeoutSec int
-	var egress bool
+	var egress, shell bool
 	explain := &cobra.Command{
 		Use:   "explain",
 		Short: "Say what the policy would do with a command or a delegate plan",
 		Long: `Say what the policy would do with a command or a delegate plan.
 
-  --cmd "go test ./..." --cwd home://src/api [--timeout-sec 600] [--egress]
+  --cmd "go test ./..." --cwd home://src/api [--timeout-sec 600] [--egress] [--shell]
   --delegate codex --repo home://src/api`,
 		Args: cobra.NoArgs,
 		RunE: func(cmd *cobra.Command, _ []string) error {
@@ -52,7 +52,7 @@ func newPolicyCmd() *cobra.Command {
 				plan.Op = "delegate"
 				plan.Delegate = &wire.DelegatePlan{Agent: agent, Repo: repo}
 			case cmdLine != "":
-				plan.Exec = &wire.ExecPlan{Cmd: cmdLine, Cwd: cwd, TimeoutSec: timeoutSec, Egress: egress}
+				plan.Exec = &wire.ExecPlan{Cmd: cmdLine, Cwd: cwd, TimeoutSec: timeoutSec, Egress: egress, Shell: shell}
 			default:
 				return fmt.Errorf("give --cmd or --delegate")
 			}
@@ -80,6 +80,7 @@ func newPolicyCmd() *cobra.Command {
 	f.StringVar(&cwd, "cwd", "", "working directory (home:// is the user's home)")
 	f.IntVar(&timeoutSec, "timeout-sec", 0, "timeout the plan would ask for")
 	f.BoolVar(&egress, "egress", false, "the plan needs network egress")
+	f.BoolVar(&shell, "shell", false, "the plan hands its line to the platform shell whole")
 	f.StringVar(&agent, "delegate", "", "evaluate a delegate plan for this agent")
 	f.StringVar(&repo, "repo", "", "repository the delegate plan names")
 	policyCmd := &cobra.Command{

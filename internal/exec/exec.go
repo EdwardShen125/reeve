@@ -15,6 +15,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"sync"
 	"time"
@@ -54,9 +55,17 @@ type Result struct {
 // cancel by the caller (ctx.Err()).
 func Run(ctx context.Context, x wire.ExecPlan, o Options) (Result, error) {
 	res := Result{ExitCode: -1}
-	argv, err := splitArgs(x.Cmd)
-	if err != nil || len(argv) == 0 {
-		return res, fmt.Errorf("exec: command %q: %w", x.Cmd, err)
+	var (
+		argv []string
+		err  error
+	)
+	if x.Shell {
+		argv = shellArgv(x.Cmd)
+	} else {
+		argv, err = splitArgs(x.Cmd)
+		if err != nil || len(argv) == 0 {
+			return res, fmt.Errorf("exec: command %q: %w", x.Cmd, err)
+		}
 	}
 	dir, err := ResolveDir(x.Cwd)
 	if err != nil {
@@ -71,7 +80,7 @@ func Run(ctx context.Context, x wire.ExecPlan, o Options) (Result, error) {
 		ctx, cancel = context.WithTimeout(ctx, time.Duration(x.TimeoutSec)*time.Second)
 		defer cancel()
 	}
-	// #nosec G204 -- the command is a prepared plan that passed the policy gates; this is the one place a process starts, with no shell.
+	// #nosec G204 -- the command is a prepared plan that passed the policy gates; this is the one place a process starts, with no shell unless the plan says so, and a plan that does is read as a shell line by the policy (shell: true).
 	cmd := exec.CommandContext(ctx, argv[0], argv[1:]...)
 	cmd.Dir, cmd.Env, cmd.Stdin = dir, env, o.Stdin
 	cmd.WaitDelay = 2 * time.Second
@@ -334,6 +343,18 @@ func environ(overrides map[string]string) ([]string, error) {
 		env = append(env, k+"="+v)
 	}
 	return env, nil
+}
+
+// shellArgv is the platform shell given the line whole: on Windows
+// cmd.exe with /d (no AutoRun script) and /s (the line, quoted by Go for
+// the argument, is taken as written and not re-parsed); elsewhere
+// /bin/sh, the one shell every POSIX machine has. The line is the
+// plan's, hashed and approved as it is; the shell only parses it.
+func shellArgv(line string) []string {
+	if runtime.GOOS == "windows" {
+		return []string{"cmd.exe", "/d", "/s", "/c", line}
+	}
+	return []string{"/bin/sh", "-c", line}
 }
 
 // splitArgs splits a command line into words without a shell: spaces

@@ -277,6 +277,35 @@ func TestMCPServeAsksTheUserInTheClientsDialog(t *testing.T) {
 	}
 }
 
+// A shell line end to end through the real proxy and the real runner:
+// exec with shell: true asks in the client's dialog, the user allows
+// once, and the one call returns the finished job with the shell's
+// output. cmd.exe's side is the runner's own test.
+func TestMCPServeRunsAShellLineAfterAsking(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("see TestMCPServeListsToolsAndRunsAPreApprovedCommand; cmd.exe's side is TestRunGivesAShellLineToCmd")
+	}
+	home := startExecDaemon(t, allowPolicy("always"))
+	line, want := "printf one && printf two", []string{"one", "two"}
+	cs := mcpProxyOpts(t, home, &mcp.ClientOptions{ElicitationHandler: func(context.Context, *mcp.ElicitRequest) (*mcp.ElicitResult, error) {
+		return &mcp.ElicitResult{Action: "accept", Content: map[string]any{"decision": "allow-once"}}, nil
+	}})
+
+	raw, text, isErr := mcpCall(t, cs, mcpface.ToolExec, map[string]any{"target": "", "cmd": line, "cwd": "home://", "shell": true, "timeoutSec": 30})
+	var j wire.Job
+	if isErr || json.Unmarshal(raw, &j) != nil || j.State != wire.JobCompleted {
+		t.Fatalf("exec: %s %s", text, raw)
+	}
+	for _, w := range want {
+		if !strings.Contains(text, w) {
+			t.Fatalf("the shell's output lacks %q: %s", w, text)
+		}
+	}
+	if j.Result == nil || j.Result.ExitCode == nil || *j.Result.ExitCode != 0 {
+		t.Fatalf("result %+v", j.Result)
+	}
+}
+
 // A target that is another node goes through the fleet the local daemon
 // caches: one it does not list is unknown, and the error still names the
 // target and the way out.

@@ -30,7 +30,7 @@ import (
 
 // fakeRunner is a runner that never spawns anything: it emits lines and
 // returns a fixed result, or blocks until canceled. stdin, when set,
-// receives what the daemon fed the child.
+// receives what the daemon fed the child; plan, when set, the plan it ran.
 type fakeRunner struct {
 	result   exec.Result
 	lines    []string
@@ -39,10 +39,14 @@ type fakeRunner struct {
 	calls    int
 	stdin    *string
 	sawStdin *bool
+	plan     *wire.ExecPlan
 }
 
-func (f *fakeRunner) run(ctx context.Context, _ wire.ExecPlan, o exec.Options) (exec.Result, error) {
+func (f *fakeRunner) run(ctx context.Context, x wire.ExecPlan, o exec.Options) (exec.Result, error) {
 	f.calls++
+	if f.plan != nil {
+		*f.plan = x
+	}
 	if f.started != nil {
 		close(f.started)
 	}
@@ -576,6 +580,43 @@ func TestAllowForSessionAnswersTheCommandNotTheEgress(t *testing.T) {
 	decide(j, policy.KindEgress, "allow-once")
 	if j = waitTerminal(t, ts, j.JobID); j.State != wire.JobCompleted || fr.calls != 2 {
 		t.Fatalf("second run: %s calls %d", j.State, fr.calls)
+	}
+}
+
+// A shell plan goes through the gates as a shell line and reaches the
+// runner as it was approved: the same line with no shell is refused as a
+// control character, the shell line asks, and the plan that runs carries
+// the shell flag.
+func TestAShellPlanReachesTheRunnerAsItWasApproved(t *testing.T) {
+	var got wire.ExecPlan
+	fr := &fakeRunner{result: exec.Result{ExitCode: 0}, plan: &got}
+	ts := newExecServer(t, onRisk(), fr, time.Minute)
+	line := map[string]any{"cmd": "printf one && printf two", "cwd": "home://src"}
+	_, resp := rpc(t, ts.ctl, "", "reeve.exec.prepare", line, nil)
+	if resp.Error == nil || resp.Error.Code != wire.CodePolicyDenied || resp.Error.Data.Rule != "commands.shell" {
+		t.Fatalf("the line with no shell: %+v", resp.Error)
+	}
+	p := prepareOK(t, ts, map[string]any{"cmd": "printf one && printf two", "cwd": "home://src", "shell": true})
+	if !p.NeedsApproval || p.Exec == nil || !p.Exec.Shell {
+		t.Fatalf("the shell plan did not ask, or lost its flag: %+v", p)
+	}
+	j := waitState(t, ts, runOK(t, ts, p.PlanID).JobID, wire.JobAuthRequired)
+	_, resp = rpc(t, ts.ctl, "", "reeve.approvals.list", map[string]any{"jobId": j.JobID}, nil)
+	var list []struct {
+		Request wire.ApprovalRequest `json:"request"`
+	}
+	if err := json.Unmarshal(okResult(t, resp), &list); err != nil || len(list) != 1 {
+		t.Fatalf("approvals %v", resp.Result)
+	}
+	_, resp = rpc(t, ts.ctl, "", "reeve.approvals.decide", map[string]any{"jobId": j.JobID, "requestId": list[0].Request.RequestID, "outcome": wire.ApprovalOutcome{Outcome: wire.ApprovalSelected, OptionID: "allow-once"}}, nil)
+	if resp.Error != nil {
+		t.Fatalf("allow-once: %+v", resp.Error)
+	}
+	if j = waitTerminal(t, ts, j.JobID); j.State != wire.JobCompleted || fr.calls != 1 {
+		t.Fatalf("after allow: %s calls %d", j.State, fr.calls)
+	}
+	if !got.Shell || got.Cmd != "printf one && printf two" {
+		t.Fatalf("the runner got %+v", got)
 	}
 }
 

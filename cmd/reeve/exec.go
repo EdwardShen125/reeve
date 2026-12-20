@@ -51,7 +51,7 @@ func newExecCmd() *cobra.Command {
 	var home, cwd string
 	var env []string
 	var timeoutSec int
-	var egress bool
+	var egress, shell bool
 	cmd := &cobra.Command{
 		Use:   "exec [flags] -- <command>",
 		Short: "Run a command on this machine through its daemon, after the policy gates",
@@ -89,7 +89,7 @@ func newExecCmd() *cobra.Command {
 				envMap[k] = v
 			}
 			var plan wire.Plan
-			if err := c.Call(cmd.Context(), "reeve.exec.prepare", map[string]any{"cmd": command, "cwd": cwd, "env": envMap, "timeoutSec": timeoutSec, "egress": egress}, &plan); err != nil {
+			if err := c.Call(cmd.Context(), "reeve.exec.prepare", map[string]any{"cmd": command, "cwd": cwd, "env": envMap, "timeoutSec": timeoutSec, "egress": egress, "shell": shell}, &plan); err != nil {
 				return explain(err, root)
 			}
 			fmt.Fprintf(out, "plan %s  %s\n  in %s\n", plan.PlanID, command, cwd)
@@ -109,6 +109,7 @@ func newExecCmd() *cobra.Command {
 	f.StringSliceVar(&env, "env", nil, "KEY=VALUE for the child (repeatable)")
 	f.IntVar(&timeoutSec, "timeout-sec", 0, "kill the command after this many seconds")
 	f.BoolVar(&egress, "egress", false, "the command needs network egress")
+	f.BoolVar(&shell, "shell", false, "hand the line to the platform shell whole (cmd.exe on Windows, /bin/sh elsewhere): a shell builtin, a pipe or an &&; the line then asks unless commands.allow names it exactly")
 	return cmd
 }
 

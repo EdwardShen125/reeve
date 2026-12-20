@@ -165,11 +165,12 @@ func (s *Server) handleJobMethod(ctx context.Context, req *wire.Request, princip
 			TimeoutSec int               `json:"timeoutSec"`
 			Stdin      *string           `json:"stdin"`
 			Egress     bool              `json:"egress"`
+			Shell      bool              `json:"shell"`
 		}
 		if e := wire.DecodeParams(req, &p); e != nil {
 			return nil, e
 		}
-		return s.execPrepare(principal, p.Target, wire.ExecPlan{Cmd: p.Cmd, Cwd: p.Cwd, Env: p.Env, TimeoutSec: p.TimeoutSec, Stdin: p.Stdin, Egress: p.Egress})
+		return s.execPrepare(principal, p.Target, wire.ExecPlan{Cmd: p.Cmd, Cwd: p.Cwd, Env: p.Env, TimeoutSec: p.TimeoutSec, Stdin: p.Stdin, Egress: p.Egress, Shell: p.Shell})
 	case "reeve.exec.run":
 		var p struct {
 			PlanID string `json:"planId"`
