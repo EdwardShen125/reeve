@@ -4,6 +4,7 @@ import (
 	"encoding/json"
 	"net/http"
 	"net/http/httptest"
+	"reflect"
 	"runtime"
 	"strings"
 	"testing"
@@ -120,6 +121,48 @@ func TestDoctorReportsEveryFindingWithItsFix(t *testing.T) {
 	// A paired principal reads the findings as it reads a card.
 	if _, e := doctor(t, ts, true, nil); e != nil {
 		t.Fatalf("paired: %+v", e)
+	}
+}
+
+// An agent whose binary is there but too old for the adapter is
+// unsupported, with the adapter's reason as the fix and the vendor's
+// installer after it — never "missing", which would send the owner to
+// install what is installed. An agent newer than the adapter's verified
+// version is unverified, with the note as the fix; a delegate runs either
+// way, and the adapters read strictly.
+func TestDoctorNamesAnAgentsRealReason(t *testing.T) {
+	ts := newAssistServer(t, pairResolver{}, setupRules("allow", "on-risk"), (&fakeRunner{}).run, time.Minute)
+	platform(t, "darwin", "brew")
+	old := "codex-cli 0.140.1 is older than the app-server protocol the adapter speaks (>= 0.144.0); upgrade codex"
+	note := "Claude Code 2.2.1 is newer than the adapter's verified 2.1.296; delegate runs"
+	register(ts,
+		&probeAdapter{name: agentCodex, st: agents.Status{Version: "0.140.1", Auth: agents.AuthUnknown, Detail: old}},
+		&probeAdapter{name: agentClaude, st: agents.Status{Installed: true, Version: "2.2.1", Auth: agents.AuthReady, Note: note}},
+	)
+	r, e := doctor(t, ts, false, nil)
+	if e != nil {
+		t.Fatal(e)
+	}
+	var got []Finding
+	for _, f := range r.Findings {
+		if strings.HasPrefix(f.Subject, "agent.") {
+			got = append(got, f)
+		}
+	}
+	want := []Finding{
+		{Subject: "agent.claude", State: "unverified", Fix: note},
+		{Subject: "agent.codex", State: "unsupported", Fix: old + " — brew install --cask codex, or: reeve setup codex"},
+	}
+	if !reflect.DeepEqual(got, want) {
+		t.Fatalf("agent findings %+v, want %+v", got, want)
+	}
+	// An agent with no note and a version the adapter speaks is no finding.
+	register(ts, &probeAdapter{name: agentCodex, st: agents.Status{Installed: true, Version: "0.180.0", Auth: agents.AuthReady}})
+	r, _ = doctor(t, ts, false, nil)
+	for _, f := range r.Findings {
+		if f.Subject == "agent.codex" {
+			t.Fatalf("a spoken version with no note is a finding: %+v", f)
+		}
 	}
 }
 

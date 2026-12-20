@@ -380,6 +380,45 @@ func TestDelegateHappyPathWithAGitRepo(t *testing.T) {
 	}
 }
 
+// An adapter's note on the agent's version is the job's first log line,
+// right after the syncing phase and before any turn: the audit of what
+// ran against what. A job whose adapter notes nothing has no such line.
+func TestDelegateLogsTheAdaptersNoteFirst(t *testing.T) {
+	note := "codex-cli 0.180.0 is newer than the adapter's verified 0.179.0; delegate runs"
+	fa := &fakeAdapter{name: "fake", status: agents.Status{Installed: true, Auth: agents.AuthReady, Note: note}}
+	fa.script = func(ctx context.Context, s agents.Session, sink agents.Sink) (agents.Result, error) {
+		return agents.Result{Message: "done"}, nil
+	}
+	ts := newDelegateServer(t, identity.Chain{}, delegateRules(), fa, nil)
+	j := delegateRPC(t, ts.ctl, map[string]any{"task": "anything", "agent": "fake"})
+	j = waitTerminal(t, ts, j.JobID)
+	if j.State != wire.JobCompleted {
+		t.Fatalf("state %s phase %q", j.State, j.Phase)
+	}
+	evs := events(t, ts, j.JobID)
+	kinds := kindsOf(evs)
+	if len(kinds) < 2 || kinds[0] != wire.EvJobPhase || kinds[1] != wire.EvLogLine {
+		t.Fatalf("kinds %v", kinds)
+	}
+	var line struct {
+		Line string `json:"line"`
+	}
+	if err := json.Unmarshal(evs[1].Payload, &line); err != nil || line.Line != "agent fake: "+note {
+		t.Fatalf("log line %s (%v)", evs[1].Payload, err)
+	}
+	// Without a note, the first event after syncing is the run's own.
+	fa.status = agents.Status{Installed: true, Auth: agents.AuthReady}
+	fa.script = func(ctx context.Context, s agents.Session, sink agents.Sink) (agents.Result, error) {
+		return agents.Result{Message: "done"}, nil
+	}
+	j = waitTerminal(t, ts, delegateRPC(t, ts.ctl, map[string]any{"task": "anything", "agent": "fake"}).JobID)
+	for _, e := range events(t, ts, j.JobID) {
+		if e.Kind == wire.EvLogLine {
+			t.Fatalf("a job with no note logged a line: %s", e.Payload)
+		}
+	}
+}
+
 // The agent's name defaults to the configured delegate default.
 func TestDelegateAgentDefaultsToTheConfiguredDefault(t *testing.T) {
 	fa := &fakeAdapter{name: "fake", status: agents.Status{Installed: true, Auth: agents.AuthReady}}

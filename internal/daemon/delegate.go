@@ -211,6 +211,11 @@ func (s *Server) delegate(ctx context.Context, principal wire.Principal, p deleg
 	// The syncing event lands before the goroutine starts, so the answer
 	// carries it and no later phase can precede it.
 	s.delegatePhase(jobID, wire.JobWorking, phaseSyncing, nil)
+	// An adapter's caveat on the agent's version is the job's first log
+	// line: the audit of what ran against what, before any turn.
+	if st.Note != "" {
+		s.delegateLog(jobID, "agent "+agent+": "+st.Note)
+	}
 	jctx, cancel := context.WithCancel(context.Background())
 	rr := &run{cancel: cancel, wake: make(chan struct{}, 1), done: make(chan struct{})}
 	s.runs.add(jobID, rr)

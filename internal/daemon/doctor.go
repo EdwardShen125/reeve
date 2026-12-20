@@ -50,6 +50,8 @@ const (
 	// Finding states.
 	stateMissing             = "missing"
 	stateAuthExpired         = "auth-expired"
+	stateUnsupported         = "unsupported"
+	stateUnverified          = "unverified"
 	stateEndpointUnreachable = "endpoint-unreachable"
 	statePlaintext           = "plaintext"
 	stateSecretMissing       = "secret-missing"
@@ -157,12 +159,30 @@ func (s *Server) agentFindings(ctx context.Context) []Finding {
 				continue
 			}
 			if !st.Installed {
+				if st.Version != "" {
+					// The binary is there; its version is the reason, and
+					// the adapter's own words are the fix, the vendor's
+					// installer after them (it upgrades too). Never
+					// "missing": that would send the owner to install what
+					// is installed.
+					fix := st.Detail
+					if inst := installFix(name); inst != "" {
+						fix += " — " + inst
+					}
+					out = append(out, Finding{Subject: "agent." + name, State: stateUnsupported, Fix: fix})
+					continue
+				}
 				if fix := installFix(name); fix != "" {
 					out = append(out, Finding{Subject: "agent." + name, State: stateMissing, Fix: fix})
 				} else {
 					out = append(out, Finding{Subject: "agent." + name, State: stateMissing, Fix: "reeve knows no official installer for " + name + "; install it by the vendor's own instructions"})
 				}
 				continue
+			}
+			if st.Note != "" {
+				// Newer than the adapter verified: nothing stops, and the
+				// owner sees the caveat with the reason it is safe.
+				out = append(out, Finding{Subject: "agent." + name, State: stateUnverified, Fix: st.Note})
 			}
 			if needsLogin(st.Auth) {
 				out = append(out, Finding{Subject: "agent." + name, State: stateAuthExpired, Fix: loginFix(name)})
