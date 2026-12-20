@@ -122,7 +122,7 @@ go install github.com/EdwardShen125/reeve/cmd/reeve@latest
 |---|---|---|---|
 | 二进制 | amd64、arm64 | amd64、arm64 | amd64、arm64 |
 | 秘密 | 登录钥匙串 | Secret Service（`secret-tool`），否则密封文件 | Credential Manager |
-| 作为服务 | LaunchAgent | systemd 用户单元 | 登录任务 |
+| 作为服务 | LaunchAgent | systemd 用户单元 | 登录任务（限定到用户）|
 | 身份 | Tailscale 节点身份、mTLS，或配对 | 同左 | 同左 |
 | 真机跑过 | 安装、升级、回滚、一次 delegate 作业 | 安装；CI 和容器里的测试 | CI 里的安装脚本和服务测试（schtasks 走桩）；升级交接还没在真机上跑过 |
 
@@ -304,7 +304,7 @@ reeve setup                              # 在找到的 Claude Code 或 Codex �
 
 | 命令 | 做什么 |
 |---|---|
-| `service install\|uninstall\|status [--home H] [--listen ADDR]` | 把守护进程注册到用户的服务管理器（macOS LaunchAgent、Linux systemd 用户单元、Windows 登录任务），按用户，不需要管理员：单元以 `serve --home <H>` 运行安装它的那个 reeve；`status` 运行中退出 0，已注册未运行 1，未注册 3。在 launchd 或 systemd 下，自升级停下来等管理器重启，而不是自己启动新守护进程 |
+| `service install\|uninstall\|status [--home H] [--listen ADDR]` | 把守护进程注册到用户的服务管理器（macOS LaunchAgent、Linux systemd 用户单元、Windows 登录任务），按用户，服务本身不需要管理员（Windows 上非回环监听的防火墙规则需要一次管理员，`install` 会打印给提升终端的两行）：单元以 `serve --home <H>` 运行安装它的那个 reeve；`status` 运行中退出 0，已注册未运行 1，未注册 3。在 launchd、systemd 或 Windows 任务下，自升级停下来等管理器重启，而不是自己启动新守护进程；`install` 和 `uninstall` 会先停掉已在运行的守护进程 |
 | `upgrade [VERSION] [--target T] [--wait]` | 签名的 release，用二进制里钉死的密钥验证，一次 `upgrade` 类审批，然后替换和重启；事件流跨重启续上 |
 | `upgrade --rollback` | 把 `reeve.prev` 放回去并以它重启；所有者自己的机器 |
 | `mcp serve` | stdin 和 stdout 上的 MCP 面，Claude Code 和 Codex 就是这么拉起它的 |
@@ -467,7 +467,7 @@ minisign -Vm manifest.json -P <the key line>
 
 未完成：
 
-- 真机 Windows 上的升级交接：CI 在那里编译并测试了这些文件，重启在 macOS 和 Linux 上跑过。
+- 真机 Windows 上从非提升终端安装，以及任务下的升级交接：任务由 Task Scheduler 的 XML 注册，登录触发器限定到用户（`/SC ONLOGON` 形式会被非提升令牌拒绝），CI 在那里编译并测试了这些文件，重启在 macOS 和 Linux 上跑过。
 
 ## 许可证
 

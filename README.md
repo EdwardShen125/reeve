@@ -120,7 +120,7 @@ go install github.com/EdwardShen125/reeve/cmd/reeve@latest
 |---|---|---|---|
 | Binaries | amd64, arm64 | amd64, arm64 | amd64, arm64 |
 | Secrets | the login keychain | the Secret Service (`secret-tool`), else sealed files | Credential Manager |
-| As a service | a LaunchAgent | a systemd user unit | a logon task |
+| As a service | a LaunchAgent | a systemd user unit | a logon task, scoped to the user |
 | Identity | Tailscale peer identity, mTLS, or pairing | the same | the same |
 | Run for real | install, upgrade, rollback, a delegate job | install, tests in CI and a container | the install script and the service tests (schtasks through stubs) in CI; the upgrade handoff has not run on a real machine yet |
 
@@ -302,7 +302,7 @@ Day to day an MCP client calls the tools in [Tools](#tools); the CLI is the fall
 
 | Verb | Does |
 |---|---|
-| `service install\|uninstall\|status [--home H] [--listen ADDR]` | register the daemon with the user's service manager (a LaunchAgent on macOS, a systemd user unit on Linux, a logon task on Windows), per user, no administrator: the unit runs the reeve that installed it as `serve --home <H>`; `status` exits 0 running, 1 registered and not running, 3 not registered. Under launchd or systemd a self-update stops for the manager's restart instead of starting the new daemon itself |
+| `service install\|uninstall\|status [--home H] [--listen ADDR]` | register the daemon with the user's service manager (a LaunchAgent on macOS, a systemd user unit on Linux, a logon task on Windows), per user, no administrator for the service (on Windows the firewall rule for a listener other machines reach wants one, and `install` prints the two lines for an elevated terminal): the unit runs the reeve that installed it as `serve --home <H>`; `status` exits 0 running, 1 registered and not running, 3 not registered. Under launchd, systemd or the Windows task a self-update stops for the manager's restart instead of starting the new daemon itself; `install` and `uninstall` stop a daemon already running first |
 | `upgrade [VERSION] [--target T] [--wait]` | the signed release, verified against the key pinned in the binary, one approval of kind `upgrade`, then the swap and the restart; the stream resumes across the restart |
 | `upgrade --rollback` | put `reeve.prev` back and restart as it; the owner's own machine |
 | `mcp serve` | the MCP face on stdin and stdout, as Claude Code and Codex launch it |
@@ -465,7 +465,7 @@ Landed: cards, placement, exec and delegate with approval routing, manifest-firs
 
 Open:
 
-- The upgrade handoff on a real Windows machine: CI compiles and tests the files there, and the restart has run on macOS and Linux.
+- The Windows install from a non-elevated terminal and the upgrade handoff under its task, on a real machine: the task is registered from the Task Scheduler's XML with its logon trigger scoped to the user (the `/SC ONLOGON` form is refused to a non-elevated token), and CI compiles and tests the files there; the restart has run on macOS and Linux.
 
 ## License
 

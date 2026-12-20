@@ -1,15 +1,19 @@
 package main
 
 import (
+	"context"
 	"errors"
 	"fmt"
 	"io"
 	"os"
 	"path/filepath"
+	"time"
 
 	"github.com/spf13/cobra"
 
 	"github.com/EdwardShen125/reeve/internal/config"
+	"github.com/EdwardShen125/reeve/internal/control"
+	"github.com/EdwardShen125/reeve/internal/rpcclient"
 	"github.com/EdwardShen125/reeve/internal/service"
 )
 
@@ -17,12 +21,19 @@ func init() {
 	extraCommands = append(extraCommands, newServiceCmd)
 }
 
-// The three verbs of internal/service, as variables for the tests.
+// The three verbs of internal/service and the stop before two of them, as
+// variables for the tests.
 var (
 	serviceInstall   = service.Install
 	serviceUninstall = service.Uninstall
 	serviceStatus    = service.Status
+	stopDaemon       = stopDaemonOverControl
 )
+
+// stopWait is how long the stop waits for the daemon to go: its shutdown
+// is within 10 s (ARCHITECTURE section 6), the rest is for the endpoint
+// to follow.
+var stopWait = 12 * time.Second
 
 // The flags the verbs share.
 const (
@@ -41,8 +52,13 @@ const (
 // (PROTOCOL section 8.9, "Running as a service"), so nobody starts
 // `reeve serve` by hand: a LaunchAgent on macOS, a systemd user unit on
 // Linux, a Scheduled Task at logon on Windows, per user and without an
-// administrator. The service runs this reeve, by absolute path, as
-// `serve --home <root>`. With no verb it prints this usage.
+// administrator (on Windows the firewall rule for a listener other
+// machines reach is the one step that needs one, and the verb prints the
+// lines when it is not elevated). The service runs this reeve, by
+// absolute path, as `serve --home <root>`. Install and uninstall stop a
+// daemon already serving the root first, over the control endpoint, so
+// the manager's start never races a second daemon for the address. With
+// no verb it prints this usage.
 func newServiceCmd() *cobra.Command {
 	cmd := &cobra.Command{
 		Use:   "service",
@@ -60,8 +76,10 @@ func newServiceCmd() *cobra.Command {
 	return cmd
 }
 
-// `reeve service install` writes the unit and starts the daemon: the
-// lines are the manager, then the status, then the unit's file.
+// `reeve service install` stops a daemon already serving the root, then
+// writes the unit and starts the daemon: the lines are the manager, then
+// the status, then the unit's file, then what the install leaves for the
+// owner.
 func newServiceInstallCmd() *cobra.Command {
 	var home, listen string
 	cmd := &cobra.Command{
@@ -73,6 +91,9 @@ func newServiceInstallCmd() *cobra.Command {
 			if err != nil {
 				return err
 			}
+			if err := stopDaemon(d.Home); err != nil {
+				return err
+			}
 			r, err := serviceInstall(d)
 			if err != nil {
 				return err
@@ -81,6 +102,7 @@ func newServiceInstallCmd() *cobra.Command {
 			fmt.Fprintf(w, "installed (%s)\n", r.Note)
 			fmt.Fprintln(w, serviceLine(r))
 			printUnit(w, r)
+			printMore(w, r)
 			return nil
 		},
 	}
@@ -89,8 +111,9 @@ func newServiceInstallCmd() *cobra.Command {
 	return cmd
 }
 
-// `reeve service uninstall` stops the daemon and removes the unit; the
-// line is what it did, `not registered` when there was nothing.
+// `reeve service uninstall` stops the daemon, then removes the unit; the
+// line is what it did, `not registered` when there was nothing, then
+// what is left for the owner.
 func newServiceUninstallCmd() *cobra.Command {
 	var home string
 	cmd := &cobra.Command{
@@ -102,11 +125,16 @@ func newServiceUninstallCmd() *cobra.Command {
 			if err != nil {
 				return err
 			}
+			if err := stopDaemon(d.Home); err != nil {
+				return err
+			}
 			r, err := serviceUninstall(d)
 			if err != nil {
 				return err
 			}
-			fmt.Fprintln(cmd.OutOrStdout(), r.Note)
+			w := cmd.OutOrStdout()
+			fmt.Fprintln(w, r.Note)
+			printMore(w, r)
 			return nil
 		},
 	}
@@ -196,4 +224,47 @@ func printUnit(w io.Writer, r service.Result) {
 	if r.Path != "" {
 		fmt.Fprintf(w, "unit: %s\n", r.Path)
 	}
+}
+
+// printMore prints what the install left for the owner, its lines as
+// they are.
+func printMore(w io.Writer, r service.Result) {
+	if r.More != "" {
+		fmt.Fprint(w, r.More)
+	}
+}
+
+// stopDaemonOverControl asks the daemon serving home to stop over the
+// control endpoint (reeve.stop) and waits for the endpoint to go, so
+// the manager's start finds the address free and there is never a second
+// daemon racing the first for it: one started by an earlier install, by
+// hand, or left by a self-update's handoff. A daemon that is not there is
+// nothing to do. One that cannot be stopped is an error naming the way
+// out, and the verb ends there: the manager would start a second daemon
+// onto a held address, which exits at once and reads as not running.
+func stopDaemonOverControl(home string) error {
+	if !control.Alive(home) {
+		return nil
+	}
+	c, err := rpcclient.Control(home)
+	if err != nil {
+		return err
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), stopWait)
+	defer cancel()
+	stopping, err := c.Stop(ctx)
+	if err != nil {
+		return fmt.Errorf("the daemon serving %s could not be stopped (%v); stop it by hand and run this again", home, err)
+	}
+	if !stopping {
+		return fmt.Errorf("the daemon serving %s does not stop on request; stop it by hand and run this again", home)
+	}
+	deadline := time.Now().Add(stopWait)
+	for control.Alive(home) {
+		if time.Now().After(deadline) {
+			return fmt.Errorf("the daemon serving %s did not stop within %s; stop it by hand and run this again", home, stopWait)
+		}
+		time.Sleep(100 * time.Millisecond)
+	}
+	return nil
 }

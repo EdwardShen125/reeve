@@ -171,3 +171,68 @@ func TestServiceWithNoVerbPrintsUsage(t *testing.T) {
 		t.Fatalf("an unknown verb: %v", err)
 	}
 }
+
+// stopHook replaces the stop-before with one that records the data roots
+// it is asked about and answers err; restored at the end.
+func stopHook(t *testing.T, err error) *[]string {
+	t.Helper()
+	var got []string
+	old := stopDaemon
+	t.Cleanup(func() { stopDaemon = old })
+	stopDaemon = func(home string) error {
+		got = append(got, home)
+		return err
+	}
+	return &got
+}
+
+// `reeve service install` and `uninstall` stop a daemon already serving
+// the root first, over the control endpoint, so the manager's start never
+// races a second daemon for the address; `status` stops nothing. A stop
+// that fails ends the verb before the manager is touched, with the way
+// out in its text; what the install leaves for the owner (More) is
+// printed after the facts.
+func TestServiceStopsARunningDaemonFirstAndPrintsMore(t *testing.T) {
+	stopped := stopHook(t, nil)
+	serviceHooks(t, service.Result{Registered: true, Note: "schtasks", More: "the firewall lines\n"}, nil)
+	out, err := runRoot(t, "service", "install", "--home", "/h")
+	if err != nil || out != "installed (schtasks)\nregistered, not running\nthe firewall lines\n" {
+		t.Fatalf("install: %v\n%s", err, out)
+	}
+	out, err = runRoot(t, "service", "uninstall", "--home", "/h")
+	if err != nil || out != "schtasks\nthe firewall lines\n" {
+		t.Fatalf("uninstall: %v\n%s", err, out)
+	}
+	h, _ := filepath.Abs("/h")
+	if want := []string{h, h}; strings.Join(*stopped, ",") != strings.Join(want, ",") {
+		t.Fatalf("stopped %q, want %q", *stopped, want)
+	}
+	*stopped = nil
+	verbs := serviceHooks(t, service.Result{Registered: true, Note: "schtasks"}, nil)
+	// status exits 3 for a registered daemon that is not running, and
+	// stops nothing.
+	_, err = runRoot(t, "service", "status", "--home", "/h")
+	if err == nil || !strings.Contains(err.Error(), "registered and not running") || len(*stopped) != 0 || len(*verbs) != 1 {
+		t.Fatalf("status: %v, stopped %q, verbs %d", err, *stopped, len(*verbs))
+	}
+	// A relative root is stopped by its absolute spelling, the one the
+	// manager is given.
+	stopped = stopHook(t, nil)
+	*verbs = nil
+	if _, err := runRoot(t, "service", "install", "--home", "reeve-rel"); err != nil {
+		t.Fatal(err)
+	}
+	cwd, _ := os.Getwd()
+	if want := filepath.Join(cwd, "reeve-rel"); len(*stopped) != 1 || (*stopped)[0] != want {
+		t.Fatalf("stopped %q, want %s", *stopped, want)
+	}
+	// A stop that fails ends the verb before the manager is touched.
+	stopHook(t, errors.New("the daemon serving /h could not be stopped"))
+	*verbs = nil
+	for _, verb := range []string{"install", "uninstall"} {
+		_, err := runRoot(t, "service", verb, "--home", "/h")
+		if err == nil || !strings.Contains(err.Error(), "could not be stopped") || len(*verbs) != 0 {
+			t.Fatalf("%s after a failed stop: %v, verbs called %d", verb, err, len(*verbs))
+		}
+	}
+}
