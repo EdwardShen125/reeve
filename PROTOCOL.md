@@ -2,9 +2,11 @@
 
 Status: normative for the wire. [DESIGN.md](DESIGN.md) owns the requirements; this document owns the bytes. Where the two disagree, DESIGN.md wins and this file gets fixed.
 
-Protocol version: `1`, revision 2.
+Protocol version: `1`, revision 3.
 
 Revision 2 changes: the public interface is the MCP face and nothing else (section 1); filters are structured objects and the DSL is CLI sugar (section 5); approval requests and outcomes follow the ACP option shape (section 5); cards carry a namespaced `capabilities[]` (section 5); event kinds are namespaced (section 5); `_meta.onBehalfOf` records who the orchestrator acts for (section 3); artifacts are readable without a local proxy (section 8.4); `deadline` became `timeoutSec`; `~` is banned from the wire; the canonicalization rules behind every hash are written out (section 5); profiles, doctor, setup and login assistance are specified (sections 5, 7, 8); the terminal `job.phase` event carries the job summary so a polling client gets the whole result (section 5).
+
+Revision 3 changes: `approve` takes the chosen `optionId` (section 12); `exec` waits for the terminal Job with its result by default (`waitMs`) and `job_events` waits for the terminal state by default (section 12); an exec job's summary — the exit code and output tails, or the reason with the rule and detail of a denial — is on the Job's `result` as on its terminal `job.phase` (sections 5, 8.1); `push`'s landing answers the `cwd` to exec in and `pull` takes `paths` under a `cwd` with a `waitSec` (sections 7, 12); files are readable by path over the file templates (sections 8.4, 12); `reeve.fleet.resolve` and `reeve.stop` are methods (section 7); a static discovery entry carries a node id pin (section 10); on Windows the daemon runs as a Scheduled Task from the Task Scheduler's XML, scoped to the user, and both service verbs stop a daemon already serving the root first (section 8.9); the shipped policy allows every directory and the read-only probes, and an installer plan is asked no root (sections 8.1, 15).
 
 ## 0. Principles
 
