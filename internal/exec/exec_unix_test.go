@@ -93,3 +93,24 @@ func TestCancelKillsTheWholeTree(t *testing.T) {
 		time.Sleep(50 * time.Millisecond)
 	}
 }
+
+// A shell plan hands the line to the platform shell whole — here /bin/sh,
+// so an && and a pipe are the shell's to parse and both sides run, and
+// the shell's exit code is the job's. (cmd.exe's side is the Windows
+// file's test; neither skips, so the matrix has no hole on either OS.)
+func TestRunGivesAShellLineToTheShell(t *testing.T) {
+	p := plan("printf one && printf two", 10)
+	p.Shell, p.Env = true, nil
+	res, err := Run(context.Background(), p, Options{})
+	if err != nil || res.ExitCode != 0 || res.StdoutTail != "onetwo" {
+		t.Fatalf("&& through the shell: %+v %v", res, err)
+	}
+	p.Cmd = "printf one | tr a-z A-Z"
+	if res, err = Run(context.Background(), p, Options{}); err != nil || res.ExitCode != 0 || res.StdoutTail != "ONE" {
+		t.Fatalf("a pipe through the shell: %+v %v", res, err)
+	}
+	p.Cmd = "exit 3"
+	if res, err = Run(context.Background(), p, Options{}); err != nil || res.ExitCode != 3 {
+		t.Fatalf("the shell's exit code: %+v %v", res, err)
+	}
+}

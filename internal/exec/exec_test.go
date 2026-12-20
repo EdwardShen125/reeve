@@ -136,46 +136,6 @@ func TestRunStreamsOutputAndReportsTheExitCode(t *testing.T) {
 	}
 }
 
-// A shell plan hands the line to the platform shell whole — here /bin/sh,
-// so an && and a pipe are the shell's to parse and both sides run.
-func TestRunGivesAShellLineToTheShell(t *testing.T) {
-	if runtime.GOOS == "windows" {
-		t.Skip("see TestRunGivesAShellLineToCmd")
-	}
-	p := plan("printf one && printf two", 10)
-	p.Shell, p.Env = true, nil
-	res, err := Run(context.Background(), p, Options{})
-	if err != nil || res.ExitCode != 0 || res.StdoutTail != "onetwo" {
-		t.Fatalf("&& through the shell: %+v %v", res, err)
-	}
-	p.Cmd = "printf one | tr a-z A-Z"
-	if res, err = Run(context.Background(), p, Options{}); err != nil || res.ExitCode != 0 || res.StdoutTail != "ONE" {
-		t.Fatalf("a pipe through the shell: %+v %v", res, err)
-	}
-	p.Cmd = "exit 3"
-	if res, err = Run(context.Background(), p, Options{}); err != nil || res.ExitCode != 3 {
-		t.Fatalf("the shell's exit code: %+v %v", res, err)
-	}
-}
-
-// On Windows the shell is cmd.exe, so its builtins run as they are
-// spelled: ver needs no cmd /c in front of it.
-func TestRunGivesAShellLineToCmd(t *testing.T) {
-	if runtime.GOOS != "windows" {
-		t.Skip("the shell here is cmd.exe")
-	}
-	p := plan("ver", 10)
-	p.Shell, p.Env = true, nil
-	res, err := Run(context.Background(), p, Options{})
-	if err != nil || res.ExitCode != 0 || !strings.Contains(res.StdoutTail, "Windows") {
-		t.Fatalf("ver through cmd.exe: %+v %v", res, err)
-	}
-	p.Cmd = "echo one && echo two"
-	if res, err = Run(context.Background(), p, Options{}); err != nil || res.ExitCode != 0 || !strings.Contains(res.StdoutTail, "one") || !strings.Contains(res.StdoutTail, "two") {
-		t.Fatalf("&& through cmd.exe: %+v %v", res, err)
-	}
-}
-
 func TestRunTimesOutAndKillsTheProcess(t *testing.T) {
 	start := time.Now()
 	res, err := Run(context.Background(), plan(helper("sleep"), 1), Options{})
