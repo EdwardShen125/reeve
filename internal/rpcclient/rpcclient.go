@@ -317,7 +317,7 @@ type SecretSetResult struct {
 // node the daemon approved as an owner (--owner, owner.nodes).
 func (c *Client) SecretSet(ctx context.Context, name, value string) (SecretSetResult, error) {
 	var r SecretSetResult
-	err := c.secretCall(ctx, http.Header{wire.SecretHeader: []string{wire.EncodeSecret(value)}}, "reeve.secret.set", struct {
+	err := c.plainCall(ctx, http.Header{wire.SecretHeader: []string{wire.EncodeSecret(value)}}, "reeve.secret.set", struct {
 		Name string `json:"name"`
 	}{name}, &r)
 	if err != nil {
@@ -332,7 +332,7 @@ func (c *Client) SecretDelete(ctx context.Context, name string) (string, error) 
 	var r struct {
 		Name string `json:"name"`
 	}
-	if err := c.secretCall(ctx, nil, "reeve.secret.delete", struct {
+	if err := c.plainCall(ctx, nil, "reeve.secret.delete", struct {
 		Name string `json:"name"`
 	}{name}, &r); err != nil {
 		return "", err
@@ -346,7 +346,7 @@ func (c *Client) SecretList(ctx context.Context) ([]string, error) {
 	var r struct {
 		Names []string `json:"names"`
 	}
-	if err := c.secretCall(ctx, nil, "reeve.secret.list", struct{}{}, &r); err != nil {
+	if err := c.plainCall(ctx, nil, "reeve.secret.list", struct{}{}, &r); err != nil {
 		return nil, err
 	}
 	if r.Names == nil {
@@ -355,10 +355,25 @@ func (c *Client) SecretList(ctx context.Context) ([]string, error) {
 	return r.Names, nil
 }
 
-// secretCall is one secret method call: its envelope, the extra headers
-// the method adds (none but set's), no Idempotency-Key, and the answer
+// Stop asks the daemon to shut down (reeve.stop): the owner's, over the
+// control endpoint. The daemon answers before it stops, and the answer
+// says whether it will; `reeve service` waits for the endpoint to go
+// after it.
+func (c *Client) Stop(ctx context.Context) (bool, error) {
+	var r struct {
+		Stopping bool `json:"stopping"`
+	}
+	if err := c.plainCall(ctx, nil, "reeve.stop", struct{}{}, &r); err != nil {
+		return false, err
+	}
+	return r.Stopping, nil
+}
+
+// plainCall is one call of an owner's method that is not one of section
+// 4's (a secret method, reeve.stop): its envelope, the extra headers the
+// method adds (none but set's), no Idempotency-Key, and the answer
 // decoded into out. Nothing here logs anything.
-func (c *Client) secretCall(ctx context.Context, extra http.Header, method string, params, out any) error {
+func (c *Client) plainCall(ctx context.Context, extra http.Header, method string, params, out any) error {
 	body, err := envelope(method, params)
 	if err != nil {
 		return err

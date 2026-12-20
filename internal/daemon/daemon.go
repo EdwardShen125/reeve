@@ -565,11 +565,16 @@ func (s *Server) handleRPC(w http.ResponseWriter, r *http.Request) {
 		// through the shared evaluator, as the daemon's own face does it.
 		result, rpcErr = s.place(req, principal)
 	default:
-		// The secret methods are gated inside: the owner (the control
-		// endpoint, or a paired node approved as one) or nobody, and
-		// never advertised. The headers go along: a set's value arrives
-		// in one of them.
-		if isSecretMethod(req.Method) {
+		// reeve.stop is gated inside like the secret methods: the owner
+		// (the control endpoint, or a paired node approved as one) or
+		// nobody, and never advertised.
+		if req.Method == methodStop {
+			result, rpcErr = s.handleStop(principal)
+		} else if isSecretMethod(req.Method) {
+			// The secret methods are gated inside: the owner (the control
+			// endpoint, or a paired node approved as one) or nobody, and
+			// never advertised. The headers go along: a set's value arrives
+			// in one of them.
 			result, rpcErr = s.handleSecretMethod(principal, req, r.Header)
 		} else if req.Method == "reeve.fleet.resolve" {
 			// The owner's lookup of a target's address (pair --to by name).
