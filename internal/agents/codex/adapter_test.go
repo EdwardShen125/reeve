@@ -175,8 +175,11 @@ func start(t *testing.T, s agents.Session, sink agents.Sink) agents.Run {
 	return run
 }
 
-// Detect reads the version and the login state; a version outside the
-// pinned range or a missing binary is not installed.
+// Detect reads the version and the login state. The floor is the only
+// refusal: a version older than it is not installed, with the floor in
+// the detail. A version newer than the verified one is installed, with a
+// note — never a ceiling, since the approval requests are read strictly
+// and a shape the adapter does not know ends the turn.
 func TestDetectReadsVersionAndLogin(t *testing.T) {
 	rec := stubbed(t, "")
 	_ = rec
@@ -198,23 +201,36 @@ func TestDetectReadsVersionAndLogin(t *testing.T) {
 		t.Fatalf("not logged in: %+v", st)
 	}
 
-	// A newer patch of the pinned minor speaks the same protocol.
+	// A newer patch of the verified minor speaks the same protocol, and
+	// so does a newer patch of the minor the schema was first read from.
 	t.Setenv("REEVE_CODEX_STUB_VERSION", "codex-cli 0.144.9")
-	if st, err = (Adapter{}).Detect(context.Background()); err != nil || !st.Installed {
+	if st, err = (Adapter{}).Detect(context.Background()); err != nil || !st.Installed || st.Note != "" {
 		t.Fatalf("0.144.9: %+v %v", st, err)
 	}
-	// Outside the range: not installed, and the detail names the range.
+	// The verified version itself, and its patches: installed, no note.
+	t.Setenv("REEVE_CODEX_STUB_VERSION", "codex-cli "+VerifiedVersion)
+	if st, err = (Adapter{}).Detect(context.Background()); err != nil || !st.Installed || st.Version != VerifiedVersion || st.Note != "" {
+		t.Fatalf("%s: %+v %v", VerifiedVersion, st, err)
+	}
+	// A newer minor: installed, with the note naming the verified version
+	// — the adapter reads strictly, it does not refuse.
+	t.Setenv("REEVE_CODEX_STUB_VERSION", "codex-cli 0.180.0")
+	st, err = (Adapter{}).Detect(context.Background())
+	if err != nil || !st.Installed || st.Version != "0.180.0" || !strings.Contains(st.Note, "newer than the adapter's verified "+VerifiedVersion) {
+		t.Fatalf("0.180.0: %+v %v", st, err)
+	}
+	t.Setenv("REEVE_CODEX_STUB_VERSION", "codex-cli 1.0.0")
+	if st, _ = (Adapter{}).Detect(context.Background()); !st.Installed || st.Note == "" {
+		t.Fatalf("1.0.0 is installed with a note: %+v", st)
+	}
+	// Below the floor: not installed, and the detail names the floor.
 	t.Setenv("REEVE_CODEX_STUB_VERSION", "codex-cli 0.140.1")
 	st, err = (Adapter{}).Detect(context.Background())
 	if err != nil {
 		t.Fatal(err)
 	}
-	if st.Installed || st.Version != "0.140.1" || !strings.Contains(st.Detail, MinVersion) || !strings.Contains(st.Detail, MaxVersion) {
+	if st.Installed || st.Version != "0.140.1" || !strings.Contains(st.Detail, MinVersion) {
 		t.Fatalf("0.140.1: %+v", st)
-	}
-	t.Setenv("REEVE_CODEX_STUB_VERSION", "codex-cli 0.145.0")
-	if st, _ = (Adapter{}).Detect(context.Background()); st.Installed {
-		t.Fatalf("0.145.0 is outside the range: %+v", st)
 	}
 
 	// The binary is not there at all.
@@ -249,9 +265,17 @@ func TestParseVersion(t *testing.T) {
 			t.Errorf("parseVersion(%q) = %q, %v; want %q, %v", c.in, got, ok, c.want, c.ok)
 		}
 	}
-	for v, want := range map[string]bool{"0.144.0": true, "0.144.99": true, "0.143.9": false, "0.145.0": false, "1.0.0": false} {
-		if got := inRange(v); got != want {
-			t.Errorf("inRange(%s) = %v, want %v", v, got, want)
+	// The floor alone: everything from MinVersion on is spoken to.
+	for v, want := range map[string]bool{"0.144.0": true, "0.144.99": true, "0.143.9": false, "0.145.0": true, "0.179.0": true, "1.0.0": true} {
+		if got := supported(v); got != want {
+			t.Errorf("supported(%s) = %v, want %v", v, got, want)
+		}
+	}
+	// A note for a newer minor only: a patch of the verified minor speaks
+	// the same protocol, whatever the patch.
+	for v, want := range map[string]bool{"0.179.0": false, "0.179.9": false, "0.178.9": false, "0.180.0": true, "1.0.0": true} {
+		if got := newerMinor(v, VerifiedVersion); got != want {
+			t.Errorf("newerMinor(%s, %s) = %v, want %v", v, VerifiedVersion, got, want)
 		}
 	}
 }

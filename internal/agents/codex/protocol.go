@@ -1,12 +1,13 @@
 // Package codex drives the Codex app server (`codex app-server`) over stdio
 // as a reeve agent adapter (ARCHITECTURE section 5). The protocol is
 // newline-delimited JSON-RPC 2.0 without the `jsonrpc` field; its shape is
-// pinned by the JSON Schema under schema/, generated offline with
+// the JSON Schema under schema/, generated offline with
 //
 //	codex app-server generate-json-schema --out <dir>
 //
-// from codex-cli 0.144.6 (MinVersion/MaxVersion in detect.go), and by the
-// recorded dialogues in testdata/.
+// from codex-cli 0.179.0 (MinVersion the floor, VerifiedVersion the
+// version of that bundle, in detect.go), and the recorded dialogues in
+// testdata/.
 package codex
 
 import (

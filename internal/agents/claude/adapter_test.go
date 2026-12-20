@@ -264,23 +264,27 @@ func TestDetectReadsVersionAndLogin(t *testing.T) {
 	}
 	t.Setenv("REEVE_CLAUDE_STUB_AUTH_EXIT", "0")
 
-	// A newer patch of the pinned minor speaks the same protocol.
-	t.Setenv("REEVE_CLAUDE_STUB_VERSION", "2.1.300 (Claude Code)")
-	if st, err = (Adapter{}).Detect(context.Background()); err != nil || !st.Installed {
-		t.Fatalf("2.1.300: %+v %v", st, err)
+	// A newer patch of the verified minor speaks the same protocol, and
+	// so does a newer patch: installed, no note.
+	t.Setenv("REEVE_CLAUDE_STUB_VERSION", "2.1.330 (Claude Code)")
+	if st, err = (Adapter{}).Detect(context.Background()); err != nil || !st.Installed || st.Note != "" {
+		t.Fatalf("2.1.330: %+v %v", st, err)
 	}
-	// Outside the range: not installed, and the detail names the range.
+	// A newer minor: installed, with the note naming the verified version
+	// — the adapter denies what it cannot read, it does not refuse.
 	t.Setenv("REEVE_CLAUDE_STUB_VERSION", "2.2.1 (Claude Code)")
 	st, err = (Adapter{}).Detect(context.Background())
 	if err != nil {
 		t.Fatal(err)
 	}
-	if st.Installed || st.Version != "2.2.1" || !strings.Contains(st.Detail, MinVersion) || !strings.Contains(st.Detail, MaxVersion) {
+	if !st.Installed || st.Version != "2.2.1" || !strings.Contains(st.Note, "newer than the adapter's verified "+VerifiedVersion) {
 		t.Fatalf("2.2.1: %+v", st)
 	}
+	// Below the floor: not installed, and the detail names the floor.
 	t.Setenv("REEVE_CLAUDE_STUB_VERSION", "2.0.9 (Claude Code)")
-	if st, _ = (Adapter{}).Detect(context.Background()); st.Installed {
-		t.Fatalf("2.0.9 is outside the range: %+v", st)
+	st, _ = (Adapter{}).Detect(context.Background())
+	if st.Installed || !strings.Contains(st.Detail, MinVersion) {
+		t.Fatalf("2.0.9: %+v", st)
 	}
 	// Not a version at all.
 	t.Setenv("REEVE_CLAUDE_STUB_VERSION", "claude: command not found")
@@ -328,9 +332,14 @@ func TestParseVersion(t *testing.T) {
 			t.Errorf("parseVersion(%q) = %q, %v; want %q, %v", c.in, got, ok, c.want, c.ok)
 		}
 	}
-	for v, want := range map[string]bool{"2.1.0": true, "2.1.99": true, "2.0.9": false, "2.2.0": false, "3.0.0": false} {
-		if got := inRange(v); got != want {
-			t.Errorf("inRange(%s) = %v, want %v", v, got, want)
+	for v, want := range map[string]bool{"2.1.0": true, "2.1.99": true, "2.0.9": false, "2.2.0": true, "3.0.0": true} {
+		if got := supported(v); got != want {
+			t.Errorf("supported(%s) = %v, want %v", v, got, want)
+		}
+	}
+	for v, want := range map[string]bool{"2.1.296": false, "2.1.330": false, "2.2.0": true, "3.0.0": true} {
+		if got := newerMinor(v, VerifiedVersion); got != want {
+			t.Errorf("newerMinor(%s, %s) = %v, want %v", v, VerifiedVersion, got, want)
 		}
 	}
 }

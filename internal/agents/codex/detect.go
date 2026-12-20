@@ -12,12 +12,19 @@ import (
 	"github.com/EdwardShen125/reeve/internal/agents"
 )
 
-// The codex-cli versions the pinned schema was generated against. The
-// range is half-open and bounded at the minor: a newer patch of a
-// supported minor speaks the same protocol, a newer minor may not.
+// The codex-cli versions the adapter speaks to. MinVersion is the floor:
+// the app-server protocol the adapter drives (thread/start, turn/start,
+// the item approval requests) is as the schema under schema/ spells it
+// from there. There is no ceiling. A version with a newer minor than
+// VerifiedVersion is used with a note: the approval requests are read
+// strictly — a method the adapter does not know, or params that do not
+// decode, is a protocol error that ends the turn and approves nothing
+// (adapter.go, buildApproval) — which is the guard a ceiling stood in
+// for, and 0.144.6 → 0.179.0 changed nothing the adapter reads (every
+// difference in the schema is additive; schema/README.md).
 const (
-	MinVersion = "0.144.0"
-	MaxVersion = "0.145.0" // exclusive
+	MinVersion      = "0.144.0"
+	VerifiedVersion = "0.179.0" // the newest the schema bundle was generated from
 )
 
 // Detect never starts a turn: it runs the vendor's own version and login
@@ -35,14 +42,17 @@ func (a Adapter) Detect(ctx context.Context) (agents.Status, error) {
 	if !ok {
 		return agents.Status{Auth: agents.AuthUnknown, Detail: fmt.Sprintf("codex --version printed %q, not codex-cli X.Y.Z", strings.TrimSpace(out))}, nil
 	}
-	if !inRange(ver) {
+	if !supported(ver) {
 		return agents.Status{
 			Version: ver,
 			Auth:    agents.AuthUnknown,
-			Detail:  fmt.Sprintf("codex-cli %s is outside the pinned range >= %s and < %s; regenerate internal/agents/codex/schema", ver, MinVersion, MaxVersion),
+			Detail:  fmt.Sprintf("codex-cli %s is older than the app-server protocol the adapter speaks (>= %s); upgrade codex", ver, MinVersion),
 		}, nil
 	}
 	st := agents.Status{Installed: true, Version: ver, Auth: agents.AuthUnknown}
+	if newerMinor(ver, VerifiedVersion) {
+		st.Note = fmt.Sprintf("codex-cli %s is newer than the adapter's verified %s; delegate runs and reads approval requests strictly, and one of an unknown shape ends the turn", ver, VerifiedVersion)
+	}
 	out, err = a.run(ctx, "login", "status")
 	text := strings.TrimSpace(out)
 	switch {
@@ -136,7 +146,23 @@ func compareVersions(a, b string) int {
 	return 0
 }
 
-// inRange reports whether X.Y.Z is within [MinVersion, MaxVersion).
-func inRange(v string) bool {
-	return compareVersions(v, MinVersion) >= 0 && compareVersions(v, MaxVersion) < 0
+// supported reports whether X.Y.Z is at or above MinVersion: the only
+// refusal. Older versions predate the protocol the adapter speaks.
+func supported(v string) bool {
+	return compareVersions(v, MinVersion) >= 0
+}
+
+// newerMinor reports whether v's major.minor is newer than verified's: a
+// newer patch of the verified minor speaks the same protocol, a newer
+// minor is used with a note.
+func newerMinor(v, verified string) bool {
+	pv, ps := strings.Split(v, "."), strings.Split(verified, ".")
+	for i := 0; i < 2 && i < len(pv) && i < len(ps); i++ {
+		x, _ := strconv.Atoi(pv[i])
+		y, _ := strconv.Atoi(ps[i])
+		if x != y {
+			return x > y
+		}
+	}
+	return false
 }

@@ -14,12 +14,15 @@ import (
 )
 
 // The Claude Code versions the stream-json shapes and the prompt tool wire
-// were verified against (README.md). The range is half-open and bounded at
-// the minor: a newer patch of a supported minor speaks the same protocol, a
-// newer minor may not.
+// were verified against (README.md). MinVersion is the floor; there is no
+// ceiling. A version with a newer minor than VerifiedVersion is used with
+// a note: the permission prompts come through reeve's own bridge tool, an
+// outcome that is not approval denies, and a line that is not a
+// stream-json message ends the turn (adapter.go) — the guard a ceiling
+// stood in for.
 const (
-	MinVersion = "2.1.0"
-	MaxVersion = "2.2.0" // exclusive
+	MinVersion      = "2.1.0"
+	VerifiedVersion = "2.1.296" // the version a real delegate job ran on
 )
 
 // Detect never starts a turn: it runs the vendor's own version and auth
@@ -37,14 +40,17 @@ func (a Adapter) Detect(ctx context.Context) (agents.Status, error) {
 	if !ok {
 		return agents.Status{Auth: agents.AuthUnknown, Detail: fmt.Sprintf("claude --version printed %q, not X.Y.Z (Claude Code)", strings.TrimSpace(out))}, nil
 	}
-	if !inRange(ver) {
+	if !supported(ver) {
 		return agents.Status{
 			Version: ver,
 			Auth:    agents.AuthUnknown,
-			Detail:  fmt.Sprintf("Claude Code %s is outside the pinned range >= %s and < %s; re-verify internal/agents/claude against the new version", ver, MinVersion, MaxVersion),
+			Detail:  fmt.Sprintf("Claude Code %s is older than the stream-json output and the prompt tool the adapter speaks (>= %s); upgrade claude", ver, MinVersion),
 		}, nil
 	}
 	st := agents.Status{Installed: true, Version: ver, Auth: agents.AuthUnknown}
+	if newerMinor(ver, VerifiedVersion) {
+		st.Note = fmt.Sprintf("Claude Code %s is newer than the adapter's verified %s; delegate runs, and a permission prompt or message the adapter cannot read is denied or ends the turn", ver, VerifiedVersion)
+	}
 	// `claude auth status --json` exits 0 whether or not it is logged in;
 	// the answer is its loggedIn field.
 	out, err = a.run(ctx, "auth", "status", "--json")
@@ -159,7 +165,23 @@ func compareVersions(a, b string) int {
 	return 0
 }
 
-// inRange reports whether X.Y.Z is within [MinVersion, MaxVersion).
-func inRange(v string) bool {
-	return compareVersions(v, MinVersion) >= 0 && compareVersions(v, MaxVersion) < 0
+// supported reports whether X.Y.Z is at or above MinVersion: the only
+// refusal. Older versions predate the output format the adapter reads.
+func supported(v string) bool {
+	return compareVersions(v, MinVersion) >= 0
+}
+
+// newerMinor reports whether v's major.minor is newer than verified's: a
+// newer patch of the verified minor speaks the same protocol, a newer
+// minor is used with a note.
+func newerMinor(v, verified string) bool {
+	pv, ps := strings.Split(v, "."), strings.Split(verified, ".")
+	for i := 0; i < 2 && i < len(pv) && i < len(ps); i++ {
+		x, _ := strconv.Atoi(pv[i])
+		y, _ := strconv.Atoi(ps[i])
+		if x != y {
+			return x > y
+		}
+	}
+	return false
 }

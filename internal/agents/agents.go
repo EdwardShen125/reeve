@@ -25,6 +25,10 @@ type Status struct {
 	Auth string
 	// Detail says why, when Auth is not ready.
 	Detail string
+	// Note is a caveat on an installed agent the owner should see but
+	// that stops nothing: an adapter's verified version older than the
+	// installed one, read strictly. Empty when there is none.
+	Note string
 }
 
 // The Auth values.
