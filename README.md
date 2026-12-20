@@ -122,7 +122,7 @@ go install github.com/EdwardShen125/reeve/cmd/reeve@latest
 | Secrets | the login keychain | the Secret Service (`secret-tool`), else sealed files | Credential Manager |
 | As a service | a LaunchAgent | a systemd user unit | a logon task, scoped to the user |
 | Identity | Tailscale peer identity, mTLS, or pairing | the same | the same |
-| Run for real | install, upgrade, rollback, a delegate job | install, tests in CI and a container | the install script and the service tests (schtasks through stubs) in CI; the upgrade handoff has not run on a real machine yet |
+| Run for real | install, upgrade, rollback, a delegate job | install, tests in CI and a container | the install script and the service tests in CI (schtasks through stubs, and the task XML handed to the real schtasks on the Windows runner); the upgrade handoff has not run on a real machine yet |
 
 Agents: Codex (`codex-cli` 0.144.6: a real delegate job ran) and Claude Code (2.1.296: detected, its login state read, a delegate job ending `auth_required` on a real machine; the turn protocol against the vendor's documented shape).
 
@@ -463,7 +463,7 @@ Landed: cards, placement, exec and delegate with approval routing, manifest-firs
 
 Open:
 
-- The Windows install from a non-elevated terminal and the upgrade handoff under its task, on a real machine: the task is registered from the Task Scheduler's XML with its logon trigger scoped to the user (the `/SC ONLOGON` form is refused to a non-elevated token), and CI compiles and tests the files there; the restart has run on macOS and Linux.
+- The Windows install from a non-elevated terminal and the upgrade handoff under its task, on a real machine: the task is registered from the Task Scheduler's XML with its logon trigger scoped to the user (the `/SC ONLOGON` form is refused to a non-elevated token). The first real machine (a Chinese Windows) refused the XML in UTF-8 (`cannot switch encoding`), so the file is UTF-16 LE with a byte-order mark and the Windows runner hands the real schtasks the file; the registration from a non-elevated terminal there, and the restart under the task, are still to be seen (the restart has run on macOS and Linux).
 
 ## License
 

@@ -124,7 +124,7 @@ go install github.com/EdwardShen125/reeve/cmd/reeve@latest
 | 秘密 | 登录钥匙串 | Secret Service（`secret-tool`），否则密封文件 | Credential Manager |
 | 作为服务 | LaunchAgent | systemd 用户单元 | 登录任务（限定到用户）|
 | 身份 | Tailscale 节点身份、mTLS，或配对 | 同左 | 同左 |
-| 真机跑过 | 安装、升级、回滚、一次 delegate 作业 | 安装；CI 和容器里的测试 | CI 里的安装脚本和服务测试（schtasks 走桩）；升级交接还没在真机上跑过 |
+| 真机跑过 | 安装、升级、回滚、一次 delegate 作业 | 安装；CI 和容器里的测试 | CI 里的安装脚本和服务测试（schtasks 走桩，任务 XML 在 Windows runner 上交给真 schtasks）；升级交接还没在真机上跑过 |
 
 Agent：Codex（`codex-cli` 0.144.6：跑过真实的 delegate 作业）和 Claude Code（2.1.296：检测到、读到登录态、真机上一次以 `auth_required` 结束的 delegate 作业；turn 协议按厂商文档的形态验证）。
 
@@ -465,7 +465,7 @@ minisign -Vm manifest.json -P <the key line>
 
 未完成：
 
-- 真机 Windows 上从非提升终端安装，以及任务下的升级交接：任务由 Task Scheduler 的 XML 注册，登录触发器限定到用户（`/SC ONLOGON` 形式会被非提升令牌拒绝），CI 在那里编译并测试了这些文件，重启在 macOS 和 Linux 上跑过。
+- 真机 Windows 上从非提升终端安装，以及任务下的升级交接：任务由 Task Scheduler 的 XML 注册，登录触发器限定到用户（`/SC ONLOGON` 形式会被非提升令牌拒绝）。第一台真机（中文 Windows）拒收了 UTF-8 的 XML（`cannot switch encoding`），所以文件改为带 BOM 的 UTF-16 LE，Windows runner 会把文件交给真 schtasks；真机上非提升终端的注册和任务下的重启还没看到结果（重启在 macOS 和 Linux 上跑过）。
 
 ## 许可证
 

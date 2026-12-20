@@ -37,6 +37,11 @@ package service
 //     self-update's stop is followed by a start within the minute (the
 //     handoff through the marker, daemon.Server.managed).
 //
+// The file's bytes are part of the definition (taskXMLBytes): schtasks
+// parses the encoding out of them before it reads a word, and the XML a
+// test compared with a fixture was accepted by no real scheduler until
+// the bytes were the scheduler's own.
+//
 // The scheduler's own words are never read: schtasks prints them in the
 // system's language (Status: is 状态: on a Chinese Windows, and a missing
 // task's error is translated too), so whether the task exists is the
@@ -48,15 +53,16 @@ import (
 	"net"
 	"strings"
 	"time"
+	"unicode/utf16"
 )
 
 // taskName is the task's name as the Task Scheduler knows it, and the
 // firewall rule's name with it: what the owner sees in both places.
 const taskName = "reeve serve"
 
-// xmlHeader opens the XML; UTF-8 without a byte-order mark is what
-// schtasks reads.
-const xmlHeader = `<?xml version="1.0" encoding="UTF-8"?>` + "\n"
+// xmlHeader opens the XML; the declaration names UTF-16 because the
+// file is written in it (taskXMLBytes).
+const xmlHeader = `<?xml version="1.0" encoding="UTF-16"?>` + "\n"
 
 // taskXML is the task the scheduler is given for d: a logon trigger
 // scoped to sid, the minute's repetition from at on, the settings above,
@@ -99,6 +105,26 @@ func taskXML(d Definition, sid string, at time.Time) string {
 	b.WriteString("</Arguments>\n    </Exec>\n  </Actions>\n")
 	b.WriteString("</Task>\n")
 	return b.String()
+}
+
+// taskXMLBytes is the XML as the file schtasks reads: a UTF-16 LE byte
+// order mark, then the text in UTF-16 LE. schtasks reads a file's bytes
+// and decides the encoding from them before it reads the declaration,
+// and UTF-8 — with the mark or without — it refuses on many a machine:
+// `The task XML is malformed. (1,40): cannot switch encoding` at the
+// declaration's encoding attribute (无法切换编码 on a Chinese Windows,
+// the first real machine to run this). UTF-16 LE with the mark is what
+// the scheduler itself exports and every locale takes, where ANSI with
+// the attribute removed takes ASCII paths only.
+func taskXMLBytes(text string) []byte {
+	units := utf16.Encode([]rune(text))
+	b := make([]byte, 2+2*len(units))
+	b[0], b[1] = 0xff, 0xfe
+	for i, u := range units {
+		b[2+2*i] = byte(u)      // #nosec G115 -- the low byte of a UTF-16 unit, narrowed on purpose
+		b[3+2*i] = byte(u >> 8) // #nosec G115 -- and its high byte
+	}
+	return b
 }
 
 // taskArguments is the Exec's arguments: `serve --home "<root>"`, the

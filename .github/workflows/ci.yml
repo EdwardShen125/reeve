@@ -26,6 +26,11 @@ jobs:
         run: go vet ./...
       - name: test
         shell: bash
+        # The Windows runner has the real schtasks: the one test that
+        # hands it the task XML runs there and nowhere else (it skips
+        # without the variable; the stubs elsewhere never read the XML).
+        env:
+          REEVE_REAL_SCHTASKS: ${{ runner.os == 'Windows' && '1' || '' }}
         run: |
           # Every output line is cut at 8 KiB: a failure message that
           # prints a megabyte page stalled a runner for the better part

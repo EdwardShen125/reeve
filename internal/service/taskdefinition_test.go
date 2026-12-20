@@ -1,14 +1,17 @@
 package service
 
 import (
+	"bytes"
 	"os"
 	"path/filepath"
 	"strings"
 	"testing"
 	"time"
+	"unicode/utf16"
 )
 
 // The task's XML is compared byte for byte with testdata/reeve-task.xml,
+// as the file schtasks reads it (taskXMLBytes: UTF-16 LE with the mark),
 // so every element the real machine cost stays in it: the logon trigger
 // scoped to the sid, the minute's repetition, the least-privilege
 // interactive principal, no execution time limit, no battery stops, the
@@ -17,21 +20,80 @@ func TestTaskXMLIsTheFixture(t *testing.T) {
 	def := Definition{Binary: `C:\reeve\reeve.exe`, Home: `C:\reeve-data`, Listen: "0.0.0.0:4747"}
 	sid := "S-1-5-21-1-2-3-1001"
 	at := time.Date(2026, 12, 20, 9, 0, 0, 0, time.UTC)
-	b, err := os.ReadFile(filepath.Join("testdata", "reeve-task.xml")) // #nosec G304 -- the task fixture under testdata, by its fixed name
-	if err != nil {
-		t.Fatal(err)
-	}
-	want := string(b)
+	want := fixtureXML(t)
 	for ph, v := range map[string]string{"@BINARY@": def.Binary, "@HOME@": def.Home, "@LISTEN@": def.Listen, "@SID@": sid, "@START@": "2026-12-20T09:00:00"} {
 		want = strings.ReplaceAll(want, ph, v)
 	}
-	if got := taskXML(def, sid, at); got != want {
-		t.Fatalf("the task's XML:\n%s\nwant:\n%s", got, want)
+	if got := taskXMLBytes(taskXML(def, sid, at)); !bytes.Equal(got, utf16LE(want)) {
+		t.Fatalf("the task's XML:\n%s\nwant:\n%s", taskXML(def, sid, at), want)
 	}
 	// The mutation the fixture is for: the trigger scoped to nobody is
 	// what a non-elevated token cannot register.
 	if !strings.Contains(want, "<UserId>S-1-5-21-1-2-3-1001</UserId>\n    </LogonTrigger>") {
 		t.Fatal("the logon trigger is not scoped to the user")
+	}
+}
+
+// utf16LE is the file's encoding spelled here again, apart from
+// taskXMLBytes: the comparisons are against these bytes, so a change to
+// the mark or the byte order under test is a failure and not a change
+// both sides make together.
+func utf16LE(text string) []byte {
+	units := utf16.Encode([]rune(text))
+	b := []byte{0xff, 0xfe}
+	for _, u := range units {
+		b = append(b, byte(u), byte(u>>8))
+	}
+	return b
+}
+
+// fixtureXML is the fixture as text: UTF-16 LE after its byte-order
+// mark, read the way the file spells it. The mark is checked first: an
+// editor that re-saved the file as UTF-8 would make every comparison
+// with it a comparison of the wrong bytes.
+func fixtureXML(t *testing.T) string {
+	t.Helper()
+	b, err := os.ReadFile(filepath.Join("testdata", "reeve-task.xml")) // #nosec G304 -- the task fixture under testdata, by its fixed name
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(b) < 2 || b[0] != 0xff || b[1] != 0xfe {
+		t.Fatalf("the fixture opens with % x, want the UTF-16 LE mark ff fe", b[:min(2, len(b))])
+	}
+	units := make([]uint16, (len(b)-2)/2)
+	for i := range units {
+		units[i] = uint16(b[2+2*i]) | uint16(b[3+2*i])<<8
+	}
+	return string(utf16.Decode(units))
+}
+
+// The XML file is UTF-16 LE with the mark and says so: the real
+// schtasks refused the UTF-8 file every test was content with, on the
+// first real machine to run it (TestTheRealSchtasksTakesTheXML, in the
+// Windows tests, hands the scheduler the file). This is the check that
+// fails if the bytes go back, on every platform, without a scheduler.
+func TestTheTaskXMLFileIsUTF16LEWithAMark(t *testing.T) {
+	def := Definition{Binary: `C:\reeve\reeve.exe`, Home: `C:\reeve-data`}
+	got := taskXMLBytes(taskXML(def, "S-1-5-21-1", time.Date(2026, 12, 20, 9, 0, 0, 0, time.UTC)))
+	if len(got) < 2 || got[0] != 0xff || got[1] != 0xfe {
+		t.Fatalf("the file opens with % x, want the UTF-16 LE mark ff fe", got[:min(2, len(got))])
+	}
+	if len(got)%2 != 0 {
+		t.Fatalf("%d bytes: not a whole number of UTF-16 units", len(got))
+	}
+	units := make([]uint16, (len(got)-2)/2)
+	for i := range units {
+		units[i] = uint16(got[2+2*i]) | uint16(got[3+2*i])<<8
+	}
+	text := string(utf16.Decode(units))
+	if !strings.HasPrefix(text, `<?xml version="1.0" encoding="UTF-16"?>`) {
+		t.Fatalf("the declaration names another encoding: %q", text[:min(44, len(text))])
+	}
+	if !strings.Contains(text, "serve --home") {
+		t.Fatal("the text lost its arguments on the way to UTF-16")
+	}
+	if !bytes.Equal(got, utf16LE(text)) {
+		t.Fatal("the bytes are not the text in UTF-16 LE after the mark")
 	}
 }
 

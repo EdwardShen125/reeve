@@ -3,9 +3,11 @@
 package service
 
 import (
+	"bytes"
 	"os"
 	"path/filepath"
 	"reflect"
+	"strconv"
 	"strings"
 	"testing"
 	"time"
@@ -73,15 +75,11 @@ func windowsFixture(t *testing.T) (Definition, *servicetest.Stubs) {
 // xmlPath is where Install writes the task's XML under the root.
 func xmlPath(d Definition) string { return filepath.Join(d.Home, taskFile) }
 
-// wantXML fails unless the XML at path is the fixture with its
-// placeholders filled for d.
+// wantXML fails unless the XML at path is the fixture, in UTF-16 LE
+// with the mark, with its placeholders filled for d.
 func wantXML(t *testing.T, d Definition, path string) {
 	t.Helper()
-	b, err := os.ReadFile(filepath.Join("testdata", "reeve-task.xml")) // #nosec G304 -- the task fixture under testdata, by its fixed name
-	if err != nil {
-		t.Fatal(err)
-	}
-	want := string(b)
+	want := fixtureXML(t)
 	// The fixture carries `--listen @LISTEN@`; an install without a
 	// listen address has no --listen word at all (the daemon's own
 	// default), and the addresses the tests use need no quotes.
@@ -97,8 +95,49 @@ func wantXML(t *testing.T, d Definition, path string) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if string(got) != want {
-		t.Fatalf("the XML at %s:\n%s\nwant:\n%s", path, got, want)
+	if !bytes.Equal(got, utf16LE(want)) {
+		t.Fatalf("the XML at %s is not the fixture in UTF-16 LE with the mark:\n%q\nwant:\n%q", path, got, utf16LE(want))
+	}
+}
+
+// The real schtasks takes the file Install writes. The stubs answer
+// the arguments and never open the XML, so a UTF-8 file passed every
+// test here and the scheduler refused it on the first real machine
+// (`The task XML is malformed. (1,40): cannot switch encoding`). The
+// test runs where REEVE_REAL_SCHTASKS is 1, the Windows CI runner with
+// the real schtasks and no stub on its PATH: it registers the XML
+// under a name of its own, reads the task back, and deletes it. The
+// action is whoami, which takes `serve --home` for the error it is if
+// the minute's trigger fires before the task is gone.
+func TestTheRealSchtasksTakesTheXML(t *testing.T) {
+	if os.Getenv("REEVE_REAL_SCHTASKS") != "1" {
+		t.Skip("REEVE_REAL_SCHTASKS is not 1: not the machine with the real schtasks")
+	}
+	d := Definition{Binary: filepath.Join(os.Getenv("SystemRoot"), "System32", "whoami.exe"), Home: filepath.Join(t.TempDir(), "reeve-data")}
+	path := xmlPath(d)
+	if err := os.MkdirAll(filepath.Dir(path), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := writeFile(path, taskXMLBytes(taskXML(d, userSID(), time.Now())), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	name := "reeve serve test " + strconv.Itoa(os.Getpid())
+	t.Cleanup(func() {
+		_, _, _ = schtasks("/End", "/TN", name)
+		_, _, _ = schtasks("/Delete", "/F", "/TN", name)
+	})
+	args := []string{"/Create", "/F", "/TN", name, "/XML", path}
+	if stdout, stderr, err := schtasks(args...); err != nil {
+		t.Fatalf("schtasks %s: %v\n%s%s", strings.Join(args, " "), err, stdout, stderr)
+	}
+	// The export comes in the scheduler's own encoding, UTF-16 on most
+	// machines; the NULs out, the command's path is in it.
+	stdout, stderr, err := schtasks("/Query", "/TN", name, "/XML")
+	if err != nil {
+		t.Fatalf("schtasks /Query: %v\n%s%s", err, stdout, stderr)
+	}
+	if text := strings.ReplaceAll(stdout, "\x00", ""); !strings.Contains(strings.ToLower(text), strings.ToLower(d.Binary)) {
+		t.Fatalf("the task as the scheduler keeps it names no %s:\n%s", d.Binary, text)
 	}
 }
 

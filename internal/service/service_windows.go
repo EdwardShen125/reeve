@@ -100,7 +100,7 @@ func Install(d Definition) (Result, error) {
 	// a handoff's child, is reached by that alone.
 	_, _, _ = schtasks(end...)
 	path := filepath.Join(d.Home, taskFile)
-	if err := writeFile(path, []byte(taskXML(d, userSID(), now())), 0o600); err != nil {
+	if err := writeFile(path, taskXMLBytes(taskXML(d, userSID(), now())), 0o600); err != nil {
 		return Result{}, err
 	}
 	createArgs := append(append([]string(nil), create...), path)
