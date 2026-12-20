@@ -105,7 +105,9 @@ func Install(d Definition) (Result, error) {
 	}
 	createArgs := append(append([]string(nil), create...), path)
 	if _, stderr, err := schtasks(createArgs...); err != nil {
-		return Result{}, manual("schtasks", createArgs, stderr, err, path, commandLine("schtasks", createArgs...))
+		// The XML's path goes in quotes whatever it holds: a home with
+		// a space in it is one word to schtasks and many to a terminal.
+		return Result{}, manual("schtasks", createArgs, stderr, err, path, commandLine("schtasks", create...)+" "+quoted(path))
 	}
 	if err := Record(d.Home, managerWindows); err != nil {
 		return Result{}, err

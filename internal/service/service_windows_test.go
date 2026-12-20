@@ -82,7 +82,15 @@ func wantXML(t *testing.T, d Definition, path string) {
 		t.Fatal(err)
 	}
 	want := string(b)
-	for ph, v := range map[string]string{"@BINARY@": d.Binary, "@HOME@": d.Home, "@LISTEN@": d.Listen, "@SID@": sid, "@START@": start} {
+	// The fixture carries `--listen @LISTEN@`; an install without a
+	// listen address has no --listen word at all (the daemon's own
+	// default), and the addresses the tests use need no quotes.
+	listen := ""
+	if d.Listen != "" {
+		listen = " --listen " + d.Listen
+	}
+	want = strings.ReplaceAll(want, " --listen @LISTEN@", listen)
+	for ph, v := range map[string]string{"@BINARY@": d.Binary, "@HOME@": d.Home, "@SID@": sid, "@START@": start} {
 		want = strings.ReplaceAll(want, ph, v)
 	}
 	got, err := os.ReadFile(path) // #nosec G304 -- the XML Install wrote under the test's data root
@@ -287,6 +295,11 @@ func TestInstallNamesTheCommandWhenSchtasksFails(t *testing.T) {
 func TestUninstallEndsDeletesAndIsIdempotent(t *testing.T) {
 	def, stubs := windowsFixture(t)
 	if err := Record(def.Home, managerWindows); err != nil {
+		t.Fatal(err)
+	}
+	// A stale XML from an install: under the run directory an install
+	// makes (prepare), which Record alone does not.
+	if err := os.MkdirAll(filepath.Dir(xmlPath(def)), 0o700); err != nil {
 		t.Fatal(err)
 	}
 	if err := writeFile(xmlPath(def), []byte("<Task/>"), 0o600); err != nil {
