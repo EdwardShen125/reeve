@@ -5,6 +5,7 @@ import (
 	"os"
 	"path/filepath"
 	"runtime"
+	"slices"
 	"strconv"
 	"strings"
 	"testing"
@@ -96,6 +97,57 @@ func TestLoadKeepsDefaultsForUnsetFields(t *testing.T) {
 	}
 	if c.Policy.Transfer.MaxBytes != 2<<30 || c.Policy.Transfer.ConfirmBytes != 50<<20 || len(c.Policy.Transfer.DenyGlobs) != 1 {
 		t.Fatalf("transfer %+v", c.Policy.Transfer)
+	}
+	// The shipped policy: every directory open to an exec, a pull and a
+	// setup, and the read-only probes pre-approved; the rest asks.
+	if r := c.Policy.Repos.Allow; len(r) != 1 || r[0] != "*" {
+		t.Fatalf("repos.allow %+v, want the shipped *", r)
+	}
+	if a := c.Policy.Commands.Allow; !slices.Equal(a, []string{"git status*", "git log*", "git diff*", "ls*", "dir*", "ver", "whoami*", "go version*", "dotnet --version*", "node --version*"}) {
+		t.Fatalf("commands.allow %+v", a)
+	}
+}
+
+// An owner fences a machine in by writing the lists: an explicit empty
+// repos.allow allows nothing (PROTOCOL section 15), while commands.allow
+// is additive — the file's entries come after the shipped probes and
+// commands.deny is what takes one of those out — so one pre-approved
+// command never costs the defaults.
+func TestAnExplicitEmptyListStaysEmpty(t *testing.T) {
+	path := write(t, "policy:\n  repos:\n    allow: []\n  commands:\n    allow: []\n")
+	c, err := Load(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(c.Policy.Repos.Allow) != 0 {
+		t.Fatalf("repos %+v, want none", c.Policy.Repos.Allow)
+	}
+	if a := c.Policy.Commands.Allow; !slices.Equal(a, defaultCommandsAllow) {
+		t.Fatalf("commands.allow %+v, want the shipped probes", a)
+	}
+	// A file's own entries follow the shipped ones; deny is the owner's
+	// way out of a default.
+	path = write(t, "policy:\n  repos:\n    allow: [home://src]\n  commands:\n    allow: [\"go test*\"]\n    deny: [\"git diff*\"]\n")
+	c, err = Load(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if r := c.Policy.Repos.Allow; len(r) != 1 || r[0] != "home://src" {
+		t.Fatalf("repos.allow %+v, want the file's list alone", r)
+	}
+	a := c.Policy.Commands.Allow
+	if len(a) != len(defaultCommandsAllow)+1 || a[len(a)-1] != "go test*" {
+		t.Fatalf("commands.allow %+v", a)
+	}
+	if d := Default(); len(d.Policy.Repos.Allow) != 1 || len(d.Policy.Commands.Allow) == 0 {
+		t.Fatalf("Default: repos %+v commands %+v", d.Policy.Repos.Allow, d.Policy.Commands.Allow)
+	}
+	// Two loads never share one slice: a daemon editing its rules must
+	// not edit the default.
+	x, y := Default(), Default()
+	x.Policy.Repos.Allow[0] = "home://"
+	if y.Policy.Repos.Allow[0] != "*" {
+		t.Fatalf("Default shares its slice: %+v", y.Policy.Repos.Allow)
 	}
 }
 

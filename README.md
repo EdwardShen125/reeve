@@ -132,10 +132,8 @@ Agents: Codex (`codex-cli` 0.144.6: a real delegate job ran) and Claude Code (2.
 mkdir -p ~/reeve/config
 cat > ~/reeve/config/reeve.yaml <<'EOF'
 policy:
-  repos:
-    allow: [home://src]                 # the roots an exec may run in
   commands:
-    allow: ["go test*", "go version"]  # pre-approved; anything else asks you
+    allow: ["go test*"]  # pre-approved on top of the shipped read-only probes; anything else asks you
 EOF
 
 # the daemon: 127.0.0.1:4747 on the network, ~/reeve/run/control.sock for the owner;
@@ -149,7 +147,7 @@ reeve doctor
 
 Then open Claude Code or Codex in any project and ask it to run `go version` on this machine in `home://src`. It calls `exec`; `go version` is pre-approved, so the job runs and the output comes back in the agent's answer. Ask for `uname -a` and `exec` answers `approval_required`: the agent shows you the request — the command, the directory, the options — and waits for your word; say *allow once*, it calls `approve`, and the job runs. What ran is on record: `reeve jobs`, `reeve job <id> --events`, `reeve audit verify`.
 
-`home://src` is a directory under your home; name one you have. Without those two lines every exec plan is refused as `repos.allow`, and `doctor` says so; every key is in [PROTOCOL.md](PROTOCOL.md).
+`home://src` is a directory under your home; name one you have — the cwd has to exist. Every directory is open to an exec, a `pull` and `setup` by default (`repos.allow: ["*"]`): the approval is the gate, and a `commands.allow` entry is what skips it. `git status/log/diff`, `ls`, `dir`, `ver`, `whoami`, `go version`, `dotnet --version` and `node --version` ship pre-approved (a line with a shell control character never is); your `commands.allow` adds to them and `commands.deny` takes one out. To fence a machine in, write `repos: { allow: [home://src] }`: every other directory is then refused as `repos.allow`, and `doctor` says so when the list is empty. Every key is in [PROTOCOL.md](PROTOCOL.md).
 
 The same gates from the terminal, for when no agent is around — the CLI is the fallback, and the owner's tools for pairing, approvals and upgrades:
 
@@ -242,7 +240,7 @@ reeve pending approve p-1a2b3c4d5e6 --surface exec,delegate,transfer
 reeve setup                              # registers reeve in the Claude Code or Codex it finds
 ```
 
-Open Claude Code or Codex in a project on the caller and ask it to run `go version` on `mac-studio` (which carries the same two policy lines as [Five minutes, one machine](#five-minutes-one-machine)): it calls `exec` there with the credential the caller holds, through the target's policy. An approval on another node is the owner's surface there: it works when that node paired the caller with `--owner`, and the refusal says so. The CLI fallback runs on this machine only (`reeve exec --cwd home://src -- 'go version'`); another machine is the agent's `target`.
+Open Claude Code or Codex in a project on the caller and ask it to run `go version` on `mac-studio` (which carries the same `commands.allow` line as [Five minutes, one machine](#five-minutes-one-machine)): it calls `exec` there with the credential the caller holds, through the target's policy. An approval on another node is the owner's surface there: it works when that node paired the caller with `--owner`, and the refusal says so. The CLI fallback runs on this machine only (`reeve exec --cwd home://src -- 'go version'`); another machine is the agent's `target`.
 
 **When the LAN has no multicast** (guest and corporate networks often block UDP 5353), give the address instead of the name: `reeve pair request --to https://192.168.1.20:4747 --surface exec,delegate,transfer`, the address `reeve serve` printed on the target; over TLS the node id is printed on first contact, to compare with `reeve hello` there before approving. Once paired, `reeve list` shows the node by name and everything above is the same. Nodes that speak plaintext (a trusted network) are never advertised: the caller's `reeve.yaml` lists them under `discovery.static` as `host:port`. A TLS-only listener on such a network is listed with its node id after `#`, `https://192.168.1.20:4747#ed19:…` (the id `reeve hello` prints there), and its card is then held to that id like an mDNS peer's.
 

@@ -134,10 +134,8 @@ Agent：Codex（`codex-cli` 0.144.6：跑过真实的 delegate 作业）和 Clau
 mkdir -p ~/reeve/config
 cat > ~/reeve/config/reeve.yaml <<'EOF'
 policy:
-  repos:
-    allow: [home://src]                 # exec 可以在哪些根目录下跑
   commands:
-    allow: ["go test*", "go version"]  # 预先批准；其他命令会问你
+    allow: ["go test*"]  # 在出厂预批的只读探测之上再加的；其他命令会问你
 EOF
 
 # 守护进程：网络上 127.0.0.1:4747，所有者走 ~/reeve/run/control.sock；
@@ -151,7 +149,7 @@ reeve doctor
 
 然后在任何项目里打开 Claude Code 或 Codex，让它在本机的 `home://src` 跑 `go version`。它调用 `exec`；`go version` 是预批准的，作业直接跑，输出回到 agent 的回答里。让它跑 `uname -a`，`exec` 回的是 `approval_required`：agent 把请求摆给你——命令、目录、选项——等你一句话；你说「允许一次」，它调用 `approve`，作业才跑。跑过什么都有记录：`reeve jobs`、`reeve job <id> --events`、`reeve audit verify`。
 
-`home://src` 是你家目录下的一个目录；换成你有的。没有那两行，每个 exec 方案都会以 `repos.allow` 被拒，`doctor` 会这么说；每个键都在 [PROTOCOL.md](PROTOCOL.md)。
+`home://src` 是你家目录下的一个目录；换成你有的——cwd 必须真实存在。默认每个目录都对 exec、`pull` 和 `setup` 开放（`repos.allow: ["*"]`）：审批才是闸，`commands.allow` 里的条目是跳过它的方式。`git status/log/diff`、`ls`、`dir`、`ver`、`whoami`、`go version`、`dotnet --version` 和 `node --version` 出厂预批（带 shell 控制字符的命令行永远不预批）；你写的 `commands.allow` 追加在它们之后，`commands.deny` 可以去掉其中一条。要把一台机器圈起来，写 `repos: { allow: [home://src] }`：其他目录都会以 `repos.allow` 被拒，列表为空时 `doctor` 会这么说。每个键都在 [PROTOCOL.md](PROTOCOL.md)。
 
 身边没有 agent 时，同样的门也可以从终端走——CLI 是兜底，也是所有者的工具：配对、在另一个终端审批、升级：
 
@@ -244,7 +242,7 @@ reeve pending approve p-1a2b3c4d5e6 --surface exec,delegate,transfer
 reeve setup                              # 在找到的 Claude Code 或 Codex 里注册 reeve
 ```
 
-在调用方的某个项目里启动 Claude Code 或 Codex，让它到 `mac-studio` 上跑 `go version`（目标机也带[五分钟，一台机器](#五分钟一台机器)里那两行策略）：它带着调用方持有的凭据调用 `exec`，过目标机的策略。别的节点上的审批是那边所有者的调用面：那个节点用 `--owner` 配对了调用方时才行，拒绝时会说明。CLI 兜底只跑本机（`reeve exec --cwd home://src -- 'go version'`）；另一台机器是 agent 的 `target`。
+在调用方的某个项目里启动 Claude Code 或 Codex，让它到 `mac-studio` 上跑 `go version`（目标机也带[五分钟，一台机器](#五分钟一台机器)里那行 `commands.allow`）：它带着调用方持有的凭据调用 `exec`，过目标机的策略。别的节点上的审批是那边所有者的调用面：那个节点用 `--owner` 配对了调用方时才行，拒绝时会说明。CLI 兜底只跑本机（`reeve exec --cwd home://src -- 'go version'`）；另一台机器是 agent 的 `target`。
 
 **局域网没有组播时**（访客网络和公司网常常屏蔽 UDP 5353），把地址给出来代替名字：`reeve pair request --to https://192.168.1.20:4747 --surface exec,delegate,transfer`，就是目标机 `reeve serve` 打印的地址；走 TLS 时首次接触会打印节点 id，批准前拿它和目标机上的 `reeve hello` 对一下。配对之后 `reeve list` 按名字列出它，其余完全一样。说明文的节点（可信网络）从不宣告：调用方的 `reeve.yaml` 在 `discovery.static` 下以 `host:port` 列出它们。这样的网络上只走 TLS 的监听，条目在 `#` 后带上它的节点 id：`https://192.168.1.20:4747#ed19:…`（就是那边 `reeve hello` 打印的 id），它的卡片从此像 mDNS 对等节点一样被钉到那个 id。
 

@@ -69,7 +69,10 @@ func principalName(p wire.Principal) string {
 // Rules is the node policy as configured (ARCHITECTURE section 8, policy:).
 // Every list is a glob; an empty list allows nothing.
 type Rules struct {
-	// Repos are allowed roots, as globs over home:// paths: home://src/*.
+	// Repos are allowed roots, as globs over paths: home://src/*, /opt/*,
+	// C:/work/*. `*` alone is every directory, the shipped default
+	// (config.Default): the approval is the gate, and the list is what an
+	// owner writes to fence a machine in.
 	Repos []string
 	// CommandsAllow are command prefix globs: "dotnet *", "go test*". Under
 	// execApproval on-risk a match is the owner's pre-approval.
@@ -159,7 +162,7 @@ func (e *Engine) Evaluate(p wire.Principal, plan wire.Plan) Decision {
 	var d Decision
 	switch plan.Op {
 	case "exec":
-		d = e.exec(plan.Exec)
+		d = e.exec(plan.Exec, plan.Setup != nil)
 	case wire.OpUpgrade:
 		d = e.upgrade(plan.Upgrade)
 	case wire.OpTransferPush, wire.OpTransferPull, wire.OpTransferFetch:
@@ -250,7 +253,13 @@ func (e *Engine) timeoutCap(planSec int) int {
 	return planSec
 }
 
-func (e *Engine) exec(x *wire.ExecPlan) Decision {
+// exec is gate 3 for an exec plan. An installer's (one the setup tool
+// prepared, plan.Setup set) runs in home:// because the vendor's
+// installer expects the user's home, which is the daemon's choice and not
+// the caller's, so the roots are not asked of it: an owner who narrowed
+// repos.allow to their source trees still installs the agent, and the
+// install approval (always) is the gate that stays.
+func (e *Engine) exec(x *wire.ExecPlan, installer bool) Decision {
 	if x == nil {
 		return deny("surface", "an exec plan without a command")
 	}
@@ -258,7 +267,7 @@ func (e *Engine) exec(x *wire.ExecPlan) Decision {
 	if cwd == "" {
 		cwd = "home://"
 	}
-	if !underAnyRoot(cwd, e.r.Repos) {
+	if !installer && !underAnyRoot(cwd, e.r.Repos) {
 		return deny("repos.allow", "%s is not an allowed root (policy.repos.allow)", cwd)
 	}
 	if g := matchAny(x.Cmd, e.r.CommandsDeny); g != "" {

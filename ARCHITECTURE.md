@@ -274,7 +274,7 @@ policy:
   presence: refuse                # refuse | throttle | ignore
   approvalWindowSec: 600
   pairing: { pendingTTL: 1h }     # how long a pairing request waits for the owner; 1h by default, 1m at least (a startup error below that)
-  repos:    { allow: [home://src/*] }
+  repos:    { allow: [home://src/*] }  # replaces the shipped ["*"]; commands.allow adds to the shipped probes
   commands: { allow: ["dotnet *", "go test*", "npm *"], deny: ["rm -rf *"] }
   delegate:  { default: codex, defaultProfile: gateway, allow: [codex, claude] }   # allow is exactly what the card's policy.delegate lists; empty = no delegation
   durations: { maxSec: 3600 }

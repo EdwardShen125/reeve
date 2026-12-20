@@ -272,6 +272,22 @@ func TestSetupPrepareAlwaysNeedsApproval(t *testing.T) {
 	}
 }
 
+// An owner who narrowed repos.allow to a source tree still installs the
+// agent: the installer's home:// is the daemon's choice, not a root the
+// policy is asked for, so the plan comes back with its kinds and not as
+// policy denied (a narrower list once made `setup` unusable on a target).
+func TestSetupPrepareIsAskedNoRoot(t *testing.T) {
+	r := setupRules("allow", "on-risk", "brew install --cask *")
+	r.Repos = []string{"home://src"}
+	ts := newAssistServer(t, identity.Chain{}, r, (&fakeRunner{}).run, time.Minute)
+	register(ts, &probeAdapter{name: agentCodex})
+	platform(t, "darwin", "brew")
+	p, e := setupRPC(t, ts.ctl, map[string]any{"agent": agentCodex})
+	if e != nil || !p.NeedsApproval || !slices.Equal(p.ApprovalKinds, []string{"install"}) {
+		t.Fatalf("under [home://src]: %+v kinds %v", e, p.ApprovalKinds)
+	}
+}
+
 // A pipeline is a shell control character under the exec rules: on a
 // platform whose installer is the script, the plan is refused by
 // commands.shell until the owner allows that exact line.

@@ -294,7 +294,9 @@ type Pairing struct {
 	PendingTTL Duration `yaml:"pendingTTL"`
 }
 
-// Repos is the repository allow list (globs under home://).
+// Repos is the repository allow list: globs over paths (home://, an
+// absolute path, a drive on Windows); `*` alone is every directory, the
+// shipped default (defaultReposAllow).
 type Repos struct {
 	Allow []string `yaml:"allow"`
 }
@@ -383,6 +385,27 @@ type ClaudeProfile struct {
 }
 
 // Default is the documented default configuration.
+// defaultReposAllow is the shipped repos.allow: every directory. The
+// approval is the gate (execApproval asks for whatever commands.allow
+// did not allow), not a path list the owner has to open before the first
+// exec, the first `setup` or the first `pull`; the list is what an owner
+// writes to fence a machine in (`repos: { allow: [home://src] }`), and an
+// explicit empty list still allows nothing (PROTOCOL section 15). `*` is
+// one glob over every path form: home://, an absolute path, a drive.
+var defaultReposAllow = []string{"*"}
+
+// defaultCommandsAllow is the shipped commands.allow: the read-only
+// probes an agent reaches for first, so its first turn does not end in
+// an approval round. State, never file contents and never the network;
+// a line with a shell control character is refused whatever the list
+// says, so none of these admits a pipeline. Everything else asks, as
+// before.
+var defaultCommandsAllow = []string{
+	"git status*", "git log*", "git diff*",
+	"ls*", "dir*", "ver", "whoami*",
+	"go version*", "dotnet --version*", "node --version*",
+}
+
 func Default() *Config {
 	return &Config{
 		Listen:    "127.0.0.1:4747",
@@ -393,6 +416,8 @@ func Default() *Config {
 		Policy: Policy{
 			Presence:          PresenceRefuse,
 			ApprovalWindowSec: 600,
+			Repos:             Repos{Allow: slices.Clone(defaultReposAllow)},
+			Commands:          Commands{Allow: slices.Clone(defaultCommandsAllow)},
 			Durations:         Durations{MaxSec: 3600},
 			Egress:            EgressAsk,
 			ExecApproval:      ExecApprovalOnRisk,
@@ -459,11 +484,20 @@ func load(path string, explicit bool) (*Config, error) {
 		}
 		return nil, fmt.Errorf("config: read %s: %w", path, err)
 	}
+	// commands.allow is additive: the shipped probes plus whatever the
+	// file names, with commands.deny winning over both, so an owner who
+	// pre-approves one command does not lose the defaults with it (and
+	// one who wants to be asked for a probe denies it or sets
+	// execApproval: always). repos.allow is the file's list or the
+	// shipped `*`, never both: a narrower list is the point of writing it.
+	shipped := c.Policy.Commands.Allow
+	c.Policy.Commands.Allow = nil
 	dec := yaml.NewDecoder(bytes.NewReader(raw))
 	dec.KnownFields(true)
 	if err := dec.Decode(c); err != nil && !errors.Is(err, io.EOF) {
 		return nil, fmt.Errorf("config: %s: %w", path, err)
 	}
+	c.Policy.Commands.Allow = append(slices.Clone(shipped), c.Policy.Commands.Allow...)
 	var extra any
 	if err := dec.Decode(&extra); err == nil {
 		return nil, fmt.Errorf("config: %s: expected one YAML document", path)
