@@ -26,16 +26,20 @@ jobs:
         run: go vet ./...
       - name: test
         shell: bash
-        # The Windows runner has the real schtasks: the one test that
-        # hands it the task XML runs there and nowhere else (it skips
-        # without the variable; the stubs elsewhere never read the XML).
-        env:
-          REEVE_REAL_SCHTASKS: ${{ runner.os == 'Windows' && '1' || '' }}
         run: |
           # Every output line is cut at 8 KiB: a failure message that
           # prints a megabyte page stalled a runner for the better part
           # of an hour, looking like a hang. pipefail keeps go test's exit.
           if [[ "$RUNNER_OS" == "Windows" ]]; then go test ./...; else go test -race ./... 2>&1 | cut -c1-8192; fi
+      - name: the real schtasks takes the task XML
+        # The Windows runner has the real schtasks: the one test that
+        # hands it the file runs here, verbosely, so its PASS or SKIP is
+        # a line in the log (the stubs elsewhere never read the XML).
+        if: runner.os == 'Windows'
+        shell: bash
+        env:
+          REEVE_REAL_SCHTASKS: "1"
+        run: go test -count=1 -v -run '^TestTheRealSchtasksTakesTheXML$' ./internal/service/
       - name: build
         run: go build -o reeve-bin ./cmd/reeve
       - name: hello over the control endpoint, exec through the gates (M2.1 + M2.4 done-when)
