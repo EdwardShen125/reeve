@@ -154,8 +154,12 @@ func WithPrincipal(ctx context.Context, p wire.Principal, resolved bool) context
 // needs two halves: the one that prepares the install plan and the one
 // that runs it (PlanRunner). A backend with a word on what its daemon
 // serves (Optional) is asked per tool.
-func New(backend Backend, version string) *mcp.Server {
-	s := mcp.NewServer(&mcp.Implementation{Name: Name, Version: version}, nil)
+func New(backend Backend, version string, opts ...func(*mcp.ServerOptions)) *mcp.Server {
+	var so mcp.ServerOptions
+	for _, o := range opts {
+		o(&so)
+	}
+	s := mcp.NewServer(&mcp.Implementation{Name: Name, Version: version}, &so)
 	f := &face{backend: backend}
 	mcp.AddTool(s, describeTool, f.describe)
 	mcp.AddTool(s, placeTool, f.place)
@@ -205,6 +209,27 @@ func New(backend Backend, version string) *mcp.Server {
 	}
 	f.addResources(s)
 	return s
+}
+
+// Interactive is the server option of the face whose human is at the
+// other end of the line — the stdio face an orchestrator runs, where a
+// dialog the client draws reaches them — and so the face may ask them
+// mid-call. It speaks the handshake-era protocol, 2025-11-25 at the
+// newest, and not 2026-07-28: there a server may no longer ask the user
+// mid-call, it returns input_required and the client re-calls with the
+// answers, and no client renders that yet, while Claude Code 2.1.76 and
+// Codex 0.64 do render an elicitation. The newest version is answered
+// with 2025-11-25, which a client that speaks both negotiates down to.
+// When the clients move, this list moves with them; it is the one place
+// that decides. A face without it — the daemon's stateless HTTP face,
+// where no server-to-client request can come back — never asks, and
+// every approval is the two-call path.
+func Interactive(so *mcp.ServerOptions) {
+	for _, v := range mcp.SupportedProtocolVersions() {
+		if v < "2026-07-28" {
+			so.SupportedProtocolVersions = append(so.SupportedProtocolVersions, v)
+		}
+	}
 }
 
 // ships is whether the face lists an optional tool: the backend has the
@@ -271,7 +296,7 @@ type placeIn struct {
 
 var execTool = &mcp.Tool{
 	Name:        ToolExec,
-	Description: "Run a command on a node through the policy gates (PROTOCOL section 8.1): no shell, the plan is hashed and, when the policy asks, a human approves it. By default the call waits for the job to finish (waitMs, 30 000) and returns the Job with its result: state, result.exitCode, result.stdoutTail, result.stderrTail — one call for a short command. Returns {status:\"approval_required\", jobId, request} when the job paused: show request (ACP-shaped, with options) to the user and answer with approve only with their choice, never on the user's behalf. A job still running at the deadline comes back as it is; read it with job_events.",
+	Description: "Run a command on a node through the policy gates (PROTOCOL section 8.1): no shell, the plan is hashed and, when the policy asks, a human approves it. By default the call waits for the job to finish (waitMs, 30 000) and returns the Job with its result: state, result.exitCode, result.stdoutTail, result.stderrTail — one call for a short command. When the job paused for an approval and the client can ask the user, the request is put to them in the client's own dialog inside this call and the call carries on to the finished Job; do not answer that dialog yourself. Returns {status:\"approval_required\", jobId, request} only when nobody was asked: show request (ACP-shaped, with options) to the user and answer with approve only with their choice, never on the user's behalf. A job still running at the deadline comes back as it is; read it with job_events.",
 	Annotations: &mcp.ToolAnnotations{ReadOnlyHint: false, DestructiveHint: boolPtr(true), IdempotentHint: false, OpenWorldHint: boolPtr(true)},
 	InputSchema: schema(map[string]any{
 		"target":     stringProperty("node name or node id"),
@@ -376,7 +401,7 @@ func (f *face) place(ctx context.Context, _ *mcp.CallToolRequest, in placeIn) (*
 	return object(PlaceResult{Targets: targets})
 }
 
-func (f *face) exec(ctx context.Context, _ *mcp.CallToolRequest, in execIn) (*mcp.CallToolResult, any, error) {
+func (f *face) exec(ctx context.Context, req *mcp.CallToolRequest, in execIn) (*mcp.CallToolResult, any, error) {
 	p, err := caller(ctx)
 	if err != nil {
 		return failure(err)
@@ -388,15 +413,32 @@ func (f *face) exec(ctx context.Context, _ *mcp.CallToolRequest, in execIn) (*mc
 	if res.Job == nil {
 		return failure(wire.NewError(wire.CodeInternalError, "internal_error", "the daemon returned no job"))
 	}
+	// approved is whether the human just answered this job's request in
+	// the client's dialog: the daemon's answer to the decision can still
+	// read auth-required for a moment, and that is not a pause to return.
+	approved := false
 	if res.Approval != nil {
-		return object(ApprovalRequired{Status: StatusApprovalRequired, JobID: res.Job.JobID, Request: *res.Approval})
+		job, settled, err := f.askTheHuman(ctx, req, p, res)
+		if err != nil {
+			return failure(err)
+		}
+		if settled {
+			// A reject ends the job inside this call.
+			if terminal(job.State) {
+				return object(*job)
+			}
+			res.Job = job
+			approved = true
+		} else {
+			return object(ApprovalRequired{Status: StatusApprovalRequired, JobID: res.Job.JobID, Request: *res.Approval})
+		}
 	}
 	wait := defaultWaitMs
 	if in.WaitMs != nil {
 		wait = min(max(*in.WaitMs, 0), maxWaitMs)
 	}
 	if wait > 0 {
-		job, err := f.awaitTerminal(ctx, p, res.Job, time.Duration(wait)*time.Millisecond)
+		job, err := f.awaitTerminal(ctx, p, res.Job, time.Duration(wait)*time.Millisecond, approved)
 		if err != nil && ctx.Err() == nil {
 			return failure(err)
 		}
@@ -408,10 +450,64 @@ func (f *face) exec(ctx context.Context, _ *mcp.CallToolRequest, in execIn) (*mc
 	return object(*res.Job)
 }
 
+// askTheHuman puts the request to the user in the client's own dialog —
+// an elicitation, the one way MCP gives a server to ask mid-call — and,
+// when the user picks an option the request offered, sends that option
+// to the daemon as the selected outcome. The answer is the user's own and
+// never passes through the agent, which is stricter than the two-call
+// path where the agent relays it. settled is false when the client cannot
+// ask, answered decline or cancel, or named an option the request did not
+// offer: none of these is an answer, the request stays pending on the
+// daemon exactly as before, and exec returns approval_required. A client
+// driven by a controller may answer decline without having drawn anything;
+// it is read the same way.
+func (f *face) askTheHuman(ctx context.Context, req *mcp.CallToolRequest, p wire.Principal, res ExecResult) (*wire.Job, bool, error) {
+	if req == nil || req.Session == nil || res.Job == nil || len(res.Approval.Options) == 0 {
+		return res.Job, false, nil
+	}
+	ids := make([]string, 0, len(res.Approval.Options))
+	for _, o := range res.Approval.Options {
+		ids = append(ids, o.OptionID)
+	}
+	out, err := req.Session.Elicit(ctx, &mcp.ElicitParams{
+		Message: res.Approval.Title + "\n" + res.Approval.Description,
+		RequestedSchema: map[string]any{
+			"type": "object",
+			"properties": map[string]any{
+				"decision": map[string]any{"type": "string", "enum": ids},
+			},
+			"required": []string{"decision"},
+		},
+	})
+	if err != nil {
+		// No elicitation capability on this client, a cancelled call, or
+		// a transport that closed.
+		return res.Job, false, nil
+	}
+	if out == nil || out.Action != "accept" {
+		return res.Job, false, nil
+	}
+	choice, _ := out.Content["decision"].(string)
+	offered := false
+	for _, id := range ids {
+		offered = offered || id == choice
+	}
+	if !offered {
+		return res.Job, false, nil
+	}
+	j, err := f.backend.Approve(ctx, p, res.Job.JobID, res.Approval.RequestID, wire.ApprovalOutcome{Outcome: wire.ApprovalSelected, OptionID: choice})
+	if err != nil {
+		return res.Job, false, err
+	}
+	return &j, true, nil
+}
+
 // awaitTerminal reads the job in rounds until it is terminal — and then
 // it is the record with its result — or paused for a human, or wait has
-// passed, and returns the job as last seen.
-func (f *face) awaitTerminal(ctx context.Context, p wire.Principal, job *wire.Job, wait time.Duration) (*wire.Job, error) {
+// passed, and returns the job as last seen. A job whose request the human
+// just answered is not read as paused while the daemon is still writing
+// that down.
+func (f *face) awaitTerminal(ctx context.Context, p wire.Principal, job *wire.Job, wait time.Duration, approved bool) (*wire.Job, error) {
 	deadline := time.Now().Add(wait)
 	cursor := ""
 	for {
@@ -425,7 +521,7 @@ func (f *face) awaitTerminal(ctx context.Context, p wire.Principal, job *wire.Jo
 		if page.State != "" {
 			job.State = page.State
 		}
-		if page.State == wire.JobAuthRequired {
+		if page.State == wire.JobAuthRequired && !approved {
 			// The pause outlived Exec's own wait for it; job_events has
 			// the request.
 			return job, nil

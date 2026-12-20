@@ -44,9 +44,17 @@ func proxyCommand(home string) *osexec.Cmd {
 
 // mcpProxy starts the proxy for home through the helper and connects the
 // SDK's client to it over a command transport, the way Claude Code would.
+// mcpProxy is mcpProxyOpts for a client with no options.
 func mcpProxy(t *testing.T, home string) *mcp.ClientSession {
 	t.Helper()
-	client := mcp.NewClient(&mcp.Implementation{Name: "test", Version: "0.0.0"}, nil)
+	return mcpProxyOpts(t, home, nil)
+}
+
+// mcpProxyOpts runs `reeve mcp serve` over the test binary's own exec
+// helper and connects a client with the given options.
+func mcpProxyOpts(t *testing.T, home string, clientOpts *mcp.ClientOptions) *mcp.ClientSession {
+	t.Helper()
+	client := mcp.NewClient(&mcp.Implementation{Name: "test", Version: "0.0.0"}, clientOpts)
 	ctx, cancel := context.WithTimeout(context.Background(), 60*time.Second)
 	cs, err := client.Connect(ctx, &mcp.CommandTransport{Command: proxyCommand(home)}, nil)
 	if err != nil {
@@ -231,6 +239,41 @@ func TestMCPServeExecNeedingApprovalThenApprove(t *testing.T) {
 	}
 	if !resolved {
 		t.Fatalf("no approval.resolved event: %+v", page.Events)
+	}
+}
+
+// The real stdio proxy puts an approval to the user in the client's own
+// dialog: a client that answers the elicitation with an offered option
+// gets the finished job from the one exec call, and the dialog it was
+// asked names the command. This is the wiring the unit tests cannot see:
+// the proxy builds its face Interactive, or the ask is refused by the
+// protocol version.
+func TestMCPServeAsksTheUserInTheClientsDialog(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("see TestMCPServeListsToolsAndRunsAPreApprovedCommand")
+	}
+	home := startExecDaemon(t, allowPolicy("always"))
+	var asked []*mcp.ElicitParams
+	cs := mcpProxyOpts(t, home, &mcp.ClientOptions{ElicitationHandler: func(_ context.Context, req *mcp.ElicitRequest) (*mcp.ElicitResult, error) {
+		asked = append(asked, req.Params)
+		return &mcp.ElicitResult{Action: "accept", Content: map[string]any{"decision": "allow-once"}}, nil
+	}})
+	if got := cs.InitializeResult().ProtocolVersion; got > "2025-11-25" {
+		t.Fatalf("the proxy spoke %s", got)
+	}
+
+	raw, text, isErr := mcpCall(t, cs, mcpface.ToolExec, map[string]any{
+		"target": "", "cmd": helperCommand(), "cwd": "home://", "env": map[string]any{"REEVE_CLI_HELPER": "1"}, "timeoutSec": 30,
+	})
+	var j wire.Job
+	if isErr || json.Unmarshal(raw, &j) != nil || j.JobID == "" {
+		t.Fatalf("exec: %s %s", text, raw)
+	}
+	if strings.Contains(text, `"approval_required"`) || j.State != wire.JobCompleted {
+		t.Fatalf("the call paused instead of asking (asked %d times): %s", len(asked), text)
+	}
+	if len(asked) != 1 || !strings.Contains(asked[0].Message, helperCommand()) || !strings.Contains(asked[0].Message, "home://") {
+		t.Fatalf("asked %d times, %+v", len(asked), asked)
 	}
 }
 

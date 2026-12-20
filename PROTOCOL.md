@@ -2,13 +2,15 @@
 
 Status: normative for the wire. [DESIGN.md](DESIGN.md) owns the requirements; this document owns the bytes. Where the two disagree, DESIGN.md wins and this file gets fixed.
 
-Protocol version: `1`, revision 4.
+Protocol version: `1`, revision 5.
 
 Revision 2 changes: the public interface is the MCP face and nothing else (section 1); filters are structured objects and the DSL is CLI sugar (section 5); approval requests and outcomes follow the ACP option shape (section 5); cards carry a namespaced `capabilities[]` (section 5); event kinds are namespaced (section 5); `_meta.onBehalfOf` records who the orchestrator acts for (section 3); artifacts are readable without a local proxy (section 8.4); `deadline` became `timeoutSec`; `~` is banned from the wire; the canonicalization rules behind every hash are written out (section 5); profiles, doctor, setup and login assistance are specified (sections 5, 7, 8); the terminal `job.phase` event carries the job summary so a polling client gets the whole result (section 5).
 
 Revision 3 changes: `approve` takes the chosen `optionId` (section 12); `exec` waits for the terminal Job with its result by default (`waitMs`) and `job_events` waits for the terminal state by default (section 12); an exec job's summary — the exit code and output tails, or the reason with the rule and detail of a denial — is on the Job's `result` as on its terminal `job.phase` (sections 5, 8.1); `push`'s landing answers the `cwd` to exec in and `pull` takes `paths` under a `cwd` with a `waitSec` (sections 7, 12); files are readable by path over the file templates (sections 8.4, 12); `reeve.fleet.resolve` and `reeve.stop` are methods (section 7); a static discovery entry carries a node id pin (section 10); on Windows the daemon runs as a Scheduled Task from the Task Scheduler's XML, scoped to the user, and both service verbs stop a daemon already serving the root first (section 8.9); the shipped policy allows every directory and the read-only probes, and an installer plan is asked no root (sections 8.1, 15).
 
 Revision 4 changes: doctor's agent findings take the states `unsupported` (the binary is there, older than the adapter speaks) and `unverified` (newer than the adapter's verified version; a delegate runs) (section 8.7); an adapter's version support is a floor and a verified version, never a ceiling — the adapters read approval requests strictly (section 5).
+
+Revision 5 changes: on the stdio face, which speaks the handshake-era MCP protocol (2025-11-25 at the newest), a paused `exec` puts the request to the user in the client's own dialog — an elicitation inside the call — and only a user who was not asked, declined or dismissed leaves `approval_required` for the two-call path; the daemon's stateless HTTP face never asks (sections 8.1, 12).
 
 ## 0. Principles
 
@@ -388,6 +390,8 @@ client                              daemon
 
 Without approval needs, `exec` is `prepare` + `run` in one call. No decision within the window ends the job `rejected` with `approval_timeout`.
 
+Over the stdio face the pause usually costs no second call: the face puts the request to the user in the client's own dialog — an elicitation whose message is the request's title and description and whose one field is the offered `optionId`s — and the option the user picks goes to `approvals.decide` as `selected`, then the call carries on to the terminal Job. The answer never passes through the agent. A client that declares no elicitation, one that answers `decline` or `cancel` (a controller with no dialog answers `decline` without showing anything), or one that names an option the request did not offer has answered nothing: the request stays pending on the daemon and the call returns `approval_required` exactly as before. The daemon's stateless HTTP face has no way for a server-to-client request to come back and never asks.
+
 ### 8.2 delegate
 
 ```
@@ -399,7 +403,7 @@ delegate{target, agent, task, repo:"home://src/api", sync:"wip"}
      phase finalizing: diff + artifacts + usage; state completed | failed
 ```
 
-Approval routing inside the MCP face has two shapes (section 12): MRTR when the client declares it, otherwise an `approval_required` tool result plus `approve`. Both carry the ACP-shaped request.
+Approval routing inside the MCP face has three shapes (section 12): MRTR when the client declares it, an elicitation inside the call when the client declares elicitation (the stdio face; section 8.1), otherwise an `approval_required` tool result plus `approve`. All carry the ACP-shaped request.
 
 `reeve.delegate` creates the job with no approval up front: the policy reads the plan (the `delegate` surface for a paired principal, `policy.delegate.allow` for the agent, `repos.allow` for a repository; no repository is a scratch worktree under the data root, which needs no rule). The agent must be installed on the target and logged in: one that is not installed is `invalid_params agent`, and one that needs a login ends the job `failed` with reason `auth_required`, the vendor's login command in a `log.line`. `reeve.hello` offers `reeve.delegate` only when the target has an agent to hand a task to.
 
@@ -593,6 +597,7 @@ Input schemas are JSON Schema 2020-12 objects with `additionalProperties:false`,
 |---|---|
 | `io.modelcontextprotocol/tasks` extension | `exec` and `delegate` return a task handle when the client declares the extension; `tasks/get` maps to `jobs.get`, `tasks/cancel` to `jobs.cancel`, `tasks/update` carries an approval `outcome` |
 | MRTR (`InputRequiredResult` + retry) | when the client declares it, a paused job returns `inputRequests:[{kind:"approval", requestId, request}]`; the client retries with `inputResponses` carrying the `outcome` |
+| elicitation (`elicitation/create`, 2025-06-18 and later, in-band) | the stdio face speaks the handshake-era protocol (2025-11-25 at the newest) and, when the client declares `elicitation`, asks the approval inside the paused call: message = the request's title and description, one required field `decision` whose `enum` is the offered `optionId`s; `accept` with an offered option is `approvals.decide selected`, `decline`, `cancel`, an unoffered option or no capability is no answer and the call returns `approval_required` (section 8.1). The stateless HTTP face does not use it |
 | resources | artifacts without a local proxy: one resource `reeve://jobs`, the templates `reeve://job/{jobId}/artifact/{+name}` and the file ones (`reeve://home{+path}`, `reeve://file{+path}` on a daemon; `reeve://node/{target}/…` on a proxy), a page at a time (section 8.4; shipped with M4.3 and M4.5c) |
 | `notifications/progress` | best-effort hint on the request stream; never the source of truth |
 | `subscriptions/listen` | P2: fleet change notifications |
@@ -740,7 +745,7 @@ resources/read {"uri":"reeve://job/j-8f2/artifact/model.bin"}
 
 ## 18. Open questions
 
-- Whether Claude Code and Codex implement MRTR and the tasks extension today; the fallback is the demo path until measured.
+- Whether Claude Code and Codex implement MRTR and the tasks extension today. Measured for elicitation (mcpclients.dev, 2026-10-29): Claude Code's interactive terminal renders a form both in-band and as the 2026-07-28 `input_required` retry and negotiates down to 2025-11-25 when a server speaks no newer; Codex CLI renders forms in its TUI at 2025-06-18; VS Code with Copilot and Cursor render in-band at 2025-11-25; a client driven by a controller answers `decline` without drawing anything. MRTR and the tasks extension are unmeasured; the stdio face's pin is the one place that moves when they are.
 - Signed per-principal card projections instead of unsigned trimmed cards.
 - The card extension URI and domain, and whether to propose the card as an A2A or OASF extension after three machines run it.
 - Remote-to-remote transfer: whether the originating proxy stays in the loop for confirmation or delegates it to the target owner's policy.

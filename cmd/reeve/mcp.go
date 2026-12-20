@@ -71,8 +71,10 @@ func runMCPServe(ctx context.Context, home string) error {
 	defer closeLog()
 	b := mcpx.New(c, root, log)
 	// The profile tools are listed only when the daemon's hello
-	// advertises their RPCs; hello is asked once, here.
-	server := mcpface.New(b.Face(ctx), version)
+	// advertises their RPCs; hello is asked once, here. The face is
+	// Interactive: the human is at this stdio's other end, so an approval
+	// is put to them in the client's own dialog.
+	server := mcpface.New(b.Face(ctx), version, mcpface.Interactive)
 	log.Info("mcp proxy started", "home", root, "target", c.Target(), "version", version)
 	err = server.Run(mcpface.WithPrincipal(ctx, proxyOwner, true), &mcp.StdioTransport{})
 	log.Info("mcp proxy stopped", "err", errString(err))

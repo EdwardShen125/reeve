@@ -92,8 +92,22 @@ func connect(t *testing.T, ctx context.Context, b Backend) *mcp.ClientSession {
 // connectOpts is connect with the client's options, for a test that
 // receives what the face sends outside the call, progress included.
 func connectOpts(t *testing.T, ctx context.Context, b Backend, clientOpts *mcp.ClientOptions) *mcp.ClientSession {
+	return connectFace(t, ctx, b, clientOpts, nil)
+}
+
+// connectInteractive is connectOpts to the stdio face's shape: the one
+// that may ask the user mid-call.
+func connectInteractive(t *testing.T, ctx context.Context, b Backend, clientOpts *mcp.ClientOptions) *mcp.ClientSession {
+	return connectFace(t, ctx, b, clientOpts, Interactive)
+}
+
+func connectFace(t *testing.T, ctx context.Context, b Backend, clientOpts *mcp.ClientOptions, opt func(*mcp.ServerOptions)) *mcp.ClientSession {
 	t.Helper()
-	server := New(b, "0.0.0-test")
+	var opts []func(*mcp.ServerOptions)
+	if opt != nil {
+		opts = append(opts, opt)
+	}
+	server := New(b, "0.0.0-test", opts...)
 	ct, st := mcp.NewInMemoryTransports()
 	ss, err := server.Connect(ctx, st, nil)
 	if err != nil {
@@ -537,6 +551,261 @@ func TestApproveTakesAnOptionIdAndSendsItSelected(t *testing.T) {
 	res, _, _ = call(t, cs, ctx, ToolApprove, map[string]any{"jobId": "j-8f2", "requestId": "q-3"})
 	if !res.IsError || len(b.outcomes) != 1 {
 		t.Fatalf("an approve without an option reached the backend: %+v", b.outcomes)
+	}
+}
+
+// elicitor is a client that answers every elicitation with one action and
+// one decision, and keeps what it was asked.
+type elicitor struct {
+	asked    []*mcp.ElicitParams
+	action   string
+	decision string
+}
+
+func (e *elicitor) handler(_ context.Context, req *mcp.ElicitRequest) (*mcp.ElicitResult, error) {
+	e.asked = append(e.asked, req.Params)
+	out := &mcp.ElicitResult{Action: e.action}
+	if e.decision != "" {
+		out.Content = map[string]any{"decision": e.decision}
+	}
+	return out, nil
+}
+
+// verRequest is a command approval with the two options the daemon offers
+// for a command commands.allow did not allow.
+func verRequest() wire.ApprovalRequest {
+	return wire.ApprovalRequest{
+		RequestID: "q-3", Kind: "command", PlanID: "p-1a2b", Title: "cmd /c ver",
+		Description: "Run this command in home://src",
+		Subject:     json.RawMessage(`{"kind":"command","command":"cmd /c ver","cwd":"home://src"}`),
+		Options: []wire.ApprovalOption{
+			{OptionID: "allow-once", Name: "Allow once", Kind: wire.ApprovalKindAllowOnce},
+			{OptionID: "reject-once", Name: "Reject", Kind: wire.ApprovalKindRejectOnce},
+		},
+	}
+}
+
+// A client that can ask puts the request to the user in its own dialog;
+// the option the user picks goes to the daemon as selected, and exec
+// carries on to the finished job inside the one call. Nothing is relayed
+// through the agent.
+func TestExecAsksTheHumanInTheClientsDialogAndTheCommandRuns(t *testing.T) {
+	req := verRequest()
+	paused := wire.Job{JobID: "j-8f2", State: wire.JobAuthRequired, Op: "exec", Target: "win11-pro"}
+	done := wire.Job{JobID: "j-8f2", State: wire.JobCompleted, Op: "exec", Target: "win11-pro"}
+	b := &fakeBackend{
+		exec:    ExecResult{Job: &paused, Approval: &req},
+		approve: wire.Job{JobID: "j-8f2", State: wire.JobWorking, Op: "exec", Target: "win11-pro"},
+		pages:   []EventsPage{{Events: []wire.Event{}, NextCursor: "1", State: wire.JobCompleted, Job: &done}},
+	}
+	h := &elicitor{action: "accept", decision: "allow-once"}
+	ctx := WithPrincipal(context.Background(), owner, true)
+	cs := connectInteractive(t, ctx, b, &mcp.ClientOptions{ElicitationHandler: h.handler})
+
+	res, obj, text := call(t, cs, ctx, ToolExec, map[string]any{"target": "win11-pro", "cmd": "cmd /c ver", "cwd": "home://src"})
+	if res.IsError {
+		t.Fatalf("isError with text %s", text)
+	}
+	if _, paused := obj["request"]; paused || string(obj["status"]) == `"approval_required"` {
+		t.Fatalf("the call paused instead of asking: %s", text)
+	}
+	if string(obj["jobId"]) != `"j-8f2"` || string(obj["state"]) != `"completed"` {
+		t.Fatalf("not the finished job: %s", text)
+	}
+	if len(b.outcomes) != 1 || b.outcomes[0].OptionID != "allow-once" || b.outcomes[0].Outcome != wire.ApprovalSelected {
+		t.Fatalf("outcomes %+v", b.outcomes)
+	}
+	if !b.principal.Owner || b.principal.Subject != "local" {
+		t.Fatalf("backend saw principal %+v", b.principal)
+	}
+	if len(h.asked) != 1 {
+		t.Fatalf("asked %d times", len(h.asked))
+	}
+	asked := h.asked[0]
+	if !strings.Contains(asked.Message, "cmd /c ver") || !strings.Contains(asked.Message, "home://src") {
+		t.Fatalf("message %q names neither the command nor the cwd", asked.Message)
+	}
+	var schema struct {
+		Properties struct {
+			Decision struct {
+				Enum []string `json:"enum"`
+			} `json:"decision"`
+		} `json:"properties"`
+		Required []string `json:"required"`
+	}
+	raw, _ := json.Marshal(asked.RequestedSchema)
+	if err := json.Unmarshal(raw, &schema); err != nil || len(schema.Required) != 1 || schema.Required[0] != "decision" {
+		t.Fatalf("schema %s", raw)
+	}
+	if len(schema.Properties.Decision.Enum) != 2 || schema.Properties.Decision.Enum[0] != "allow-once" || schema.Properties.Decision.Enum[1] != "reject-once" {
+		t.Fatalf("the enum is not the offered options: %s", raw)
+	}
+}
+
+// Nothing the user did not choose reaches the daemon: a client that
+// cannot ask, one whose user declined or dismissed, or one that answered
+// an option the request never offered leaves the job paused exactly as
+// before, and exec returns approval_required.
+func TestExecPausesAsBeforeWhenTheClientAnswersNothing(t *testing.T) {
+	cases := []struct {
+		name string
+		h    *elicitor
+	}{
+		{"declined", &elicitor{action: "decline"}},
+		{"declined with an option attached", &elicitor{action: "decline", decision: "allow-once"}},
+		{"dismissed", &elicitor{action: "cancel"}},
+		{"an option the request did not offer", &elicitor{action: "accept", decision: "allow-forever"}},
+		{"no decision at all", &elicitor{action: "accept"}},
+		{"no way to ask on this client", nil},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			req := verRequest()
+			paused := wire.Job{JobID: "j-8f2", State: wire.JobAuthRequired, Op: "exec", Target: "win11-pro"}
+			b := &fakeBackend{exec: ExecResult{Job: &paused, Approval: &req}}
+			ctx := WithPrincipal(context.Background(), owner, true)
+			clientOpts := &mcp.ClientOptions{}
+			if tc.h != nil {
+				clientOpts.ElicitationHandler = tc.h.handler
+			}
+			cs := connectInteractive(t, ctx, b, clientOpts)
+
+			res, obj, text := call(t, cs, ctx, ToolExec, map[string]any{"target": "win11-pro", "cmd": "cmd /c ver", "cwd": "home://src", "waitMs": 300})
+			if res.IsError {
+				t.Fatalf("isError with text %s", text)
+			}
+			if string(obj["status"]) != `"approval_required"` || string(obj["jobId"]) != `"j-8f2"` {
+				t.Fatalf("not the pause: %s", text)
+			}
+			if len(b.outcomes) != 0 {
+				t.Fatalf("an answer that was not an offered option reached the daemon: %+v", b.outcomes)
+			}
+		})
+	}
+}
+
+// A face that cannot ask — the daemon's stateless HTTP face, where no
+// server-to-client request comes back — pauses even for a client that
+// would have drawn the dialog: the version it speaks has no mid-call ask.
+func TestExecPausesOnAFaceThatCannotAsk(t *testing.T) {
+	req := verRequest()
+	paused := wire.Job{JobID: "j-8f2", State: wire.JobAuthRequired, Op: "exec", Target: "win11-pro"}
+	b := &fakeBackend{exec: ExecResult{Job: &paused, Approval: &req}}
+	h := &elicitor{action: "accept", decision: "allow-once"}
+	ctx := WithPrincipal(context.Background(), owner, true)
+	cs := connectOpts(t, ctx, b, &mcp.ClientOptions{ElicitationHandler: h.handler})
+
+	if got := cs.InitializeResult().ProtocolVersion; got < "2026-07-28" {
+		t.Fatalf("the plain face spoke %s; the stateless HTTP face is built on the newest", got)
+	}
+	_, obj, text := call(t, cs, ctx, ToolExec, map[string]any{"target": "win11-pro", "cmd": "cmd /c ver", "cwd": "home://src"})
+	if string(obj["status"]) != `"approval_required"` || len(b.outcomes) != 0 || len(h.asked) != 0 {
+		t.Fatalf("the plain face asked: %s outcomes %+v asked %d", text, b.outcomes, len(h.asked))
+	}
+}
+
+// A reject is settled too: the job ends rejected inside the same call,
+// and nothing polls a job that is over.
+func TestExecReturnsTheRejectedJobWhenTheHumanRejects(t *testing.T) {
+	req := verRequest()
+	paused := wire.Job{JobID: "j-8f2", State: wire.JobAuthRequired, Op: "exec", Target: "win11-pro"}
+	b := &fakeBackend{
+		exec:    ExecResult{Job: &paused, Approval: &req},
+		approve: wire.Job{JobID: "j-8f2", State: wire.JobRejected, Op: "exec", Target: "win11-pro"},
+	}
+	h := &elicitor{action: "accept", decision: "reject-once"}
+	ctx := WithPrincipal(context.Background(), owner, true)
+	cs := connectInteractive(t, ctx, b, &mcp.ClientOptions{ElicitationHandler: h.handler})
+
+	res, obj, text := call(t, cs, ctx, ToolExec, map[string]any{"target": "win11-pro", "cmd": "cmd /c ver", "cwd": "home://src"})
+	if res.IsError {
+		t.Fatalf("isError with text %s", text)
+	}
+	if string(obj["state"]) != `"rejected"` {
+		t.Fatalf("not the rejected job: %s", text)
+	}
+	if len(b.outcomes) != 1 || b.outcomes[0].OptionID != "reject-once" {
+		t.Fatalf("outcomes %+v", b.outcomes)
+	}
+	if len(b.waits) != 0 {
+		t.Fatalf("a rejected job was polled: %+v", b.waits)
+	}
+}
+
+// The stdio face speaks the version where asking the user mid-call stays
+// legal: a client that asks for the newest is answered 2025-11-25, not
+// 2026-07-28, where the ask would be refused.
+func TestTheFaceSpeaksTheVersionWhereItCanAskMidCall(t *testing.T) {
+	ctx := WithPrincipal(context.Background(), owner, true)
+	cs := connectInteractive(t, ctx, &fakeBackend{}, nil)
+	got := cs.InitializeResult().ProtocolVersion
+	if got != "2025-11-25" {
+		t.Fatalf("negotiated %s", got)
+	}
+}
+
+// The daemon's answer to a decision can still read auth-required for a
+// moment before the run starts; a job the human just approved is read on
+// to its end, not returned as a pause.
+func TestExecReadsAnApprovedJobPastTheMomentItStillReadsAuthRequired(t *testing.T) {
+	req := verRequest()
+	paused := wire.Job{JobID: "j-8f2", State: wire.JobAuthRequired, Op: "exec", Target: "win11-pro"}
+	done := wire.Job{JobID: "j-8f2", State: wire.JobCompleted, Op: "exec", Target: "win11-pro"}
+	b := &fakeBackend{
+		exec:    ExecResult{Job: &paused, Approval: &req},
+		approve: wire.Job{JobID: "j-8f2", State: wire.JobAuthRequired, Op: "exec", Target: "win11-pro"},
+		pages: []EventsPage{
+			{Events: []wire.Event{}, NextCursor: "1", State: wire.JobAuthRequired},
+			{Events: []wire.Event{}, NextCursor: "2", State: wire.JobWorking},
+			{Events: []wire.Event{}, NextCursor: "3", State: wire.JobCompleted, Job: &done},
+		},
+	}
+	h := &elicitor{action: "accept", decision: "allow-once"}
+	ctx := WithPrincipal(context.Background(), owner, true)
+	cs := connectInteractive(t, ctx, b, &mcp.ClientOptions{ElicitationHandler: h.handler})
+
+	res, obj, text := call(t, cs, ctx, ToolExec, map[string]any{"target": "win11-pro", "cmd": "cmd /c ver", "cwd": "home://src"})
+	if res.IsError {
+		t.Fatalf("isError with text %s", text)
+	}
+	if string(obj["state"]) != `"completed"` || len(h.asked) != 1 || len(b.outcomes) != 1 {
+		t.Fatalf("not the finished job: %s asked %d outcomes %+v", text, len(h.asked), b.outcomes)
+	}
+}
+
+// A pause the daemon had not made readable yet — exec answered the job in
+// auth-required with no request to show — is returned as the job in that
+// state after one round, not polled to the deadline: job_events has the
+// request by then.
+func TestExecReturnsAPauseItHasNoRequestForAfterOneRound(t *testing.T) {
+	paused := wire.Job{JobID: "j-8f2", State: wire.JobAuthRequired, Op: "exec", Target: "win11-pro"}
+	b := &fakeBackend{exec: ExecResult{Job: &paused}, pages: []EventsPage{{Events: []wire.Event{}, NextCursor: "1", State: wire.JobAuthRequired}}}
+	ctx := WithPrincipal(context.Background(), owner, true)
+	cs := connect(t, ctx, b)
+
+	res, obj, text := call(t, cs, ctx, ToolExec, map[string]any{"target": "win11-pro", "cmd": "cmd /c ver", "cwd": "home://src", "waitMs": 2000})
+	if res.IsError {
+		t.Fatalf("isError with text %s", text)
+	}
+	if string(obj["jobId"]) != `"j-8f2"` || string(obj["state"]) != `"auth-required"` || len(b.waits) != 1 {
+		t.Fatalf("not the paused job after one round: %s rounds %+v", text, b.waits)
+	}
+}
+
+// A request with no option to pick is not put to the user: there is
+// nothing to answer, and the call returns approval_required unasked.
+func TestExecDoesNotAskForARequestWithNoOption(t *testing.T) {
+	req := verRequest()
+	req.Options = nil
+	paused := wire.Job{JobID: "j-8f2", State: wire.JobAuthRequired, Op: "exec", Target: "win11-pro"}
+	b := &fakeBackend{exec: ExecResult{Job: &paused, Approval: &req}}
+	h := &elicitor{action: "accept", decision: "allow-once"}
+	ctx := WithPrincipal(context.Background(), owner, true)
+	cs := connectInteractive(t, ctx, b, &mcp.ClientOptions{ElicitationHandler: h.handler})
+
+	_, obj, text := call(t, cs, ctx, ToolExec, map[string]any{"target": "win11-pro", "cmd": "cmd /c ver", "cwd": "home://src", "waitMs": 300})
+	if string(obj["status"]) != `"approval_required"` || len(h.asked) != 0 || len(b.outcomes) != 0 {
+		t.Fatalf("asked %d for a request with no option: %s", len(h.asked), text)
 	}
 }
 
