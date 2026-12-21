@@ -183,17 +183,17 @@ func start(t *testing.T, s agents.Session, sink agents.Sink) agents.Run {
 func TestDetectReadsVersionAndLogin(t *testing.T) {
 	rec := stubbed(t, "")
 	_ = rec
-	st, err := (Adapter{}).Detect(context.Background())
+	st, err := (Adapter{}).Detect(context.Background(), probeEnv(t, nil))
 	if err != nil {
 		t.Fatal(err)
 	}
-	want := agents.Status{Installed: true, Version: "0.144.6", Auth: agents.AuthReady}
+	want := agents.Status{Installed: true, Version: "0.144.6", Auth: agents.AuthReady, Provider: "openai", ViaLogin: true}
 	if st != want {
 		t.Fatalf("Detect = %+v, want %+v", st, want)
 	}
 
 	t.Setenv("REEVE_CODEX_STUB_LOGIN", "1")
-	st, err = (Adapter{}).Detect(context.Background())
+	st, err = (Adapter{}).Detect(context.Background(), probeEnv(t, nil))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -204,28 +204,28 @@ func TestDetectReadsVersionAndLogin(t *testing.T) {
 	// A newer patch of the verified minor speaks the same protocol, and
 	// so does a newer patch of the minor the schema was first read from.
 	t.Setenv("REEVE_CODEX_STUB_VERSION", "codex-cli 0.144.9")
-	if st, err = (Adapter{}).Detect(context.Background()); err != nil || !st.Installed || st.Note != "" {
+	if st, err = (Adapter{}).Detect(context.Background(), probeEnv(t, nil)); err != nil || !st.Installed || st.Note != "" {
 		t.Fatalf("0.144.9: %+v %v", st, err)
 	}
 	// The verified version itself, and its patches: installed, no note.
 	t.Setenv("REEVE_CODEX_STUB_VERSION", "codex-cli "+VerifiedVersion)
-	if st, err = (Adapter{}).Detect(context.Background()); err != nil || !st.Installed || st.Version != VerifiedVersion || st.Note != "" {
+	if st, err = (Adapter{}).Detect(context.Background(), probeEnv(t, nil)); err != nil || !st.Installed || st.Version != VerifiedVersion || st.Note != "" {
 		t.Fatalf("%s: %+v %v", VerifiedVersion, st, err)
 	}
 	// A newer minor: installed, with the note naming the verified version
 	// — the adapter reads strictly, it does not refuse.
 	t.Setenv("REEVE_CODEX_STUB_VERSION", "codex-cli 0.180.0")
-	st, err = (Adapter{}).Detect(context.Background())
+	st, err = (Adapter{}).Detect(context.Background(), probeEnv(t, nil))
 	if err != nil || !st.Installed || st.Version != "0.180.0" || !strings.Contains(st.Note, "newer than the adapter's verified "+VerifiedVersion) {
 		t.Fatalf("0.180.0: %+v %v", st, err)
 	}
 	t.Setenv("REEVE_CODEX_STUB_VERSION", "codex-cli 1.0.0")
-	if st, _ = (Adapter{}).Detect(context.Background()); !st.Installed || st.Note == "" {
+	if st, _ = (Adapter{}).Detect(context.Background(), probeEnv(t, nil)); !st.Installed || st.Note == "" {
 		t.Fatalf("1.0.0 is installed with a note: %+v", st)
 	}
 	// Below the floor: not installed, and the detail names the floor.
 	t.Setenv("REEVE_CODEX_STUB_VERSION", "codex-cli 0.140.1")
-	st, err = (Adapter{}).Detect(context.Background())
+	st, err = (Adapter{}).Detect(context.Background(), probeEnv(t, nil))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -235,7 +235,7 @@ func TestDetectReadsVersionAndLogin(t *testing.T) {
 
 	// The binary is not there at all.
 	t.Setenv("PATH", t.TempDir())
-	st, err = (Adapter{}).Detect(context.Background())
+	st, err = (Adapter{}).Detect(context.Background(), probeEnv(t, nil))
 	if err != nil || st.Installed || st.Auth != agents.AuthUnknown || !strings.Contains(st.Detail, "codex") {
 		t.Fatalf("a missing binary: %+v %v", st, err)
 	}
@@ -243,7 +243,7 @@ func TestDetectReadsVersionAndLogin(t *testing.T) {
 	// Bounded by ctx: a canceled Detect answers the ctx error.
 	ctx, cancel := context.WithCancel(context.Background())
 	cancel()
-	if _, err := (Adapter{}).Detect(ctx); !errors.Is(err, context.Canceled) {
+	if _, err := (Adapter{}).Detect(ctx, probeEnv(t, nil)); !errors.Is(err, context.Canceled) {
 		t.Fatalf("a canceled Detect: %v", err)
 	}
 }

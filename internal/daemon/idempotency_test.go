@@ -331,7 +331,7 @@ type gatingAdapter struct {
 	once    sync.Once
 }
 
-func (g *gatingAdapter) Detect(ctx context.Context) (agents.Status, error) {
+func (g *gatingAdapter) Detect(ctx context.Context, _ agents.Env) (agents.Status, error) {
 	g.once.Do(func() { close(g.entered) })
 	select {
 	case <-g.release:

@@ -77,7 +77,7 @@ func TestDoctorReportsEveryFindingWithItsFix(t *testing.T) {
 		t.Fatal(e)
 	}
 	want := []Finding{
-		{Subject: "agent.claude", State: "auth-expired", Fix: "claude auth login on this machine if it has a browser; else claude setup-token on a machine with a browser, then CLAUDE_CODE_OAUTH_TOKEN_FROM in a profile's claude.env (reeve secret set); reeve agent login claude says why it cannot run here"},
+		{Subject: "agent.claude", State: "auth-expired", Fix: "claude auth login on this machine if it has a browser; else claude setup-token on a machine with a browser, then reeve secret set CLAUDE_CODE_OAUTH_TOKEN (or CLAUDE_CODE_OAUTH_TOKEN_FROM in a profile's claude.env); or, for an API key or a gateway, reeve secret set ANTHROPIC_API_KEY, or ANTHROPIC_AUTH_TOKEN with ANTHROPIC_BASE_URL in a profile's claude.env; reeve agent login claude says why it cannot run here"},
 		{Subject: "agent.codex", State: "missing", Fix: "brew install --cask codex, or: reeve setup codex"},
 		{Subject: "network.tls", State: "plaintext", Fix: "network.tls: auto (the listener is not loopback and speaks plaintext; or network.trusted: true on a network that already encrypts)"},
 		{Subject: "profile.gateway", State: "endpoint-unreachable"},

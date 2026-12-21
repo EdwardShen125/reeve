@@ -101,9 +101,9 @@ type DoctorResult struct {
 func loginFix(agent string) string {
 	switch agent {
 	case agentCodex:
-		return "codex login --device-auth, or: reeve agent login codex"
+		return "codex login --device-auth, or: reeve agent login codex; with an API key instead of a ChatGPT login, reeve secret set OPENAI_API_KEY, or OPENAI_API_KEY in the daemon's environment"
 	case agentClaude:
-		return "claude auth login on this machine if it has a browser; else claude setup-token on a machine with a browser, then CLAUDE_CODE_OAUTH_TOKEN_FROM in a profile's claude.env (reeve secret set); reeve agent login claude says why it cannot run here"
+		return "claude auth login on this machine if it has a browser; else claude setup-token on a machine with a browser, then reeve secret set CLAUDE_CODE_OAUTH_TOKEN (or CLAUDE_CODE_OAUTH_TOKEN_FROM in a profile's claude.env); or, for an API key or a gateway, reeve secret set ANTHROPIC_API_KEY, or ANTHROPIC_AUTH_TOKEN with ANTHROPIC_BASE_URL in a profile's claude.env; reeve agent login claude says why it cannot run here"
 	}
 	return "reeve agent login " + agent
 }
@@ -145,9 +145,10 @@ func (s *Server) doctor(ctx context.Context, target string) (DoctorResult, *wire
 }
 
 // agentFindings asks every adapter the registry holds: one not installed
-// is missing, one installed and not logged in needs a login. An adapter
-// that could not be asked leaves its card entry to speak: expired on the
-// card is a finding, as a delegate reads it.
+// is missing, one installed whose provider's key the environment does not
+// have needs the key, one not logged in needs a login. An adapter that
+// could not be asked leaves its card entry to speak: expired on the card
+// is a finding, as a delegate reads it.
 func (s *Server) agentFindings(ctx context.Context) []Finding {
 	var out []Finding
 	known := map[string]bool{}
@@ -184,7 +185,12 @@ func (s *Server) agentFindings(ctx context.Context) []Finding {
 				// owner sees the caveat with the reason it is safe.
 				out = append(out, Finding{Subject: "agent." + name, State: stateUnverified, Fix: st.Note})
 			}
-			if needsLogin(st.Auth) {
+			switch {
+			case st.Auth == agents.AuthSecretMissing:
+				// A provider's key the environment does not have: fixed
+				// by the key, never by the vendor's login.
+				out = append(out, Finding{Subject: "agent." + name, State: stateSecretMissing, Fix: secretMissingFix(name, st)})
+			case needsLogin(st.Auth):
 				out = append(out, Finding{Subject: "agent." + name, State: stateAuthExpired, Fix: loginFix(name)})
 			}
 		}
@@ -197,8 +203,9 @@ func (s *Server) agentFindings(ctx context.Context) []Finding {
 	return out
 }
 
-// detectStatus is the adapter's Detect, bounded by detectTimeout; ok is
-// false when it could not be asked.
+// detectStatus is the adapter's Detect in the environment a delegate run
+// would get (delegateEnv), bounded by detectTimeout; ok is false when it
+// could not be asked.
 func (s *Server) detectStatus(ctx context.Context, name string) (agents.Status, bool) {
 	if s.opt.Agents == nil {
 		return agents.Status{}, false
@@ -209,7 +216,7 @@ func (s *Server) detectStatus(ctx context.Context, name string) (agents.Status, 
 	}
 	dctx, cancel := context.WithTimeout(ctx, detectTimeout)
 	defer cancel()
-	st, err := adapter.Detect(dctx)
+	st, err := adapter.Detect(dctx, s.delegateEnv(name, adapter))
 	if err != nil {
 		s.opt.Log.Warn("agent detect", "agent", name, "err", err.Error())
 		return agents.Status{}, false

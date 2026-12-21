@@ -14,6 +14,7 @@ package claude
 //	REEVE_CLAUDE_STUB_RECORD=<path>     where the record is written
 //	REEVE_CLAUDE_STUB_VERSION=<text>    what --version prints
 //	REEVE_CLAUDE_STUB_AUTH=<text>       what `auth status --json` prints
+//	REEVE_CLAUDE_STUB_AUTH_ENV=1         `auth status` answers from its own environment, as the real CLI does
 //	REEVE_CLAUDE_STUB_AUTH_FAIL=<code>  what `auth status` exits with instead
 //	REEVE_CLAUDE_ECHO=<text>            echoed into the record, to prove Session.Env arrived
 
@@ -139,6 +140,21 @@ func stubMain() int {
 	case len(args) == 3 && args[0] == "auth" && args[1] == "status" && args[2] == "--json":
 		if envOr("REEVE_CLAUDE_STUB_AUTH_FAIL", "0") != "0" {
 			fmt.Fprintln(os.Stderr, "Error: unknown command \"status\"")
+			return 1
+		}
+		if os.Getenv("REEVE_CLAUDE_STUB_AUTH_ENV") == "1" {
+			// The real CLI's own reading of its environment: an API key or
+			// an auth token in it is a login, so is a cloud provider, and
+			// nothing is a logged-out answer with exit 1.
+			switch {
+			case os.Getenv("CLAUDE_CODE_USE_BEDROCK") == "1":
+				fmt.Fprintln(os.Stdout, `{"loggedIn":true,"authMethod":"third_party","apiProvider":"bedrock"}`)
+				return 0
+			case os.Getenv("ANTHROPIC_API_KEY") != "" || os.Getenv("ANTHROPIC_AUTH_TOKEN") != "":
+				fmt.Fprintln(os.Stdout, `{"loggedIn":true,"authMethod":"api_key","apiProvider":"firstParty"}`)
+				return 0
+			}
+			fmt.Fprintln(os.Stdout, `{"loggedIn":false,"authMethod":"none","apiProvider":"firstParty"}`)
 			return 1
 		}
 		fmt.Fprintln(os.Stdout, envOr("REEVE_CLAUDE_STUB_AUTH", `{"loggedIn":true,"authMethod":"claude.ai","apiProvider":"firstParty","analyticsDisabled":false}`))

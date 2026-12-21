@@ -68,7 +68,9 @@ type fakeAdapter struct {
 
 func (f *fakeAdapter) Name() string { return f.name }
 
-func (f *fakeAdapter) Detect(context.Context) (agents.Status, error) { return f.status, nil }
+func (f *fakeAdapter) Detect(context.Context, agents.Env) (agents.Status, error) {
+	return f.status, nil
+}
 
 func (f *fakeAdapter) Start(ctx context.Context, s agents.Session, sink agents.Sink) (agents.Run, error) {
 	f.mu.Lock()

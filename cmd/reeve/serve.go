@@ -7,6 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
+	"maps"
 	"net"
 	"net/http"
 	"os"
@@ -105,7 +106,17 @@ func newServeCmd() *cobra.Command {
 			// The agents this node can hand a task to; hello offers delegate
 			// only with one registered.
 			reg := agentRegistry()
-			probeNow := prober(cfg, key, reg)
+			// Detect runs where a delegate would: the file's profiles and
+			// the overlay's, and the held secrets, shape its environment.
+			profilesNow := func() map[string]config.Profile {
+				out := maps.Clone(cfg.AgentProfiles)
+				if out == nil {
+					out = map[string]config.Profile{}
+				}
+				maps.Copy(out, profilesStore.Overlay())
+				return out
+			}
+			probeNow := prober(cfg, key, reg, profilesNow, secretsStore)
 			c, err := probeNow(cmd.Context())
 			if err != nil {
 				return err

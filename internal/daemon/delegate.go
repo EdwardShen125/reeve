@@ -411,12 +411,13 @@ func isCommitID(s string) bool {
 	return true
 }
 
-// delegateAgent answers the adapter a plan names once its Detect ran: an
-// agent that is not registered, or not installed, is invalid_params; one
-// installed but not logged in answers a nil adapter with its status, so
-// the job is created and ends failed with the vendor's hint (PROTOCOL
-// section 8.7). A Detect that failed on an installed agent leaves the
-// verdict to Start.
+// delegateAgent answers the adapter a plan names once its Detect ran, in
+// the environment a delegate run would get: an agent that is not
+// registered, or not installed, is invalid_params; one installed but not
+// logged in, or whose provider's key the environment does not have,
+// answers a nil adapter with its status, so the job is created and ends
+// failed with the vendor's hint (PROTOCOL section 8.7). A Detect that
+// failed on an installed agent leaves the verdict to Start.
 func (s *Server) delegateAgent(ctx context.Context, name string) (agents.Adapter, agents.Status, *wire.Error) {
 	var adapter agents.Adapter
 	if s.opt.Agents != nil {
@@ -427,14 +428,14 @@ func (s *Server) delegateAgent(ctx context.Context, name string) (agents.Adapter
 	}
 	dctx, cancel := context.WithTimeout(ctx, detectTimeout)
 	defer cancel()
-	st, err := adapter.Detect(dctx)
+	st, err := adapter.Detect(dctx, s.delegateEnv(name, adapter))
 	if err != nil {
 		s.opt.Log.Warn("agent detect", "agent", name, "err", err.Error())
 	}
 	if !st.Installed {
 		return nil, agents.Status{}, invalidParam("agent", "agent %q is not installed on this target", name)
 	}
-	if st.Auth == agents.AuthLoginRequired {
+	if st.Auth == agents.AuthLoginRequired || st.Auth == agents.AuthSecretMissing {
 		return nil, st, nil
 	}
 	return adapter, st, nil
@@ -536,13 +537,18 @@ func (s *Server) delegateLog(jobID string, lines ...string) {
 	l.stop()
 }
 
-// delegateAuthRequired ends a job whose agent needs a login: the vendor's
-// hint is a log line, then the terminal phase with reason auth_required.
+// delegateAuthRequired ends a job whose agent needs a credential it does
+// not have — a login, or its provider's key: the hint is a log line, then
+// the terminal phase with reason auth_required.
 func (s *Server) delegateAuthRequired(_ context.Context, rr *run, j wire.Job, agent string, st agents.Status) {
 	defer close(rr.done)
 	defer s.runs.remove(j.JobID)
 	defer rr.cancel()
-	s.delegateLog(j.JobID, "agent "+agent+" needs a login: "+st.Detail)
+	what := "a login"
+	if st.Auth == agents.AuthSecretMissing {
+		what = st.EnvKey
+	}
+	s.delegateLog(j.JobID, "agent "+agent+" needs "+what+": "+st.Detail)
 	s.finishDelegate(j, delegateOutcome{state: wire.JobFailed, reason: reasonAuth})
 }
 
@@ -584,6 +590,13 @@ func (s *Server) runDelegate(ctx context.Context, rr *run, j wire.Job, plan wire
 		defer cancel()
 	}
 	sink := &delegateSink{s: s, jobID: j.JobID, planID: plan.PlanID, rr: rr}
+	// A held secret under a name the agent reads its credential from goes
+	// with the run as it went to Detect: a provider's key set with
+	// `reeve secret set` needs no profile to name it.
+	if compiled.env == nil {
+		compiled.env = map[string]string{}
+	}
+	PassHeldSecrets(s.opt.Secrets, adapter, compiled.env)
 	run, err := adapter.Start(runCtx, agents.Session{
 		Worktree: wt, Task: d.Task, Resume: d.SessionID, Profile: d.Profile,
 		Args: compiled.args, Env: compiled.env,

@@ -47,6 +47,9 @@ const (
 	methodAgentLogin = "reeve.agent.login"
 	// reasonLogin is a login CLI that exited non-zero.
 	reasonLogin = "login"
+	// reasonRegionBlocked is a device login the vendor's endpoint refused
+	// by region or network: its 403 in the CLI's lines.
+	reasonRegionBlocked = "region_blocked"
 	// reasonInteractive is a login reeve cannot run for the human.
 	reasonInteractive = "interactive"
 
@@ -59,6 +62,16 @@ const (
 	// that exits first gets the event at once.
 	authGrace = 2 * time.Second
 )
+
+// regionRefusal is the vendor's endpoint refusing the device-code request
+// by region or network, as the CLI's lines say it (observed on a node:
+// "device code request failed with status 403 Forbidden").
+var regionRefusal = regexp.MustCompile(`(?i)\b403\b|\bforbidden\b|not available in (your|this) (country|region)|unsupported_country`)
+
+// regionHint is what the job's text says after such a refusal: the login
+// is not the way in from this network, and what needs none.
+const regionHint = "\nThe vendor's endpoint refused the device code request (403): the login is not available from this network or region. " +
+	"A codex that talks to a third-party provider (model_provider in its config.toml, its key in the environment or a reeve secret) or reads OPENAI_API_KEY needs no login; reeve doctor says which this node lacks."
 
 // loginCeiling is how long the login CLI may run: a device code is good
 // for fifteen minutes, and a human types it in well under that. A variable
@@ -164,9 +177,18 @@ func (s *Server) agentLogin(principal wire.Principal, target, agent string) (wir
 		return wire.Job{}, invalidParam("agent", "agent %q is not one this node knows (%s)", agent, strings.Join(knownAgents(s.opt.Agents), ", "))
 	}
 	// An agent that is not installed cannot log in: the fix is the
-	// installer, which doctor names.
-	if st, ok := s.detectStatus(context.Background(), agent); ok && !st.Installed {
-		return wire.Job{}, invalidParam("agent", "agent %q is not installed on this target; install it first (%s)", agent, installFix(agent))
+	// installer, which doctor names. One whose credential is not the
+	// vendor's login — a third-party provider's key, an API key in the
+	// environment, a cloud provider — is refused with that said: the login
+	// is beside the point there, and on one node it met a 403 (the
+	// device-code endpoint refuses by region) over a codex that ran.
+	if st, ok := s.detectStatus(context.Background(), agent); ok {
+		if !st.Installed {
+			return wire.Job{}, invalidParam("agent", "agent %q is not installed on this target; install it first (%s)", agent, installFix(agent))
+		}
+		if text, refuse := agentNeedsNoLogin(agent, st); refuse {
+			return wire.Job{}, invalidParam("agent", "%s", text)
+		}
 	}
 	name := s.opt.Config.Node.Name
 	now := s.opt.Now().UTC()
@@ -296,13 +318,16 @@ func (s *Server) runLogin(ctx context.Context, rr *run, j wire.Job, agent, cmd s
 	}
 	emitMu.Unlock()
 	emit()
-	state, reason := loginOutcome(ctx, res, rerr)
-	if rerr != nil && state != wire.JobCanceled {
-		s.opt.Log.Error("login", "job", j.JobID, "err", rerr)
-	}
 	emitMu.Lock()
 	text := parse.text()
 	emitMu.Unlock()
+	state, reason := loginOutcome(ctx, res, rerr, text)
+	if reason == reasonRegionBlocked {
+		text = cutAt(text+regionHint, loginTextMax)
+	}
+	if rerr != nil && state != wire.JobCanceled {
+		s.opt.Log.Error("login", "job", j.JobID, "err", rerr)
+	}
 	if text != "" {
 		s.updateJob(j.JobID, func(stored *wire.Job) {
 			if stored.Result == nil {
@@ -316,8 +341,9 @@ func (s *Server) runLogin(ctx context.Context, rr *run, j wire.Job, agent, cmd s
 
 // loginOutcome is how the job ends: the ceiling is a timeout, a cancel is
 // canceled, a CLI that could not run is a runner error, one that exited
-// non-zero failed the login, and exit 0 completed it.
-func loginOutcome(ctx context.Context, res exec.Result, rerr error) (string, string) {
+// non-zero failed the login — by the endpoint's region refusal when its
+// lines say so — and exit 0 completed it.
+func loginOutcome(ctx context.Context, res exec.Result, rerr error, text string) (string, string) {
 	switch {
 	case ctx.Err() != nil && errors.Is(ctx.Err(), context.DeadlineExceeded):
 		return wire.JobFailed, reasonTimeout
@@ -329,6 +355,8 @@ func loginOutcome(ctx context.Context, res exec.Result, rerr error) (string, str
 		return wire.JobFailed, reasonTimeout
 	case res.ExitCode == 0:
 		return wire.JobCompleted, ""
+	case regionRefusal.MatchString(text):
+		return wire.JobFailed, reasonRegionBlocked
 	}
 	return wire.JobFailed, reasonLogin
 }

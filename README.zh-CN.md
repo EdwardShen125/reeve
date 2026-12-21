@@ -248,7 +248,7 @@ reeve setup                              # 在找到的 Claude Code 或 Codex �
 
 发现只是叫出名字。mDNS 记录谁都能发，所以记录背后的卡片必须证明那个节点 id；两台机器共用一个名字时会被拒绝、要改写节点 id；`discovery.mdns: false` 关掉。[安全](#安全)有其余的。
 
-作业需要秘密和 profile 时：在目标机上 `reeve secret set LLAM_KEY < ~/.llam.key`（走 stdin，进系统钥匙串，永不打印），或者从一台被那个节点批准为所有者的机器上用 `--target mac-studio`；`reeve profile set gateway gw.yaml` 把一个 profile（模型、提供商、env）放在 `reeve.yaml` 旁边，reeve 从不改写它；`reeve agent configure gateway` 在每个 agent 一次验证调用之后把它设为机器默认。
+作业需要秘密和 profile 时：在目标机上 `reeve secret set LLAM_KEY < ~/.llam.key`（走 stdin，进系统钥匙串，永不打印），或者从一台被那个节点批准为所有者的机器上用 `--target mac-studio`；`reeve profile set gateway gw.yaml` 把一个 profile（模型、提供商、env）放在 `reeve.yaml` 旁边，reeve 从不改写它；`reeve agent configure gateway` 在每个 agent 一次验证调用之后把它设为机器默认。 delegate 跑在目标机上 agent 自己的配置之上——`~/.codex/config.toml` 指向第三方 `model_provider` 的 codex 原样就能跑——提供商的密钥在请求时从环境读：daemon 自己的环境、profile 的（`env_key`、`*_FROM`），或一个按 agent 读取的名字存的秘密（`env_key = "ZAI_API_KEY"` 就 `reeve secret set ZAI_API_KEY`；`OPENAI_API_KEY`；Claude Code 的 `ANTHROPIC_API_KEY`、`ANTHROPIC_AUTH_TOKEN`、`CLAUDE_CODE_OAUTH_TOKEN`）。`doctor` 和卡片按同一套规则判断凭据，这样的节点是 `ok`，不是 `auth-expired`。
 
 ## 命令
 
@@ -294,9 +294,9 @@ reeve setup                              # 在找到的 Claude Code 或 Codex �
 | `secret set NAME [--target T]` · `secret rm NAME [--target T]` · `secret ls [--target T]` | profile 引用的秘密：从 stdin 来，进目标机的系统钥匙串，永不打印；`--target` 需要那个节点已批准本机为所有者 |
 | `profile list` · `profile set <name> <file>` | 放在 `reeve.yaml` 旁边的 profile（模型、提供商、env、按名引用的秘密），永不含值 |
 | `agent configure <profile> [--target T] [--no-verify] [--wait\|--no-wait]` | 机器的默认 agent profile，每个 agent 一次验证调用后切换，失败则回滚 |
-| `agent login AGENT [--target T]` | codex：设备登录的 URL 和码，直到结束；claude：setup-token 的发现（它的登录需要粘贴一个码） |
+| `agent login AGENT [--target T]` | codex：设备登录的 URL 和码，直到结束；claude：setup-token 的发现（它的登录需要粘贴一个码）；agent 的凭据是提供商密钥或 API key 而非登录时直接拒绝，并说明原因 |
 | `setup [AGENT] [--target T] [--dry-run] [--scope user\|project] [--wait\|--no-wait]` | 带 AGENT：经门在目标机上跑厂商的官方安装器，必定审批，重新探测卡片；不带：把 reeve 注册进它找到的 Claude Code 和 Codex，通过 `claude mcp add` 和 `codex mcp add`（`--scope` 是 Claude Code 的；Codex 只有一个 scope） |
-| `doctor [--target T]` | 发现，每条带精确修法：agent 缺失或未登录、profile 的端点不响应、非 loopback 监听上的明文、按名引用的秘密未设置、没有允许的 exec 根；签名 manifest 指向更新版本时 `reeve outdated`，修法 `reeve upgrade`（`upgrade.check`，默认开；拉取失败不算发现） |
+| `doctor [--target T]` | 发现，每条带精确修法：agent 缺失、未登录或缺提供商密钥、profile 的端点不响应、非 loopback 监听上的明文、按名引用的秘密未设置、没有允许的 exec 根；签名 manifest 指向更新版本时 `reeve outdated`，修法 `reeve upgrade`（`upgrade.check`，默认开；拉取失败不算发现） |
 
 ### 服务与升级
 
@@ -318,7 +318,7 @@ reeve setup                              # 在找到的 Claude Code 或 Codex �
 - **文件。** 把一个仓库连同未提交改动作为 bundle 推过去，或把一个目录作为内容寻址的块；把作业的产物拉回来，或按路径把目标机上的任意文件拉回来（快照、校验、可续传）；或者让目标机自己去取大文件。manifest 先行：文件、字节和秘密命中，然后才是字节。
 - **策略。** 由目标机上的守护进程强制执行，而不是靠提示词：允许的仓库、命令、目录、时长、出网，然后是一个方案需不需要人。[安全](#安全)有那几道门。
 - **Profile。** 从编排器把一台机器的 agent 换到另一个模型或端点：一组命名的运行时覆盖，在 agent 启动时应用，一次真实调用验证，失败回滚。厂商自己的配置文件永不被编辑；秘密按名引用，从不进 reeve 的文件。
-- **Doctor。** 卡片已经知道缺什么；`doctor` 说该跑什么，`setup` 经审批跑厂商的官方安装器并重新探测，`agent login` 把厂商的设备码登录送回你在的地方。
+- **Doctor。** 卡片已经知道缺什么；`doctor` 说该跑什么，`setup` 经审批跑厂商的官方安装器并重新探测，`agent login` 把厂商的设备码登录送回你在的地方——登录不是凭据的节点上（走第三方提供商的 codex、环境里有 API key、Bedrock 上的 Claude）直接拒绝并说明原因；缺提供商密钥是单独一条发现（`secret-missing`），从不是登录。
 
 谁能调用，按网络：
 

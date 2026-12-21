@@ -6,6 +6,7 @@ package card
 import (
 	"time"
 
+	"github.com/EdwardShen125/reeve/internal/agents"
 	"github.com/EdwardShen125/reeve/internal/probe"
 	"github.com/EdwardShen125/reeve/internal/wire"
 )
@@ -83,4 +84,20 @@ func AgentStatus(auth string) string {
 	default:
 		return "unavailable"
 	}
+}
+
+// AuthOf puts an adapter's auth state (internal/agents: ready,
+// login-required, secret-missing, unknown) in the card's vocabulary: a
+// credential a delegate can use is ok, a login or a provider's key it
+// lacks is expired — not usable, which is what a placer reads — and the
+// rest unknown. The card never carries the adapters' words, so two cards
+// of one node, probed at start and re-probed after a login, read alike.
+func AuthOf(adapterAuth string) string {
+	switch adapterAuth {
+	case agents.AuthReady, AuthOK:
+		return AuthOK
+	case agents.AuthLoginRequired, agents.AuthSecretMissing, AuthExpired:
+		return AuthExpired
+	}
+	return AuthUnknown
 }

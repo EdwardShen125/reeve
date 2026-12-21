@@ -20,10 +20,31 @@ import (
 type Status struct {
 	Installed bool
 	Version   string
-	// Auth is "ready" when the agent is logged in, "login-required" when it
-	// is installed and not logged in, and "unknown" when Detect cannot tell.
+	// Auth is "ready" when a delegate run has a credential to use — the
+	// vendor's own login, an API key or a provider's key in the
+	// environment —, "login-required" when the vendor's login is the way
+	// and there is none, "secret-missing" when the agent's provider needs
+	// a key the environment does not have, and "unknown" when Detect
+	// cannot tell.
 	Auth string
-	// Detail says why, when Auth is not ready.
+	// Provider is who the agent would talk to, as its own configuration
+	// names it: codex's model_provider ("openai" when it names none),
+	// Claude Code's apiProvider (firstParty, bedrock, vertex). Empty when
+	// Detect cannot tell.
+	Provider string
+	// EnvKey is the environment variable a delegate run reads the
+	// credential from when the vendor's login is not the way: a codex
+	// provider's env_key, OPENAI_API_KEY, ANTHROPIC_API_KEY or
+	// ANTHROPIC_AUTH_TOKEN. Empty when the login is the way, or no
+	// credential is needed.
+	EnvKey string
+	// ViaLogin reports whether the vendor's own login is the credential a
+	// delegate run would use (with Auth ready): a ChatGPT login, a Claude
+	// subscription's token. False when a provider's key, an API key in the
+	// environment or a cloud provider is the way in, and then the login
+	// is beside the point — agent.login is refused with that said.
+	ViaLogin bool
+	// Detail says why, when Auth is not ready, and which way in when it is.
 	Detail string
 	// Note is a caveat on an installed agent the owner should see but
 	// that stops nothing: an adapter's verified version older than the
@@ -35,8 +56,48 @@ type Status struct {
 const (
 	AuthReady         = "ready"
 	AuthLoginRequired = "login-required"
+	AuthSecretMissing = "secret-missing"
 	AuthUnknown       = "unknown"
 )
+
+// Env is the environment a delegate run would get, by name: the daemon's
+// own plus every profile's compiled env (secrets resolved) and the held
+// secrets named as the agent reads its credential (Keying). Detect runs
+// the vendor's commands in it and reads a provider's key from it, so what
+// Detect answers is what a delegate would meet. An adapter never adds to
+// it: the vendor's own configuration files are read by the vendor.
+type Env map[string]string
+
+// List is the environment as exec wants it: "K=V" lines, names sorted, so
+// two runs of the same Env are the same command. An empty Env is the
+// process's own.
+func (e Env) List() []string {
+	if len(e) == 0 {
+		return nil
+	}
+	keys := make([]string, 0, len(e))
+	for k := range e {
+		keys = append(keys, k)
+	}
+	sort.Strings(keys)
+	out := make([]string, 0, len(keys))
+	for _, k := range keys {
+		out = append(out, k+"="+e[k])
+	}
+	return out
+}
+
+// Keying is the half an adapter implements when it reads a credential
+// from an environment variable of its own choosing: the names a held
+// secret is passed under without a profile naming it. Codex names
+// OPENAI_API_KEY and the provider its config.toml names; Claude Code its
+// three.
+type Keying interface {
+	// Keys answers the credential variables the agent reads given the
+	// environment it runs in, most specific first. It reads files and
+	// starts nothing.
+	Keys(env Env) []string
+}
 
 // Session is one run of an agent on the target: where it works, what it is
 // asked, and what the profile compiler made of the user's profile.
@@ -102,9 +163,10 @@ type Adapter interface {
 	// Name is the agent's name as a delegate plan spells it: "codex",
 	// "claude", "acp:<binary>".
 	Name() string
-	// Detect runs the vendor's own version and login commands, bounded by
-	// ctx, and never starts a turn.
-	Detect(ctx context.Context) (Status, error)
+	// Detect runs the vendor's own version and login commands in env, the
+	// environment a delegate run would get, bounded by ctx, and never
+	// starts a turn.
+	Detect(ctx context.Context, env Env) (Status, error)
 	Start(ctx context.Context, s Session, sink Sink) (Run, error)
 }
 

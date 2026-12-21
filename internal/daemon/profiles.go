@@ -109,6 +109,9 @@ func (st *ProfileStore) load() error {
 	return nil
 }
 
+// Overlay is the overlay's profiles, copied.
+func (st *ProfileStore) Overlay() map[string]config.Profile { return st.overlay() }
+
 // overlay is the overlay's profiles, copied.
 func (st *ProfileStore) overlay() map[string]config.Profile {
 	st.mu.Lock()

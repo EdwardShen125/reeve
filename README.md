@@ -246,7 +246,7 @@ Open Claude Code or Codex in a project on the caller and ask it to run `go versi
 
 Discovery only names a node. An mDNS record is anyone's to send, so the card behind it has to prove the node id; a name two nodes share is refused until you name the node id; `discovery.mdns: false` turns it off. [Security](#security) has the rest.
 
-Secrets and profiles, when a job needs them: `reeve secret set LLAM_KEY < ~/.llam.key` on the target (stdin, the OS keychain, never printed), or `--target mac-studio` from a machine that node approved as an owner; `reeve profile set gateway gw.yaml` keeps a profile (model, provider, env) beside `reeve.yaml`, which reeve never rewrites; `reeve agent configure gateway` makes it the machine default after one verify call per agent.
+Secrets and profiles, when a job needs them: `reeve secret set LLAM_KEY < ~/.llam.key` on the target (stdin, the OS keychain, never printed), or `--target mac-studio` from a machine that node approved as an owner; `reeve profile set gateway gw.yaml` keeps a profile (model, provider, env) beside `reeve.yaml`, which reeve never rewrites; `reeve agent configure gateway` makes it the machine default after one verify call per agent. A delegate runs on the agent's own configuration on the target — a codex whose `~/.codex/config.toml` names a third-party `model_provider` runs as it is — and a provider's key is read from the environment at request time: the daemon's, a profile's (`env_key`, `*_FROM`), or a secret held under the very name the agent reads (`reeve secret set ZAI_API_KEY` for `env_key = "ZAI_API_KEY"`; `OPENAI_API_KEY`; Claude Code's `ANTHROPIC_API_KEY`, `ANTHROPIC_AUTH_TOKEN`, `CLAUDE_CODE_OAUTH_TOKEN`). `doctor` and the card judge the credential the same way, so such a node is `ok`, not `auth-expired`.
 
 ## Verbs
 
@@ -292,9 +292,9 @@ Day to day an MCP client calls the tools in [Tools](#tools); the CLI is the fall
 | `secret set NAME [--target T]` · `secret rm NAME [--target T]` · `secret ls [--target T]` | a secret a profile names: from stdin, in the target's OS keychain, never printed; `--target` needs that node to have approved this machine as an owner |
 | `profile list` · `profile set <name> <file>` | the profiles kept beside `reeve.yaml` (model, provider, env, named secrets), never a value |
 | `agent configure <profile> [--target T] [--no-verify] [--wait\|--no-wait]` | the machine's default agent profile, switched after one verify call per agent, rolled back on a failure |
-| `agent login AGENT [--target T]` | codex: the device login's URL and code, then the end; claude: the setup-token finding (its login needs a pasted code) |
+| `agent login AGENT [--target T]` | codex: the device login's URL and code, then the end; claude: the setup-token finding (its login needs a pasted code); refused, saying why, where the agent's credential is a provider's key or an API key, not a login |
 | `setup [AGENT] [--target T] [--dry-run] [--scope user\|project] [--wait\|--no-wait]` | with an AGENT: the vendor's official installer on the target through the gates, approval always, the card re-probed; without: register reeve into the Claude Code and Codex it finds, through `claude mcp add` and `codex mcp add` (`--scope` is Claude Code's; Codex has one scope) |
-| `doctor [--target T]` | the findings, each with the exact fix: an agent missing or logged out, a profile's endpoint not answering, plaintext on a non-loopback listen, a named secret not set, no exec root allowed; `reeve outdated` with fix `reeve upgrade` when the signed manifest names a newer release (`upgrade.check`, on by default; a fetch that fails is not a finding) |
+| `doctor [--target T]` | the findings, each with the exact fix: an agent missing, logged out, or lacking its provider's key, a profile's endpoint not answering, plaintext on a non-loopback listen, a named secret not set, no exec root allowed; `reeve outdated` with fix `reeve upgrade` when the signed manifest names a newer release (`upgrade.check`, on by default; a fetch that fails is not a finding) |
 
 ### Service and upgrades
 
@@ -316,7 +316,7 @@ Day to day an MCP client calls the tools in [Tools](#tools); the CLI is the fall
 - **Files.** Push a repo with its uncommitted changes as a bundle, or a directory as content-addressed chunks; pull a job's artifacts back, or any file on the node by its path (a snapshot, verified, resumable); or let the target fetch a large file itself. The manifest goes first: files, bytes and secret hits, then the bytes.
 - **Policy.** Enforced by the daemon on the target, not by prompts: allowed repos, commands, directories, durations, egress, then the question of whether a plan needs a human. [Security](#security) has the gates.
 - **Profiles.** Switch a machine's agent to another model or endpoint from the orchestrator: a named set of runtime overrides applied when the agent starts, verified by one live call, rolled back if it fails. The vendor's own config files are never edited; secrets are named, never kept in reeve's files.
-- **Doctor.** The card already knows what is missing; `doctor` says what to run, `setup` runs the vendor's official installer with approval and re-probes, `agent login` routes the vendor's device-code login back to wherever you are.
+- **Doctor.** The card already knows what is missing; `doctor` says what to run, `setup` runs the vendor's official installer with approval and re-probes, `agent login` routes the vendor's device-code login back to wherever you are — and is refused, saying why, where the login is not the credential: a codex on a third-party provider, an API key in the environment, a Claude on Bedrock. A missing provider key is its own finding (`secret-missing`), never a login.
 
 Who may call, by network:
 

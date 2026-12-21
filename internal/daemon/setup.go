@@ -238,7 +238,7 @@ func (s *Server) reprobe(agent string) {
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), detectTimeout)
 	defer cancel()
-	st, err := adapter.Detect(ctx)
+	st, err := adapter.Detect(ctx, s.delegateEnv(agent, adapter))
 	if err != nil {
 		s.opt.Log.Warn("agent re-probe", "agent", agent, "err", err.Error())
 		return
@@ -256,26 +256,17 @@ func (s *Server) reprobe(agent string) {
 	s.SetCard(c)
 }
 
-// cardAuth is an adapter's auth state in the card's vocabulary (PROTOCOL
-// section 5: ok | expired | unknown): logged in is ok, a login needed is
-// expired, anything else unknown.
-func cardAuth(auth string) string {
-	switch auth {
-	case agents.AuthReady, card.AuthOK:
-		return card.AuthOK
-	case agents.AuthLoginRequired, card.AuthExpired:
-		return card.AuthExpired
-	}
-	return card.AuthUnknown
-}
+// cardAuth is an adapter's auth state in the card's vocabulary (card.AuthOf).
+func cardAuth(auth string) string { return card.AuthOf(auth) }
 
 // withAgentStatus puts Detect's answer for agent on the card: its agents[]
-// entry (version, auth) and its agent.* capability, consistent with each
-// other as the protocol requires, appended when the card lacked them.
+// entry (version, auth, the provider it talks to) and its agent.*
+// capability, consistent with each other as the protocol requires,
+// appended when the card lacked them.
 func withAgentStatus(c wire.Card, agent string, st agents.Status) wire.Card {
 	auth := cardAuth(st.Auth)
 	// The owner's shape: SetCard projects the facts again before signing.
-	entry := wire.AgentInfo{Name: agent, Version: st.Version, Auth: auth}.WithFacts()
+	entry := wire.AgentInfo{Name: agent, Version: st.Version, Auth: auth, Provider: st.Provider}.WithFacts()
 	if i := slices.IndexFunc(c.Agents, func(a wire.AgentInfo) bool { return a.Name == agent }); i >= 0 {
 		entry.Profile, entry.Model, entry.Endpoint = c.Agents[i].Profile, c.Agents[i].Model, c.Agents[i].Endpoint
 		c.Agents[i] = entry

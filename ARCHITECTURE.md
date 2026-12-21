@@ -104,7 +104,7 @@ internal/jobs/         bbolt store: plans with their principal, jobs, per-job ev
 internal/store/       TTL GC over the job store (retention, M6); the bbolt store itself is internal/jobs
 internal/audit/       JSONL audit writer, hash-chained; verify
 internal/exec/        process runner, no shell unless the plan says so (`shell: true` → cmd.exe /d /s /c or /bin/sh -c; proc_unix.go: process group; proc_windows.go: job object with kill-on-close), lines to a sink, 1 MiB tails, full streams to artifact files; pumps that drain to EOF so a cancel or a long line never hangs Wait; `ResolveDir` (a symlink-aware cwd under the home) and `JoinArgs` (the CLI's argv as one command string)
-internal/agents/      the adapter boundary: Adapter, Session, Sink, Run, TurnError, Registry; codex/ (app-server stdio client over the schema bundle — a floor and a verified version, no ceiling: a newer minor runs with a note, since approval requests are read strictly — `Detect` from `codex --version` and `login status`, a stub-replayed fixture per test), claude/ (stream-json, bridge), acp/ (stdio); profile/ (runtime-override compiler: Codex `--config`, Claude environment); event normalization
+internal/agents/      the adapter boundary: Adapter, Session, Sink, Run, TurnError, Registry; codex/ (app-server stdio client over the schema bundle — a floor and a verified version, no ceiling: a newer minor runs with a note, since approval requests are read strictly — `Detect` from `codex --version`, the user's `config.toml` (`model_provider`, `env_key`: a third-party provider's key in the environment is the credential, and `login status` is not consulted) and `login status`, a stub-replayed fixture per test), claude/ (stream-json, bridge), acp/ (stdio); profile/ (runtime-override compiler: Codex `--config`, Claude environment); event normalization
 internal/transfer/    the target's store: manifests (hashed, refused whole for a sensitive path or a limit), confirming/receiving/committed/finalized, content-addressed chunks, verification and landing, signed pull URLs (file, chunk, bundle.tar), a pull's snapshot (`transfers/<id>/snap/`, copied while hashed, kept `pullTTL`, dropped least-recently-read over `storeMaxBytes`), the sweep (expired transfers, over-cap snapshots, orphan directories and chunk temporaries past an hour)
 internal/transferclient/  the proxy's transfer half: the walk into a manifest (.gitignore, .reeveignore, ignore globs, the secret deny list as excluded; symlinks refused), the upload of the missing chunks, the pull through signed URLs by job or by paths, verified before they land and resumable (`resume.go`: a partial `.<base>.<sha12>.part` beside the target, `Range`/`If-Range` against the ETag, the whole file's sha256 before anything lands, a `Progress` tick per MiB and a `Manifest` hook for a proxy answering while the bytes come)
 internal/discover/     mDNS (RFC 6762/6763, `github.com/grandcat/zeroconf`): the `_reeve._tcp` advertisement a non-loopback TLS listener sends (TXT node id, proto, name, ver; label `<name>-<node id prefix>`) and the browse that feeds the fleet cache, each peer pinned to the TXT node id and bounded (`fleet.MaxDiscovered`)
@@ -131,9 +131,10 @@ Rules:
 // internal/agents
 type Adapter interface {
     Name() string                                           // "codex", "claude", "acp:<binary>"
-    Detect(ctx context.Context) (AgentStatus, error)        // version and auth state, for the card
+    Detect(ctx context.Context, env Env) (Status, error)     // version and the credential a delegate run would use — the vendor's login, a provider's key or an API key in env, the environment a run would get; one judgment for the card, doctor and the delegate pre-flight
     Start(ctx context.Context, s Session, sink Sink) (Run, error)
 }
+type Keying interface { Keys(env Env) []string }              // the half an adapter adds when it reads a credential from a variable of its own choosing: the names a held secret is passed under without a profile naming it
 type Session struct {
     Worktree, Task, Resume string
     Timeout       time.Duration

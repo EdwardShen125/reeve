@@ -26,9 +26,14 @@ const (
 )
 
 // Detect never starts a turn: it runs the vendor's own version and auth
-// status commands, each bounded by ctx.
-func (a Adapter) Detect(ctx context.Context) (agents.Status, error) {
-	out, err := a.run(ctx, "--version")
+// status commands in env — the environment a delegate run would get —
+// each bounded by ctx. The credential question is the vendor's to answer:
+// `claude auth status` reads its settings.json and its environment, and
+// knows an API key, a gateway's auth token or a cloud provider there is a
+// login. It only sees what a delegate would see when it runs in env, the
+// profile's variables and the held secrets included.
+func (a Adapter) Detect(ctx context.Context, env agents.Env) (agents.Status, error) {
+	out, err := a.run(ctx, env, "--version")
 	if err != nil {
 		if ctx.Err() != nil {
 			return agents.Status{}, ctx.Err()
@@ -53,7 +58,7 @@ func (a Adapter) Detect(ctx context.Context) (agents.Status, error) {
 	}
 	// `claude auth status --json` exits 0 whether or not it is logged in;
 	// the answer is its loggedIn field.
-	out, err = a.run(ctx, "auth", "status", "--json")
+	out, err = a.run(ctx, env, "auth", "status", "--json")
 	if ctx.Err() != nil {
 		return agents.Status{}, ctx.Err()
 	}
@@ -65,11 +70,25 @@ func (a Adapter) Detect(ctx context.Context) (agents.Status, error) {
 	switch {
 	case jerr == nil && auth.LoggedIn:
 		st.Auth = agents.AuthReady
+		st.Provider = auth.APIProvider
 		if auth.AuthMethod != "" {
 			st.Detail = "logged in via " + auth.AuthMethod
 		}
+		// Which variable the credential came from, when one of the three
+		// is in the environment: the name a held secret would be under.
+		// The vendor's login is the way in only when none of that is: it
+		// reports a gateway's auth token as oauth_token, the method a
+		// subscription's token has, so the environment decides.
+		for _, k := range (Adapter{}).Keys(env) {
+			if env[k] != "" {
+				st.EnvKey = k
+				break
+			}
+		}
+		st.ViaLogin = st.EnvKey != "ANTHROPIC_API_KEY" && st.EnvKey != "ANTHROPIC_AUTH_TOKEN" && auth.AuthMethod != "api_key" && auth.AuthMethod != "third_party"
 	case jerr == nil:
 		st.Auth = agents.AuthLoginRequired
+		st.Provider = auth.APIProvider
 		st.Detail = "not logged in; run `claude auth login`"
 	case err == nil:
 		st.Detail = truncate("claude auth status: " + strings.TrimSpace(out))
@@ -83,6 +102,14 @@ func (a Adapter) Detect(ctx context.Context) (agents.Status, error) {
 	return st, nil
 }
 
+// Keys are the environment variables Claude Code reads a credential from:
+// the vendor's API key, a gateway's auth token and the long-lived token
+// `claude setup-token` writes. A held secret under one of them is passed
+// to a run without a profile naming it.
+func (a Adapter) Keys(agents.Env) []string {
+	return []string{"ANTHROPIC_API_KEY", "ANTHROPIC_AUTH_TOKEN", "CLAUDE_CODE_OAUTH_TOKEN"}
+}
+
 // authStatus is `claude auth status --json`.
 type authStatus struct {
 	LoggedIn    bool   `json:"loggedIn"`
@@ -90,11 +117,12 @@ type authStatus struct {
 	APIProvider string `json:"apiProvider"`
 }
 
-// run runs one short claude command to completion with ctx as its ceiling
-// and returns its combined output.
-func (a Adapter) run(ctx context.Context, args ...string) (string, error) {
+// run runs one short claude command to completion in env, with ctx as its
+// ceiling, and returns its combined output.
+func (a Adapter) run(ctx context.Context, env agents.Env, args ...string) (string, error) {
 	// #nosec G204 -- the binary is the adapter's own name and the args are the vendor's fixed version and auth status commands.
 	cmd := exec.CommandContext(ctx, a.binary(), args...)
+	cmd.Env = env.List()
 	k, err := prepare(cmd)
 	if err != nil {
 		return "", err

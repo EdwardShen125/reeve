@@ -108,7 +108,7 @@ type probeAdapter struct {
 
 func (p *probeAdapter) Name() string { return p.name }
 
-func (p *probeAdapter) Detect(context.Context) (agents.Status, error) {
+func (p *probeAdapter) Detect(context.Context, agents.Env) (agents.Status, error) {
 	p.detects.Add(1)
 	p.mu.Lock()
 	defer p.mu.Unlock()

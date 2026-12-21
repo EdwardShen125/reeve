@@ -182,13 +182,17 @@ type CardPolicy struct {
 	TransferMaxBytes int64    `json:"transferMaxBytes"`
 }
 
-// AgentInfo is a coding agent installed on the machine. profile, model and
-// endpoint follow the tier rule described on Capability: present, null for
-// a default, on an owner's card (WithFacts); absent on every other tier.
+// AgentInfo is a coding agent installed on the machine. provider is who
+// the agent talks to as its own configuration names it (codex's
+// model_provider, Claude Code's apiProvider), absent when Detect could
+// not tell. profile, model and endpoint follow the tier rule described on
+// Capability: present, null for a default, on an owner's card (WithFacts);
+// absent on every other tier.
 type AgentInfo struct {
 	Name     string `json:"name"`
 	Version  string `json:"version,omitempty"`
 	Auth     string `json:"auth"`
+	Provider string `json:"provider,omitempty"`
 	Profile  string `json:"profile,omitempty"`
 	Model    string `json:"model,omitempty"`
 	Endpoint string `json:"endpoint,omitempty"`

@@ -13,20 +13,24 @@ import (
 	"github.com/EdwardShen125/reeve/internal/config"
 	"github.com/EdwardShen125/reeve/internal/identity"
 	"github.com/EdwardShen125/reeve/internal/probe"
+	"github.com/EdwardShen125/reeve/internal/secrets"
 	"github.com/EdwardShen125/reeve/internal/wire"
 )
 
 // prober returns the function that produces this machine's unsigned card.
-// A probe that runs out of context returns partial facts and an error; the
-// error is passed on, so serve and the refresh loop keep the last complete
-// card instead of building one from them.
-func prober(cfg *config.Config, key ed25519.PrivateKey, reg *agents.Registry) func(context.Context) (wire.Card, error) {
+// The agents are detected in the environment a delegate run would get,
+// which the profiles and the secret store shape: profiles answers it as
+// it stands now (the file's and the overlay's), store may be nil. A probe
+// that runs out of context returns partial facts and an error; the error
+// is passed on, so serve and the refresh loop keep the last complete card
+// instead of building one from them.
+func prober(cfg *config.Config, key ed25519.PrivateKey, reg *agents.Registry, profiles func() map[string]config.Profile, store secrets.Store) func(context.Context) (wire.Card, error) {
 	return func(ctx context.Context) (wire.Card, error) {
 		facts, err := probe.Collect(ctx, probe.Options{})
 		if err != nil {
 			return wire.Card{}, err
 		}
-		facts = detectAgents(ctx, reg, facts)
+		facts = detectAgents(ctx, reg, facts, profiles(), store)
 		return card.Build(card.BuildInput{
 			NodeID:           identity.NodeID(key.Public()),
 			Name:             cfg.Node.Name,
@@ -52,7 +56,9 @@ func newProbeCmd() *cobra.Command {
 			if err != nil {
 				return err
 			}
-			c, err := prober(cfg, key, agentRegistry())(cmd.Context())
+			// The file's profiles shape what Detect sees; the secret store
+			// is not opened for a probe — doctor is the one that reads it.
+			c, err := prober(cfg, key, agentRegistry(), func() map[string]config.Profile { return cfg.AgentProfiles }, nil)(cmd.Context())
 			if err != nil {
 				return err
 			}

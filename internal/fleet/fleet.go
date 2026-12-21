@@ -584,7 +584,7 @@ func hasControl(c wire.Card) bool {
 		strs = append(strs, k, v)
 	}
 	for _, a := range c.Agents {
-		strs = append(strs, a.Name, a.Version, a.Auth, a.Profile, a.Model, a.Endpoint)
+		strs = append(strs, a.Name, a.Version, a.Auth, a.Provider, a.Profile, a.Model, a.Endpoint)
 	}
 	return slices.ContainsFunc(strs, func(s string) bool { return strings.ContainsAny(s, controlChars) })
 }

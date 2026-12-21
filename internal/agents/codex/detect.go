@@ -27,10 +27,16 @@ const (
 	VerifiedVersion = "0.179.0" // the newest the schema bundle was generated from
 )
 
-// Detect never starts a turn: it runs the vendor's own version and login
-// commands, each bounded by ctx.
-func (a Adapter) Detect(ctx context.Context) (agents.Status, error) {
-	out, err := a.run(ctx, "--version")
+// Detect never starts a turn: it reads the user's config.toml, then runs
+// the vendor's own version and login commands in env — the environment a
+// delegate run would get — each bounded by ctx. The credential question
+// is answered the way codex answers it at request time, not the way
+// `codex login status` does: that command reads auth.json alone, and so
+// answers "Not logged in" on a node whose model_provider is a third
+// party's with its key in the environment, and on one with only
+// OPENAI_API_KEY set — nodes where a delegate runs as it is.
+func (a Adapter) Detect(ctx context.Context, env agents.Env) (agents.Status, error) {
+	out, err := a.run(ctx, env, "--version")
 	if err != nil {
 		if ctx.Err() != nil {
 			return agents.Status{}, ctx.Err()
@@ -49,17 +55,52 @@ func (a Adapter) Detect(ctx context.Context) (agents.Status, error) {
 			Detail:  fmt.Sprintf("codex-cli %s is older than the app-server protocol the adapter speaks (>= %s); upgrade codex", ver, MinVersion),
 		}, nil
 	}
-	st := agents.Status{Installed: true, Version: ver, Auth: agents.AuthUnknown}
+	st := agents.Status{Installed: true, Version: ver, Auth: agents.AuthUnknown, Provider: openaiProvider}
 	if newerMinor(ver, VerifiedVersion) {
 		st.Note = fmt.Sprintf("codex-cli %s is newer than the adapter's verified %s; delegate runs and reads approval requests strictly, and one of an unknown shape ends the turn", ver, VerifiedVersion)
 	}
-	out, err = a.run(ctx, "login", "status")
+	pc := a.providerConfig(env)
+	st.Provider = pc.provider
+	if !pc.defined {
+		// A config codex refuses to start with; a delegate would end the
+		// same way, so this is not ready.
+		st.Detail = fmt.Sprintf("config.toml names model_provider %q but defines no model_providers.%s; codex refuses to start with it", pc.provider, pc.provider)
+		return st, nil
+	}
+	if pc.provider != openaiProvider {
+		// The vendor's login is beside the point here: the provider's
+		// key, read from the environment at request time, is the
+		// credential, and a provider with no env_key needs none.
+		st.EnvKey = pc.envKey
+		switch {
+		case pc.envKey == "":
+			st.Auth = agents.AuthReady
+			st.Detail = "provider " + pc.provider + ", which needs no key"
+		case env[pc.envKey] != "":
+			st.Auth = agents.AuthReady
+			st.Detail = "provider " + pc.provider + "; its key is in " + pc.envKey
+		default:
+			st.Auth = agents.AuthSecretMissing
+			st.Detail = "provider " + pc.provider + " reads its key from " + pc.envKey + ", which the environment does not have; reeve secret set " + pc.envKey + ", or the variable in the daemon's environment"
+		}
+		return st, nil
+	}
+	out, err = a.run(ctx, env, "login", "status")
 	text := strings.TrimSpace(out)
 	switch {
 	case err == nil:
-		st.Auth = agents.AuthReady
+		// Logged in, or an API key in auth.json: either is a credential
+		// the vendor's own storage holds, and the line itself is not
+		// repeated — it may hold a key prefix.
+		st.Auth, st.ViaLogin = agents.AuthReady, true
 	case ctx.Err() != nil:
 		return agents.Status{}, ctx.Err()
+	case env["OPENAI_API_KEY"] != "":
+		// Codex reads OPENAI_API_KEY at request time when auth.json holds
+		// nothing; `login status` does not look at the environment.
+		st.Auth = agents.AuthReady
+		st.EnvKey = "OPENAI_API_KEY"
+		st.Detail = "OPENAI_API_KEY in the environment"
 	case exitStatus(err) >= 0:
 		st.Auth = agents.AuthLoginRequired
 		if text == "" {
@@ -72,11 +113,12 @@ func (a Adapter) Detect(ctx context.Context) (agents.Status, error) {
 	return st, nil
 }
 
-// run runs one short codex command to completion with ctx as its ceiling
-// and returns its combined output.
-func (a Adapter) run(ctx context.Context, args ...string) (string, error) {
+// run runs one short codex command to completion in env, with ctx as its
+// ceiling, and returns its combined output.
+func (a Adapter) run(ctx context.Context, env agents.Env, args ...string) (string, error) {
 	// #nosec G204 -- the binary is the adapter's own name and the args are the vendor's fixed version and login commands.
 	cmd := exec.CommandContext(ctx, a.binary(), args...)
+	cmd.Env = env.List()
 	k, err := prepare(cmd)
 	if err != nil {
 		return "", err

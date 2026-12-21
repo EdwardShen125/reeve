@@ -236,18 +236,18 @@ func bridgeConfig(t *testing.T, rec stubRecord) (socket, token string) {
 func TestDetectReadsVersionAndLogin(t *testing.T) {
 	rec := stubbed(t, "")
 	_ = rec
-	st, err := (Adapter{}).Detect(context.Background())
+	st, err := (Adapter{}).Detect(context.Background(), probeEnv(t, nil))
 	if err != nil {
 		t.Fatal(err)
 	}
-	want := agents.Status{Installed: true, Version: "2.1.296", Auth: agents.AuthReady, Detail: "logged in via claude.ai"}
+	want := agents.Status{Installed: true, Version: "2.1.296", Auth: agents.AuthReady, Provider: "firstParty", ViaLogin: true, Detail: "logged in via claude.ai"}
 	if st != want {
 		t.Fatalf("Detect = %+v, want %+v", st, want)
 	}
 
 	// `auth status` exits 0 either way; loggedIn says.
 	t.Setenv("REEVE_CLAUDE_STUB_AUTH", `{"loggedIn":false,"authMethod":"none","apiProvider":"firstParty"}`)
-	st, err = (Adapter{}).Detect(context.Background())
+	st, err = (Adapter{}).Detect(context.Background(), probeEnv(t, nil))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -258,7 +258,7 @@ func TestDetectReadsVersionAndLogin(t *testing.T) {
 	// Claude Code 2.1 exits 1 on a logged-out status; the JSON is what
 	// says, or every logged-out machine would read "unknown".
 	t.Setenv("REEVE_CLAUDE_STUB_AUTH_EXIT", "1")
-	st, err = (Adapter{}).Detect(context.Background())
+	st, err = (Adapter{}).Detect(context.Background(), probeEnv(t, nil))
 	if err != nil || !st.Installed || st.Auth != agents.AuthLoginRequired {
 		t.Fatalf("logged out with exit 1: %+v %v", st, err)
 	}
@@ -267,13 +267,13 @@ func TestDetectReadsVersionAndLogin(t *testing.T) {
 	// A newer patch of the verified minor speaks the same protocol, and
 	// so does a newer patch: installed, no note.
 	t.Setenv("REEVE_CLAUDE_STUB_VERSION", "2.1.330 (Claude Code)")
-	if st, err = (Adapter{}).Detect(context.Background()); err != nil || !st.Installed || st.Note != "" {
+	if st, err = (Adapter{}).Detect(context.Background(), probeEnv(t, nil)); err != nil || !st.Installed || st.Note != "" {
 		t.Fatalf("2.1.330: %+v %v", st, err)
 	}
 	// A newer minor: installed, with the note naming the verified version
 	// — the adapter denies what it cannot read, it does not refuse.
 	t.Setenv("REEVE_CLAUDE_STUB_VERSION", "2.2.1 (Claude Code)")
-	st, err = (Adapter{}).Detect(context.Background())
+	st, err = (Adapter{}).Detect(context.Background(), probeEnv(t, nil))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -282,27 +282,27 @@ func TestDetectReadsVersionAndLogin(t *testing.T) {
 	}
 	// Below the floor: not installed, and the detail names the floor.
 	t.Setenv("REEVE_CLAUDE_STUB_VERSION", "2.0.9 (Claude Code)")
-	st, _ = (Adapter{}).Detect(context.Background())
+	st, _ = (Adapter{}).Detect(context.Background(), probeEnv(t, nil))
 	if st.Installed || !strings.Contains(st.Detail, MinVersion) {
 		t.Fatalf("2.0.9: %+v", st)
 	}
 	// Not a version at all.
 	t.Setenv("REEVE_CLAUDE_STUB_VERSION", "claude: command not found")
-	st, err = (Adapter{}).Detect(context.Background())
+	st, err = (Adapter{}).Detect(context.Background(), probeEnv(t, nil))
 	if err != nil || st.Installed || !strings.Contains(st.Detail, "not X.Y.Z") {
 		t.Fatalf("a non-version: %+v %v", st, err)
 	}
 	// An older CLI without `auth status`: installed, auth unknown.
 	t.Setenv("REEVE_CLAUDE_STUB_VERSION", "2.1.296 (Claude Code)")
 	t.Setenv("REEVE_CLAUDE_STUB_AUTH_FAIL", "1")
-	st, err = (Adapter{}).Detect(context.Background())
+	st, err = (Adapter{}).Detect(context.Background(), probeEnv(t, nil))
 	if err != nil || !st.Installed || st.Auth != agents.AuthUnknown || !strings.Contains(st.Detail, "auth status") {
 		t.Fatalf("no auth status: %+v %v", st, err)
 	}
 
 	// The binary is not there at all.
 	t.Setenv("PATH", t.TempDir())
-	st, err = (Adapter{}).Detect(context.Background())
+	st, err = (Adapter{}).Detect(context.Background(), probeEnv(t, nil))
 	if err != nil || st.Installed || st.Auth != agents.AuthUnknown || !strings.Contains(st.Detail, "claude") {
 		t.Fatalf("a missing binary: %+v %v", st, err)
 	}
@@ -310,7 +310,7 @@ func TestDetectReadsVersionAndLogin(t *testing.T) {
 	// Bounded by ctx: a canceled Detect answers the ctx error.
 	ctx, cancel := context.WithCancel(context.Background())
 	cancel()
-	if _, err := (Adapter{}).Detect(ctx); !errors.Is(err, context.Canceled) {
+	if _, err := (Adapter{}).Detect(ctx, probeEnv(t, nil)); !errors.Is(err, context.Canceled) {
 		t.Fatalf("a canceled Detect: %v", err)
 	}
 }

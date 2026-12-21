@@ -12,7 +12,7 @@ import (
 type fakeAdapter struct{ name string }
 
 func (f fakeAdapter) Name() string { return f.name }
-func (f fakeAdapter) Detect(context.Context) (Status, error) {
+func (f fakeAdapter) Detect(context.Context, Env) (Status, error) {
 	return Status{Installed: true}, nil
 }
 
