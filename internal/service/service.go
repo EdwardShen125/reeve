@@ -44,6 +44,13 @@ type Definition struct {
 	// gave one; empty means the daemon reads <Home>/config/reeve.yaml as
 	// `reeve serve` does.
 	Listen string
+	// Conhost is the console host the Windows task starts the daemon
+	// through, an absolute path (ConsoleHost): `conhost.exe --headless
+	// <Binary> serve …`, so the daemon's console opens no window at
+	// logon and at every restart. Empty, the task runs the daemon
+	// directly and its console window shows (taskdefinition.go). Nothing
+	// reads it on the other platforms.
+	Conhost string
 }
 
 // Result is what Install, Uninstall and Status answer.
@@ -84,8 +91,8 @@ func (d Definition) args() []string {
 
 // validate refuses a definition no manager can run, before anything is
 // written: a relative binary path (the manager's cwd is not the
-// installer's), a relative or empty data root, a listen address that is
-// not host:port.
+// installer's), a relative or empty data root, a relative console host,
+// a listen address that is not host:port.
 func (d Definition) validate() error {
 	if d.Binary == "" {
 		return errors.New("service: no binary to run: the reeve that installs the service is its binary")
@@ -98,6 +105,9 @@ func (d Definition) validate() error {
 	}
 	if !filepath.IsAbs(d.Home) {
 		return fmt.Errorf("service: the data root %q is not absolute", d.Home)
+	}
+	if d.Conhost != "" && !filepath.IsAbs(d.Conhost) {
+		return fmt.Errorf("service: the console host path %q is not absolute", d.Conhost)
 	}
 	if d.Listen != "" {
 		if _, _, err := net.SplitHostPort(d.Listen); err != nil {

@@ -463,7 +463,7 @@ Landed: cards, placement, exec and delegate with approval routing, manifest-firs
 
 Open:
 
-- The Windows install from a non-elevated terminal and the upgrade handoff under its task, on a real machine: the task is registered from the Task Scheduler's XML with its logon trigger scoped to the user (the `/SC ONLOGON` form is refused to a non-elevated token). The first real machine (a Chinese Windows) refused the XML in UTF-8 (`cannot switch encoding`), so the file is UTF-16 LE with a byte-order mark and the Windows runner hands the real schtasks the file; the registration from a non-elevated terminal there, and the restart under the task, are still to be seen (the restart has run on macOS and Linux).
+- The Windows install from a non-elevated terminal and the upgrade handoff under its task, on a real machine: the task is registered from the Task Scheduler's XML with its logon trigger scoped to the user (the `/SC ONLOGON` form is refused to a non-elevated token). The first real machine (a Chinese Windows) refused the XML in UTF-8 (`cannot switch encoding`), so the file is UTF-16 LE with a byte-order mark and the Windows runner hands the real schtasks the file; the registration from a non-elevated terminal there, and the restart under the task, are still to be seen (the restart has run on macOS and Linux). The task starts the daemon through `conhost.exe --headless` — the Task Scheduler has no hidden-window setting, and a task run without the user logged on would leave the owner's session — so no console window opens at logon or at a restart; the first real machine checked it by hand, and an install by 0.11.0 or earlier keeps its window until `reeve service install` runs once more.
 
 ## License
 

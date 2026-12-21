@@ -465,7 +465,7 @@ minisign -Vm manifest.json -P <the key line>
 
 未完成：
 
-- 真机 Windows 上从非提升终端安装，以及任务下的升级交接：任务由 Task Scheduler 的 XML 注册，登录触发器限定到用户（`/SC ONLOGON` 形式会被非提升令牌拒绝）。第一台真机（中文 Windows）拒收了 UTF-8 的 XML（`cannot switch encoding`），所以文件改为带 BOM 的 UTF-16 LE，Windows runner 会把文件交给真 schtasks；真机上非提升终端的注册和任务下的重启还没看到结果（重启在 macOS 和 Linux 上跑过）。
+- 真机 Windows 上从非提升终端安装，以及任务下的升级交接：任务由 Task Scheduler 的 XML 注册，登录触发器限定到用户（`/SC ONLOGON` 形式会被非提升令牌拒绝）。第一台真机（中文 Windows）拒收了 UTF-8 的 XML（`cannot switch encoding`），所以文件改为带 BOM 的 UTF-16 LE，Windows runner 会把文件交给真 schtasks；真机上非提升终端的注册和任务下的重启还没看到结果（重启在 macOS 和 Linux 上跑过）。任务通过 `conhost.exe --headless` 拉起 daemon——Task Scheduler 没有隐藏窗口的设置，而「用户未登录也运行」会离开 owner 的会话——所以登录和每次重启都不再弹出控制台窗口；第一台真机手工验过，0.11.0 及更早装的要多跑一次 `reeve service install` 才换掉带窗口的任务。
 
 ## 许可证
 

@@ -75,11 +75,16 @@ func windowsFixture(t *testing.T) (Definition, *servicetest.Stubs) {
 // xmlPath is where Install writes the task's XML under the root.
 func xmlPath(d Definition) string { return filepath.Join(d.Home, taskFile) }
 
-// wantXML fails unless the XML at path is the fixture, in UTF-16 LE
-// with the mark, with its placeholders filled for d.
+// wantXML fails unless the XML at path is the fixture for d, in UTF-16
+// LE with the mark, with its placeholders filled for d: the headless
+// form when d names a console host, the direct one otherwise.
 func wantXML(t *testing.T, d Definition, path string) {
 	t.Helper()
 	want := fixtureXML(t)
+	if d.Conhost != "" {
+		want = fixtureNamedXML(t, "reeve-task-headless.xml")
+		want = strings.ReplaceAll(want, "@CONHOST@", d.Conhost)
+	}
 	// The fixture carries `--listen @LISTEN@`; an install without a
 	// listen address has no --listen word at all (the daemon's own
 	// default), and the addresses the tests use need no quotes.
@@ -106,14 +111,21 @@ func wantXML(t *testing.T, d Definition, path string) {
 // (`The task XML is malformed. (1,40): cannot switch encoding`). The
 // test runs where REEVE_REAL_SCHTASKS is 1, the Windows CI runner with
 // the real schtasks and no stub on its PATH: it registers the XML
-// under a name of its own, reads the task back, and deletes it. The
-// action is whoami, which takes `serve --home` for the error it is if
-// the minute's trigger fires before the task is gone.
+// under a name of its own, reads the task back, and deletes it — in
+// the shape that ships, the daemon started through the machine's own
+// conhost.exe. The action is whoami, which takes `serve --home` for
+// the error it is if the minute's trigger fires before the task is
+// gone. That no window opens is a desktop's to say, not a runner's:
+// the first real machine checked it by hand (conhost --headless, no
+// window in thirty seconds).
 func TestTheRealSchtasksTakesTheXML(t *testing.T) {
 	if os.Getenv("REEVE_REAL_SCHTASKS") != "1" {
 		t.Skip("REEVE_REAL_SCHTASKS is not 1: not the machine with the real schtasks")
 	}
-	d := Definition{Binary: filepath.Join(os.Getenv("SystemRoot"), "System32", "whoami.exe"), Home: filepath.Join(t.TempDir(), "reeve-data")}
+	d := Definition{Binary: filepath.Join(os.Getenv("SystemRoot"), "System32", "whoami.exe"), Home: filepath.Join(t.TempDir(), "reeve-data"), Conhost: ConsoleHost(os.Getenv("SystemRoot"))}
+	if d.Conhost == "" {
+		t.Fatal("the Windows runner has no conhost.exe under its SystemRoot")
+	}
 	path := xmlPath(d)
 	if err := os.MkdirAll(filepath.Dir(path), 0o700); err != nil {
 		t.Fatal(err)
@@ -136,8 +148,8 @@ func TestTheRealSchtasksTakesTheXML(t *testing.T) {
 	if err != nil {
 		t.Fatalf("schtasks /Query: %v\n%s%s", err, stdout, stderr)
 	}
-	if text := strings.ReplaceAll(stdout, "\x00", ""); !strings.Contains(strings.ToLower(text), strings.ToLower(d.Binary)) {
-		t.Fatalf("the task as the scheduler keeps it names no %s:\n%s", d.Binary, text)
+	if text := strings.ReplaceAll(stdout, "\x00", ""); !strings.Contains(strings.ToLower(text), strings.ToLower(d.Binary)) || !strings.Contains(strings.ToLower(text), "conhost.exe") {
+		t.Fatalf("the task as the scheduler keeps it names neither %s nor the console host:\n%s", d.Binary, text)
 	}
 }
 
@@ -188,11 +200,14 @@ func TestInstallEndsTheOldInstanceRegistersTheXMLAndRunsIt(t *testing.T) {
 }
 
 // A --listen goes into the XML's arguments after the data root; loopback
-// needs no firewall rule, so netsh is never asked; and a definition no
-// scheduler can run is refused before anything runs.
+// needs no firewall rule, so netsh is never asked; the console host the
+// definition names is the Exec's command, so the XML Install writes is
+// the headless fixture; and a definition no scheduler can run is
+// refused before anything runs.
 func TestInstallCarriesTheListenAddressAndRefusesABadDefinition(t *testing.T) {
 	def, stubs := windowsFixture(t)
 	def.Listen = "127.0.0.1:4747"
+	def.Conhost = `C:\Windows\System32\conhost.exe`
 	stubs.Answer(0, "", "", "/Create")
 	stubs.Answer(0, "", "", "/Run")
 	stubs.Answer(0, listTask, "", "/Query")

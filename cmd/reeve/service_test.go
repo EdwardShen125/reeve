@@ -4,6 +4,7 @@ import (
 	"errors"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"testing"
 
@@ -54,8 +55,22 @@ func TestServiceInstallPrintsTheFacts(t *testing.T) {
 		t.Fatalf("output:\n%s\nwant:\n%s", out, want)
 	}
 	root, _ := filepath.Abs("/Users/x/reeve-data")
-	if len(*got) != 1 || (*got)[0] != (service.Definition{Binary: thisBinary(t), Home: root, Listen: "127.0.0.1:4748"}) {
+	if len(*got) != 1 || (*got)[0].Binary != thisBinary(t) || (*got)[0].Home != root || (*got)[0].Listen != "127.0.0.1:4748" {
 		t.Fatalf("definitions: %+v", *got)
+	}
+	// On Windows the definition names the machine's console host, an
+	// existing absolute path, so the task opens no window; elsewhere
+	// nothing is named.
+	conhost := (*got)[0].Conhost
+	if runtime.GOOS == "windows" {
+		if !filepath.IsAbs(conhost) || filepath.Base(conhost) != "conhost.exe" {
+			t.Fatalf("the console host on Windows: %q", conhost)
+		}
+		if _, err := os.Stat(conhost); err != nil {
+			t.Fatalf("the console host named is not there: %v", err)
+		}
+	} else if conhost != "" {
+		t.Fatalf("a console host off Windows: %q", conhost)
 	}
 	// Without --listen the daemon reads its config; without --home the
 	// default root is $REEVE_HOME, absolute; a relative one is made

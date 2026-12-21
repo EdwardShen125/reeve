@@ -46,6 +46,7 @@ func TestDefinitionArgsAndValidation(t *testing.T) {
 		{Definition{Binary: bin}, "no data root"},
 		{Definition{Binary: bin, Home: "reeve"}, "\"reeve\" is not absolute"},
 		{Definition{Binary: bin, Home: home, Listen: "4747"}, "is not host:port"},
+		{Definition{Binary: bin, Home: home, Conhost: "conhost.exe"}, "\"conhost.exe\" is not absolute"},
 	} {
 		err := tc.def.validate()
 		if err == nil || !strings.Contains(err.Error(), tc.want) {

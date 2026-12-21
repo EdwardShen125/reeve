@@ -53,18 +53,78 @@ func utf16LE(text string) []byte {
 // with it a comparison of the wrong bytes.
 func fixtureXML(t *testing.T) string {
 	t.Helper()
-	b, err := os.ReadFile(filepath.Join("testdata", "reeve-task.xml")) // #nosec G304 -- the task fixture under testdata, by its fixed name
+	return fixtureNamedXML(t, "reeve-task.xml")
+}
+
+// fixtureNamedXML is a task fixture under testdata by its name, as
+// fixtureXML reads it.
+func fixtureNamedXML(t *testing.T, name string) string {
+	t.Helper()
+	b, err := os.ReadFile(filepath.Join("testdata", name)) // #nosec G304 -- the task fixtures under testdata, by their fixed names
 	if err != nil {
 		t.Fatal(err)
 	}
 	if len(b) < 2 || b[0] != 0xff || b[1] != 0xfe {
-		t.Fatalf("the fixture opens with % x, want the UTF-16 LE mark ff fe", b[:min(2, len(b))])
+		t.Fatalf("%s opens with % x, want the UTF-16 LE mark ff fe", name, b[:min(2, len(b))])
 	}
 	units := make([]uint16, (len(b)-2)/2)
 	for i := range units {
 		units[i] = uint16(b[2+2*i]) | uint16(b[3+2*i])<<8
 	}
 	return string(utf16.Decode(units))
+}
+
+// The task a machine with a console host gets is compared byte for
+// byte with testdata/reeve-task-headless.xml: the Exec's command is
+// conhost.exe under the SystemRoot and its arguments `--headless
+// <binary> serve …`, so the daemon's console opens no window at logon
+// and at every restart — the binary is still a console program, the
+// CLI's output untouched. A binary path with a space in it is one word
+// on that command line; with no console host the task is the direct
+// form of the fixture above.
+func TestTheTaskStartsThroughAHeadlessConsoleHost(t *testing.T) {
+	def := Definition{Binary: `C:\reeve\reeve.exe`, Home: `C:\reeve-data`, Listen: "0.0.0.0:4747", Conhost: `C:\Windows\System32\conhost.exe`}
+	sid := "S-1-5-21-1-2-3-1001"
+	at := time.Date(2026, 12, 20, 9, 0, 0, 0, time.UTC)
+	want := fixtureNamedXML(t, "reeve-task-headless.xml")
+	for ph, v := range map[string]string{"@CONHOST@": def.Conhost, "@BINARY@": def.Binary, "@HOME@": def.Home, "@LISTEN@": def.Listen, "@SID@": sid, "@START@": "2026-12-20T09:00:00"} {
+		want = strings.ReplaceAll(want, ph, v)
+	}
+	if got := taskXMLBytes(taskXML(def, sid, at)); !bytes.Equal(got, utf16LE(want)) {
+		t.Fatalf("the task's XML:\n%s\nwant:\n%s", taskXML(def, sid, at), want)
+	}
+	def.Binary = `C:\reeve bin\reeve.exe`
+	if got := taskXML(def, sid, at); !strings.Contains(got, "<Arguments>--headless &#34;C:\\reeve bin\\reeve.exe&#34; serve --home") {
+		t.Fatalf("the binary is not one word on the console host's command line:\n%s", got)
+	}
+	def.Conhost = ""
+	if got := taskXML(def, sid, at); strings.Contains(got, "headless") || !strings.Contains(got, "<Command>"+def.Binary+"</Command>") {
+		t.Fatalf("with no console host the daemon is the Exec's own command:\n%s", got)
+	}
+}
+
+// The console host is conhost.exe under the SystemRoot when the file is
+// there, and nothing otherwise: no SystemRoot, or a root without the
+// file, leaves the task its direct form rather than naming a host that
+// is not there.
+func TestConsoleHostIsTheFileUnderTheSystemRootOrNothing(t *testing.T) {
+	if ConsoleHost("") != "" {
+		t.Fatal("a console host without a SystemRoot")
+	}
+	root := t.TempDir()
+	if ConsoleHost(root) != "" {
+		t.Fatalf("a console host under %s, which has none", root)
+	}
+	p := filepath.Join(root, "System32", "conhost.exe")
+	if err := os.MkdirAll(filepath.Dir(p), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(p, []byte("not read"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if got := ConsoleHost(root); got != p {
+		t.Fatalf("the console host is %q, want %s", got, p)
+	}
 }
 
 // The XML file is UTF-16 LE with the mark and says so: the real

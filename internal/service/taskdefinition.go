@@ -36,6 +36,23 @@ package service
 //     nothing runs and is ignored when something does, so a crash or a
 //     self-update's stop is followed by a start within the minute (the
 //     handoff through the marker, daemon.Server.managed).
+//   - The Exec's command is the machine's conhost.exe with --headless
+//     and the daemon's command line after it, when the definition names
+//     one (ConsoleHost). reeve is a console program — one binary is the
+//     CLI too, so it is not built as a windowless one — and a console
+//     program started in the interactive session gets a console window:
+//     at every logon, at every restart, and closing it killed the
+//     daemon. The scheduler has no setting for a hidden window (Hidden
+//     hides the task from its own list), and a task that runs without
+//     the user logged on would leave the owner's session, where the
+//     agents' logins and the human's presence live. A headless console
+//     host gives the daemon its console and no window, and lives as
+//     long as the daemon does, so the one-instance policy reads the
+//     same. (Its exit code is its own 0, not the daemon's:
+//     microsoft/terminal#17178; the task's last result says nothing
+//     about why the daemon left.) The first real machine saw no window
+//     in thirty seconds of `conhost.exe --headless cmd /c "timeout /t
+//     30"`.
 //
 // The file's bytes are part of the definition (taskXMLBytes): schtasks
 // parses the encoding out of them before it reads a word, and the XML a
@@ -51,6 +68,8 @@ package service
 import (
 	"encoding/xml"
 	"net"
+	"os"
+	"path/filepath"
 	"strings"
 	"time"
 	"unicode/utf16"
@@ -68,13 +87,18 @@ const xmlHeader = `<?xml version="1.0" encoding="UTF-16"?>` + "\n"
 // scoped to sid, the minute's repetition from at on, the settings above,
 // and the action `serve --home <root>` (`--listen <addr>` when given) by
 // the installing binary's absolute path, quoted the way the scheduler's
-// command line reads it.
+// command line reads it — through the console host d names when it
+// names one.
 func taskXML(d Definition, sid string, at time.Time) string {
 	var b strings.Builder
 	b.WriteString(xmlHeader)
 	b.WriteString(`<Task version="1.2" xmlns="http://schemas.microsoft.com/windows/2004/02/mit/task">` + "\n")
 	b.WriteString("  <RegistrationInfo>\n    <Description>")
-	xmlEscape(&b, "reeve serve: the reeve daemon for "+d.Home+"; reeve service install wrote this task, re-run it to change the command")
+	description := "reeve serve: the reeve daemon for " + d.Home + "; reeve service install wrote this task, re-run it to change the command"
+	if d.Conhost != "" {
+		description = "reeve serve: the reeve daemon for " + d.Home + ", started through a console host with no window; reeve service install wrote this task, re-run it to change the command"
+	}
+	xmlEscape(&b, description)
 	b.WriteString("</Description>\n  </RegistrationInfo>\n")
 	b.WriteString("  <Triggers>\n")
 	b.WriteString("    <LogonTrigger>\n      <Enabled>true</Enabled>\n      <UserId>")
@@ -99,12 +123,35 @@ func taskXML(d Definition, sid string, at time.Time) string {
 	b.WriteString("    <IdleSettings>\n      <StopOnIdleEnd>false</StopOnIdleEnd>\n      <RestartOnIdle>false</RestartOnIdle>\n    </IdleSettings>\n")
 	b.WriteString("  </Settings>\n")
 	b.WriteString("  <Actions Context=\"Author\">\n    <Exec>\n      <Command>")
-	xmlEscape(&b, d.Binary)
+	command, arguments := d.Binary, taskArguments(d)
+	if d.Conhost != "" {
+		// The daemon's console without a window: the host's command line
+		// is the daemon's own after --headless, the binary one word.
+		command, arguments = d.Conhost, "--headless "+quoteArgument(d.Binary)+" "+taskArguments(d)
+	}
+	xmlEscape(&b, command)
 	b.WriteString("</Command>\n      <Arguments>")
-	xmlEscape(&b, taskArguments(d))
+	xmlEscape(&b, arguments)
 	b.WriteString("</Arguments>\n    </Exec>\n  </Actions>\n")
 	b.WriteString("</Task>\n")
 	return b.String()
+}
+
+// ConsoleHost is the console host the Windows task starts the daemon
+// through: conhost.exe under the SystemRoot when the file is there,
+// else "" and the task runs the daemon directly, with its window. A
+// machine without it has not been seen (every Windows since 7 ships
+// it), and a definition that names it is still validated for an
+// absolute path like the binary.
+func ConsoleHost(systemRoot string) string {
+	if systemRoot == "" {
+		return ""
+	}
+	p := filepath.Join(systemRoot, "System32", "conhost.exe")
+	if _, err := os.Stat(p); err != nil {
+		return ""
+	}
+	return p
 }
 
 // taskXMLBytes is the XML as the file schtasks reads: a UTF-16 LE byte

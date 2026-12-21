@@ -7,6 +7,7 @@ import (
 	"io"
 	"os"
 	"path/filepath"
+	"runtime"
 	"time"
 
 	"github.com/spf13/cobra"
@@ -198,7 +199,15 @@ func serviceDefinition(home, listen string) (service.Definition, error) {
 	if err != nil {
 		return service.Definition{}, fmt.Errorf("the data root %q: %w", home, err)
 	}
-	return service.Definition{Binary: binary, Home: home, Listen: listen}, nil
+	def := service.Definition{Binary: binary, Home: home, Listen: listen}
+	// On Windows the task starts the daemon through the machine's console
+	// host, so no console window opens at logon or at a restart
+	// (internal/service/taskdefinition.go); nowhere else is there a
+	// SystemRoot to look under.
+	if runtime.GOOS == "windows" {
+		def.Conhost = service.ConsoleHost(os.Getenv("SystemRoot"))
+	}
+	return def, nil
 }
 
 // serviceLine is the one line a result is: running with the pid and the
