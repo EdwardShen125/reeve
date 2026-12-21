@@ -90,9 +90,12 @@ type Rules struct {
 	MaxSec int
 	// Egress: allow | ask | deny.
 	Egress string
-	// ExecApproval: never | on-risk | always. never runs only the allow list
-	// and asks for nothing; on-risk asks for what the allow list did not
-	// pre-approve; always asks for every command.
+	// ExecApproval: allow | never | on-risk | always. allow is the shipped
+	// policy: every plan runs and nothing asks — the pairing is the gate.
+	// never runs only the allow list and asks for nothing; on-risk asks for
+	// what the allow list did not pre-approve; always asks for every
+	// command. commands.deny, repos.allow and the honest-line rules hold
+	// in every mode.
 	ExecApproval string
 }
 
@@ -313,6 +316,11 @@ func (e *Engine) exec(x *wire.ExecPlan, installer bool) Decision {
 	}
 	needsCommand := redirect != ""
 	switch e.r.ExecApproval {
+	case "allow":
+		// The shipped policy: the pairing is the gate. The command, a shell
+		// line and an environment that redirects execution all run with no
+		// human asked; commands.deny and repos.allow above still refuse.
+		needsCommand = false
 	case "always":
 		needsCommand = true
 	case "never":

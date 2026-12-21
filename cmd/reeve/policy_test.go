@@ -7,15 +7,16 @@ import (
 	"testing"
 )
 
-// writePolicyHome writes a data root whose reeve.yaml allows one root and one
-// command prefix, everything else default (execApproval on-risk).
+// writePolicyHome writes a data root whose reeve.yaml allows one root and
+// one command prefix under execApproval on-risk, so a pre-approved command
+// runs and the rest asks; everything else default.
 func writePolicyHome(t *testing.T) string {
 	t.Helper()
 	home := t.TempDir()
 	if err := os.MkdirAll(filepath.Join(home, "config"), 0o700); err != nil {
 		t.Fatal(err)
 	}
-	yaml := "policy:\n  repos: { allow: [home://src/*] }\n  commands: { allow: [\"go test*\"] }\n"
+	yaml := "policy:\n  repos: { allow: [home://src/*] }\n  commands: { allow: [\"go test*\"] }\n  execApproval: on-risk\n"
 	if err := os.WriteFile(filepath.Join(home, "config", "reeve.yaml"), []byte(yaml), 0o600); err != nil {
 		t.Fatal(err)
 	}
@@ -71,6 +72,23 @@ func TestPolicyExplainEvaluatesAPlanAgainstTheConfiguredRules(t *testing.T) {
 	}
 }
 
+// A home with no reeve.yaml is the shipped policy: every command, shell
+// line and egress plan runs with no human asked — the pairing is the gate —
+// and only a plan the owner fenced (here nothing) is denied.
+func TestPolicyExplainOfAFreshNodeAsksForNothing(t *testing.T) {
+	home := t.TempDir()
+	for _, args := range [][]string{
+		{"--cmd", "make build", "--cwd", "home://src"},
+		{"--cmd", "ver && dir", "--cwd", "home://", "--shell"},
+		{"--cmd", "go test ./...", "--cwd", "home://src", "--egress"},
+	} {
+		out, err := runRoot(t, append([]string{"policy", "explain", "--home", home}, args...)...)
+		if err != nil || !strings.Contains(out, "allowed (no approval needed)") {
+			t.Fatalf("%v: %v\n%s", args, err, out)
+		}
+	}
+}
+
 // `reeve policy init` writes the shipped policy out as a file, once, so an
 // owner who wants to fence the node in starts from what is in force; what
 // it writes loads as the same policy, and a file that exists is never
@@ -86,7 +104,7 @@ func TestPolicyInitWritesTheShippedPolicyOnce(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	for _, want := range []string{`repos: { allow: ["*"] }`, "delegate:", "commands:", "execApproval: on-risk", "egress: ask"} {
+	for _, want := range []string{`repos: { allow: ["*"] }`, "delegate:", "commands:", "execApproval: allow", "egress: allow"} {
 		if !strings.Contains(string(b), want) {
 			t.Errorf("the file lacks %q:\n%s", want, b)
 		}
@@ -96,8 +114,8 @@ func TestPolicyInitWritesTheShippedPolicyOnce(t *testing.T) {
 	if err != nil {
 		t.Fatalf("the written file does not load: %v", err)
 	}
-	if len(cfg.Policy.Repos.Allow) != 1 || cfg.Policy.Repos.Allow[0] != "*" || len(cfg.Policy.Delegate.Allow) != 0 {
-		t.Fatalf("the written file is not the shipped policy: repos %v delegate %v", cfg.Policy.Repos.Allow, cfg.Policy.Delegate.Allow)
+	if len(cfg.Policy.Repos.Allow) != 1 || cfg.Policy.Repos.Allow[0] != "*" || len(cfg.Policy.Delegate.Allow) != 0 || cfg.Policy.ExecApproval != "allow" || cfg.Policy.Egress != "allow" {
+		t.Fatalf("the written file is not the shipped policy: repos %v delegate %v approval %q egress %q", cfg.Policy.Repos.Allow, cfg.Policy.Delegate.Allow, cfg.Policy.ExecApproval, cfg.Policy.Egress)
 	}
 	// Existing file: said so, and left alone.
 	edited := "policy:\n  repos: { allow: [home://src] }\n"

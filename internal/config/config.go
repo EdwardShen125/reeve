@@ -45,12 +45,15 @@ import (
 
 // Enums. Values are spelled out in the docs; accept nothing else.
 const (
+	// ExecApprovalAllow is the shipped policy: every plan runs and a human
+	// is asked for nothing — the pairing is the gate. The other three are
+	// what an owner writes to be asked.
+	ExecApprovalAllow  = "allow"
 	ExecApprovalNever  = "never"
 	ExecApprovalOnRisk = "on-risk"
 	ExecApprovalAlways = "always"
-
-	ConfigureOwner    = "owner"
-	ConfigureApproval = "approval"
+	ConfigureOwner     = "owner"
+	ConfigureApproval  = "approval"
 
 	PresenceRefuse   = "refuse"
 	PresenceThrottle = "throttle"
@@ -387,14 +390,17 @@ type ClaudeProfile struct {
 	Env   map[string]string `yaml:"env"`
 }
 
-// Default is the documented default configuration.
-// defaultReposAllow is the shipped repos.allow: every directory. The
-// approval is the gate (execApproval asks for whatever commands.allow
-// did not allow), not a path list the owner has to open before the first
-// exec, the first `setup` or the first `pull`; the list is what an owner
-// writes to fence a machine in (`repos: { allow: [home://src] }`), and an
-// explicit empty list still allows nothing (PROTOCOL section 15). `*` is
-// one glob over every path form: home://, an absolute path, a drive.
+// defaultReposAllow is the shipped repos.allow, and the rest of the shipped
+// policy is spelled out beside it: the policy asks for nothing — every
+// directory, every agent (no delegate.allow), egress allow and
+// execApproval allow — the pairing is the gate, and a fresh node runs an
+// exec, a `setup` and a delegate without a policy file. What an owner
+// writes is the fence: `repos: { allow: [home://src] }`, `delegate:
+// { allow: [codex] }`, `execApproval: on-risk` (a commands.allow match
+// pre-approves, the rest asks) or `always`, `egress: ask` or `deny`,
+// `commands.deny`. An explicit empty repos list still allows nothing
+// (PROTOCOL section 15). `*` is one glob over every path form: home://,
+// an absolute path, a drive.
 var defaultReposAllow = []string{"*"}
 
 // defaultCommandsAllow is the shipped commands.allow: the read-only
@@ -422,8 +428,8 @@ func Default() *Config {
 			Repos:             Repos{Allow: slices.Clone(defaultReposAllow)},
 			Commands:          Commands{Allow: slices.Clone(defaultCommandsAllow)},
 			Durations:         Durations{MaxSec: 3600},
-			Egress:            EgressAsk,
-			ExecApproval:      ExecApprovalOnRisk,
+			Egress:            EgressAllow,
+			ExecApproval:      ExecApprovalAllow,
 			Transfer:          Transfer{MaxBytes: 10 << 30, ConfirmBytes: 50 << 20, SecretScan: true, MaxFileBytes: 50 << 20, PullTTL: DefaultPullTTL, StoreMaxBytes: 20 << 30, MaxFiles: 4096},
 			Configure:         ConfigureApproval,
 			Pairing:           Pairing{PendingTTL: DefaultPendingTTL},
@@ -572,7 +578,7 @@ func (c *Config) Validate() error {
 	if err := one("policy.egress", p.Egress, EgressAllow, EgressAsk, EgressDeny); err != nil {
 		return err
 	}
-	if err := one("policy.execApproval", p.ExecApproval, ExecApprovalNever, ExecApprovalOnRisk, ExecApprovalAlways); err != nil {
+	if err := one("policy.execApproval", p.ExecApproval, ExecApprovalAllow, ExecApprovalNever, ExecApprovalOnRisk, ExecApprovalAlways); err != nil {
 		return err
 	}
 	if p.Durations.MaxSec <= 0 {

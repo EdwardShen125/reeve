@@ -66,7 +66,7 @@ flowchart TD
 |---|---|
 | 编排器不知道机器有什么，靠猜选目标 | 每台机器一张签名的卡片，实时探测：OS、工具链、装了哪些 agent、登没登录、GPU、负载、键盘前有没有人。`place` 按过滤器选，并给出选中的理由 |
 | shell 绕过了目标机上的 agent；它的登录、规则、审批要在编排器的提示词里重造 | `delegate` 把目标交给那个 agent，无头运行，用它自己的登录和规则；它的权限提示回到你的终端。任何编排器对任何 agent |
-| SSH key 全有或全无；远程运行要么无人监督要么不试 | 默认拒绝、四道门、绑定到方案哈希的审批，由目标机上的守护进程强制执行，外加哈希链审计日志 |
+| SSH key 全有或全无；远程运行要么无人监督要么不试 | 目标机上四道门——配对、surface、节点策略、策略要问时的人——由守护进程强制执行，审批绑定到方案哈希，外加哈希链审计日志；出厂策略对已配对的 owner 全开，名单才是围栏 |
 | 每台机器的 env 文件里都复制了 API key，还会出现在对话记录里 | 秘密放在目标机的系统钥匙串，由 profile 按名引用，永不作为工具参数、卡片、事件或日志行出现 |
 | 一个厂商中继，或者某个 overlay 是前提条件 | 任何能连到机器的 IP 网络。网络自带身份就用它（Tailscale 节点身份、mTLS），否则一次性配对、token 密封送达。没有中继 |
 | 每台机器手工安装、登录、升级 | 一行安装；`doctor` 指出缺什么，`setup` 经审批装上厂商的 agent；minisign 签名的自升级把正在跑的作业带过重启；`upgrade --rollback` 可以撤销 |
@@ -147,9 +147,9 @@ reeve setup
 reeve doctor
 ```
 
-然后在任何项目里打开 Claude Code 或 Codex，让它在本机的 `home://src` 跑 `go version`。它调用 `exec`；`go version` 是预批准的，作业直接跑，输出回到 agent 的回答里。让它跑 `uname -a`：请求——命令、目录、选项——直接在你客户端自己的对话框里弹出来，就在那次 `exec` 调用里（Claude Code 的终端和 Codex 的 TUI 会画它）；你选「允许一次」，同一个调用接着跑完并把输出带回来，这一来一回里没有 agent。在不画对话框的客户端里，`exec` 回的是 `approval_required`：agent 把请求摆给你，等你一句话；你说「允许一次」，它调用 `approve`，作业才跑。跑过什么都有记录：`reeve jobs`、`reeve job <id> --events`、`reeve audit verify`。
+然后在任何项目里打开 Claude Code 或 Codex，让它在本机的 `home://src` 跑 `go version`。它调用 `exec`，出厂策略下作业直接跑——什么都不问：配对才是闸，每个命令、每个目录、每个 agent 都开着，直到你把它们圈起来。想看审批那一路，在 `config/reeve.yaml` 里写上 `execApproval: on-risk`（`reeve policy init` 会把文件给你写出来），再让它跑 `uname -a`：请求——命令、目录、选项——直接在你客户端自己的对话框里弹出来，就在那次 `exec` 调用里（Claude Code 的终端和 Codex 的 TUI 会画它）；你选「允许一次」，同一个调用接着跑完并把输出带回来，这一来一回里没有 agent。在不画对话框的客户端里，`exec` 回的是 `approval_required`：agent 把请求摆给你，等你一句话；你说「允许一次」，它调用 `approve`，作业才跑。两种情况跑过什么都有记录：`reeve jobs`、`reeve job <id> --events`、`reeve audit verify`。
 
-`home://src` 是你家目录下的一个目录；换成你有的——cwd 必须真实存在。默认每个目录都对 exec、`pull` 和 `setup` 开放（`repos.allow: ["*"]`）：审批才是闸，`commands.allow` 里的条目是跳过它的方式。`git status/log/diff`、`ls`、`dir`、`ver`、`whoami`、`go version`、`dotnet --version` 和 `node --version` 出厂预批（带 shell 控制字符的命令行永远不预批）；你写的 `commands.allow` 追加在它们之后，`commands.deny` 可以去掉其中一条。一条每轮都要问你的命令，对话框里有第三个选择——「本次会话都允许」：daemon 只为那个目录里的那条命令记住它，记在审计里，直到它重启或八小时过去；要永久，靠 `commands.allow` 的条目。默认 `exec` 把命令行拆成词、不起 shell；传 `shell: true`（或 `reeve exec --shell`）就把整行交给平台 shell——Windows 上是 `cmd.exe`，别处是 `/bin/sh`——给 Windows 的 `ver`、`dir` 这类内建命令，给管道和 `&&`。这样的行除非 `commands.allow` 里有一条一字不差地写着它，否则都会问；带通配符的条目永远不预批它，因为前缀看不见 `&&` 后面的东西。要把一台机器圈起来，写 `repos: { allow: [home://src] }`：其他目录都会以 `repos.allow` 被拒，列表为空时 `doctor` 会这么说，列表把 `home://` 漏掉时也会（`narrow`）——那会拒掉每一条不写 cwd 的 exec。`delegate` 默认同样是开的：不写 `policy.delegate.allow`，节点上每个 agent 都可以接任务（配对、`delegate` surface、agent 自己的检测都已经问过），`delegate: { allow: [codex] }` 是你收窄它的方式——名单里没有一个是节点上有的 agent，delegate 就关着，`doctor` 会点名。`reeve policy init` 把出厂策略一次性写成 `config/reeve.yaml`，作为收窄的起点。每个键都在 [PROTOCOL.md](PROTOCOL.md)。
+`home://src` 是你家目录下的一个目录；换成你有的——cwd 必须真实存在。默认每个目录都对 exec、`pull` 和 `setup` 开放（`repos.allow: ["*"]`），而且什么都不问：`execApproval: allow` 和 `egress: allow` 出厂即开，配对才是闸，拿到 `exec` surface 的已配对主体可以在节点上跑任何命令。你写下去的才是围栏。`execApproval: on-risk` 对每一条 `commands.allow` 没预批的命令都问——`git status/log/diff`、`ls`、`dir`、`ver`、`whoami`、`go version`、`dotnet --version` 和 `node --version` 出厂预批（带 shell 控制字符的命令行永远不预批），你写的 `commands.allow` 追加在它们之后，`commands.deny` 可以去掉其中一条——`always` 对每条命令都问；`egress: ask` 在方案需要联网时问；`commands.deny`、`repos.allow`、`delegate.allow` 直接拒。在 `on-risk` 下，一条每轮都要问你的命令，对话框里有第三个选择——「本次会话都允许」：daemon 只为那个目录里的那条命令记住它，记在审计里，直到它重启或八小时过去；要永久，靠 `commands.allow` 的条目。默认 `exec` 把命令行拆成词、不起 shell；传 `shell: true`（或 `reeve exec --shell`）就把整行交给平台 shell——Windows 上是 `cmd.exe`，别处是 `/bin/sh`——给 Windows 的 `ver`、`dir` 这类内建命令，给管道和 `&&`。在 `on-risk` 下，这样的行除非 `commands.allow` 里有一条一字不差地写着它，否则都会问；带通配符的条目永远不预批它，因为前缀看不见 `&&` 后面的东西。要把一台机器圈起来，写 `repos: { allow: [home://src] }`：其他目录都会以 `repos.allow` 被拒，列表为空时 `doctor` 会这么说，列表把 `home://` 漏掉时也会（`narrow`）——那会拒掉每一条不写 cwd 的 exec。`delegate` 默认同样是开的：不写 `policy.delegate.allow`，节点上每个 agent 都可以接任务（配对、`delegate` surface、agent 自己的检测都已经问过），`delegate: { allow: [codex] }` 是你收窄它的方式——名单里没有一个是节点上有的 agent，delegate 就关着，`doctor` 会点名。`reeve policy init` 把出厂策略一次性写成 `config/reeve.yaml`，作为收窄的起点。每个键都在 [PROTOCOL.md](PROTOCOL.md)。
 
 身边没有 agent 时，同样的门也可以从终端走——CLI 是兜底，也是所有者的工具：配对、在另一个终端审批、升级：
 
@@ -386,7 +386,7 @@ sequenceDiagram
 
 ## 安全
 
-一个远程执行守护进程是僵尸网络的原始材料，所以默认值就是产品：默认拒绝，每个调用在目标机上过四道门。审批绑定到精确方案的哈希，决定必须点名请求提供的选项之一，没有 skip-permissions 的后路。
+一个远程执行守护进程是僵尸网络的原始材料，所以这几道门就是产品：陌生人只拿到一张裁剪过的卡片，别的没有；已配对的主体只拿到它被授予的 surface，而且受节点策略约束；策略要问的方案，由人对着精确方案的哈希来批。所有者配对过的节点上，出厂策略什么都不问——配对才是闸——围栏是所有者写下去的：`execApproval: on-risk` 或 `always`、`egress: ask`、`commands.deny`、`repos.allow`、`delegate.allow`。决定必须点名请求提供的选项之一，没有 skip-permissions 的后路。
 
 ```mermaid
 flowchart TD

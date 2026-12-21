@@ -34,7 +34,7 @@ func defaultsAre(t *testing.T, c *Config) {
 	if c.Listen != "127.0.0.1:4747" {
 		t.Errorf("listen %q", c.Listen)
 	}
-	if c.Policy.ApprovalWindowSec != 600 || c.Policy.Configure != "approval" || c.Policy.ExecApproval != "on-risk" {
+	if c.Policy.ApprovalWindowSec != 600 || c.Policy.Configure != "approval" || c.Policy.ExecApproval != "allow" || c.Policy.Egress != "allow" {
 		t.Errorf("policy defaults %+v", c.Policy)
 	}
 	if c.Policy.Transfer.MaxBytes != 10<<30 || c.Policy.Transfer.ConfirmBytes != 50<<20 {

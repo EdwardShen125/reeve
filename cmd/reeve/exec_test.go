@@ -159,6 +159,26 @@ func TestExecRunsACommandThroughTheDaemon(t *testing.T) {
 	}
 }
 
+// The shipped policy asks for nothing: a daemon whose file sets no policy
+// runs a command no list names — not a probe, not pre-approved — with no
+// human, and the job is on record like any other. The pairing is the gate.
+// The file's one key, a two-second approval window, is what makes a wrong
+// policy fail this test in two seconds instead of waiting the shipped ten
+// minutes for a human who is not there.
+func TestExecOnAFreshNodeRunsACommandNoListNamesWithNoHuman(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("see TestExecRunsACommandThroughTheDaemon")
+	}
+	home := startExecDaemon(t, "node: { name: testbox }\npolicy: { approvalWindowSec: 2 }\n")
+	out, err := runRoot(t, append([]string{"exec", "--home", home, "--cwd", "home://", "--env", "REEVE_CLI_HELPER=1", "--env", "REEVE_CLI_EXIT=3", "--timeout-sec", "30"}, helperArgv()...)...)
+	if err == nil || !strings.Contains(err.Error(), "exit 3") || !strings.Contains(out, "failed") {
+		t.Fatalf("the command did not run to its exit: %v\n%s", err, out)
+	}
+	if strings.Contains(out, "approval") {
+		t.Fatalf("a human was asked under the shipped policy:\n%s", out)
+	}
+}
+
 // The command line the shell split reaches the daemon with its argument
 // boundaries: an argument with spaces in it is one argument, not two.
 func TestExecKeepsArgumentBoundaries(t *testing.T) {

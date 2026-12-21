@@ -105,10 +105,10 @@ const shippedPolicy = `# reeve's policy for this node, written out as the shippe
 # to the shipped read-only probes, and commands.deny takes out of either.
 policy:
   repos: { allow: ["*"] }   # every directory; e.g. [home://src] for ~/src only
-  commands: { allow: [] }   # e.g. ["dotnet build*", "npm test*"]
+  commands: { allow: [] }   # pre-approved under execApproval on-risk; e.g. ["dotnet build*", "npm test*"]
   delegate: { allow: [] }   # empty: every agent on this node; e.g. [codex]
-  execApproval: on-risk     # never | on-risk | always
-  egress: ask               # allow | ask | deny
+  execApproval: allow       # allow = nothing asks; never = allow list only | on-risk = the rest asks | always
+  egress: allow             # allow | ask | deny
 `
 
 // `reeve policy init` writes the shipped policy to <home>/config/reeve.yaml

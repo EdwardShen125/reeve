@@ -109,7 +109,7 @@ func newExecCmd() *cobra.Command {
 	f.StringSliceVar(&env, "env", nil, "KEY=VALUE for the child (repeatable)")
 	f.IntVar(&timeoutSec, "timeout-sec", 0, "kill the command after this many seconds")
 	f.BoolVar(&egress, "egress", false, "the command needs network egress")
-	f.BoolVar(&shell, "shell", false, "hand the line to the platform shell whole (cmd.exe on Windows, /bin/sh elsewhere): a shell builtin, a pipe or an &&; the line then asks unless commands.allow names it exactly")
+	f.BoolVar(&shell, "shell", false, "hand the line to the platform shell whole (cmd.exe on Windows, /bin/sh elsewhere): a shell builtin, a pipe or an &&; under execApproval on-risk or always such a line asks unless commands.allow names it exactly")
 	return cmd
 }
 

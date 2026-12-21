@@ -397,6 +397,45 @@ func TestAlwaysAsksForEverythingAndNeverRunsOnlyTheAllowList(t *testing.T) {
 	}
 }
 
+// Gate 4, allow — the shipped policy: the pairing is the gate, and a human
+// is asked for nothing. Every command runs, whether or not a list names it;
+// a shell line runs; an environment that redirects execution runs; egress
+// under allow asks nothing. What still refuses is what the owner wrote:
+// commands.deny, repos.allow — and the rules that keep an audited plain
+// line honest (a control character, a batch script) hold in every mode,
+// since allow says who decides, not what a line means.
+func TestAllowAsksForNothing(t *testing.T) {
+	r := Rules{Repos: []string{"*"}, Egress: "allow", ExecApproval: "allow", MaxSec: 3600}
+	e := New(r)
+	for _, p := range []wire.Plan{
+		execPlan("./scripts/release.sh", "home://src"),
+		execPlan("powershell -NoProfile -EncodedCommand qwJv", "home://"),
+		func() wire.Plan { p := execPlan("ver && dir", "home://"); p.Exec.Shell = true; return p }(),
+		func() wire.Plan { p := execPlan("go test", "home://src"); p.Exec.Egress = true; return p }(),
+		func() wire.Plan {
+			p := execPlan("go test", "home://src")
+			p.Exec.Env = map[string]string{"PATH": "/tmp/bin"}
+			return p
+		}(),
+	} {
+		d := e.Evaluate(paired, p)
+		mustAllow(t, d)
+		if d.NeedsApproval || len(d.ApprovalKinds) != 0 {
+			t.Fatalf("%+v still asks: %v", p.Exec, d.ApprovalKinds)
+		}
+	}
+	// The owner's fence and the honest-line rules hold.
+	r.CommandsDeny = []string{"rm *"}
+	mustDeny(t, New(r).Evaluate(owner, execPlan("rm -rf build", "home://src")), "commands.deny")
+	r.CommandsDeny = nil
+	r.Repos = []string{"home://src/*"}
+	mustDeny(t, New(r).Evaluate(owner, execPlan("ls", "home://private")), "repos.allow")
+	mustDeny(t, e.Evaluate(owner, execPlan("go test; rm -rf /", "home://src")), "commands.shell")
+	mustDeny(t, e.Evaluate(owner, execPlan("build.bat", "home://src")), "commands.shell")
+	// The surface gate is still the surface gate.
+	mustDeny(t, e.Evaluate(wire.Principal{Subject: "ed19:0b77ccdd", Kind: "paired", Source: "pairing"}, execPlan("ls", "home://")), "surface.exec")
+}
+
 // Egress: deny is a denial; allow asks nothing.
 func TestEgressDenyIsADenialAndAllowAsksNothing(t *testing.T) {
 	r := rules()
