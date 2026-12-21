@@ -525,12 +525,42 @@ func TestTheDecisionCarriesTheEffectiveTimeout(t *testing.T) {
 	}
 }
 
-// Default deny: with nothing configured, nothing runs and the denial names
-// the rule to fix.
+// Default deny for exec: with nothing configured, nothing runs and the
+// denial names the rule to fix. Delegate is open without a list — the
+// target's installed check and the agent's own permission requests are the
+// gates that stay — but a repository it names still needs a root.
 func TestNothingConfiguredAllowsNothing(t *testing.T) {
 	e := New(Rules{Egress: "ask", ExecApproval: "on-risk"})
 	mustDeny(t, e.Evaluate(owner, execPlan("go test", "home://src")), "repos.allow")
-	mustDeny(t, e.Evaluate(owner, wire.Plan{Op: "delegate", Delegate: &wire.DelegatePlan{Agent: "codex", Repo: "home://src"}}), "delegate.allow")
+	mustDeny(t, e.Evaluate(owner, wire.Plan{Op: "delegate", Delegate: &wire.DelegatePlan{Agent: "codex", Repo: "home://src"}}), "repos.allow")
+	mustAllow(t, e.Evaluate(owner, wire.Plan{Op: "delegate", Delegate: &wire.DelegatePlan{Agent: "codex"}}))
+}
+
+// The bug this pins: a node paired with the delegate surface, its codex
+// detected and ready, still answered "policy denied: delegate.allow" on a
+// fresh install, because the shipped policy left the list empty and an
+// empty list allowed nothing — a third ask of the same question, after
+// the pairing and the surface. With no list every agent passes the gate
+// (the daemon refuses one the target does not have), `*` says the same in
+// a file, and a list is the fence: exactly the agents it names, a glob
+// being a name, not a pattern.
+func TestDelegateAllowEmptyIsEveryAgent(t *testing.T) {
+	open := New(Rules{Repos: []string{"*"}})
+	for _, agent := range []string{"codex", "claude", "acp:gemini"} {
+		mustAllow(t, open.Evaluate(owner, wire.Plan{Op: "delegate", Delegate: &wire.DelegatePlan{Agent: agent, Repo: "home://src/api"}}))
+	}
+	star := New(Rules{Repos: []string{"*"}, DelegateAllow: []string{"*"}})
+	mustAllow(t, star.Evaluate(owner, wire.Plan{Op: "delegate", Delegate: &wire.DelegatePlan{Agent: "claude"}}))
+	fence := New(Rules{Repos: []string{"*"}, DelegateAllow: []string{"codex"}})
+	mustAllow(t, fence.Evaluate(owner, wire.Plan{Op: "delegate", Delegate: &wire.DelegatePlan{Agent: "codex"}}))
+	mustDeny(t, fence.Evaluate(owner, wire.Plan{Op: "delegate", Delegate: &wire.DelegatePlan{Agent: "claude"}}), "delegate.allow")
+	glob := New(Rules{Repos: []string{"*"}, DelegateAllow: []string{"acp:*"}})
+	mustDeny(t, glob.Evaluate(owner, wire.Plan{Op: "delegate", Delegate: &wire.DelegatePlan{Agent: "acp:gemini"}}), "delegate.allow")
+	// The surface gate is not moved: a paired principal without the
+	// delegate surface is refused before the list is read.
+	mustDeny(t, open.Evaluate(paired, wire.Plan{Op: "delegate", Delegate: &wire.DelegatePlan{Agent: "codex"}}), "surface.exec")
+	granted := wire.Principal{Subject: "ed19:0b77ccdd", Kind: "paired", Source: "pairing", Surfaces: []string{"delegate"}}
+	mustAllow(t, open.Evaluate(granted, wire.Plan{Op: "delegate", Delegate: &wire.DelegatePlan{Agent: "codex"}}))
 }
 
 // A denial is a policy_denied error that names the rule, the detail and the

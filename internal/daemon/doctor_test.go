@@ -187,7 +187,9 @@ func TestDoctorIsCleanWhenNothingIsWrong(t *testing.T) {
 }
 
 // A file that allows no root refuses every exec plan; the finding names
-// the key, and goes away once a root is allowed.
+// the key, and goes away once a root is allowed. A list that leaves the
+// home out is said so too: an exec with no cwd runs in home:// and is
+// refused, though the installer's plan is not asked for a root.
 func TestDoctorNamesEmptyRoots(t *testing.T) {
 	ts := newAssistServer(t, identity.Chain{}, setupRules("allow", "on-risk"), (&fakeRunner{}).run, time.Minute)
 	register(ts, &probeAdapter{name: agentCodex, st: agents.Status{Installed: true, Version: "0.144.6", Auth: agents.AuthReady}})
@@ -203,9 +205,51 @@ func TestDoctorNamesEmptyRoots(t *testing.T) {
 	}
 	ts.s.opt.Config.Policy.Repos.Allow = []string{"home://src"}
 	r, _ = doctor(t, ts, false, nil)
-	for _, x := range r.Findings {
-		if x.Subject == subjectRepos {
-			t.Fatalf("still a finding with a root: %+v", x)
+	f = nil
+	for i := range r.Findings {
+		if r.Findings[i].Subject == subjectRepos {
+			f = &r.Findings[i]
+		}
+	}
+	if f == nil || f.State != stateNarrow || !strings.Contains(f.Fix, "home://") || !strings.Contains(f.Fix, "home://src") || !strings.Contains(f.Fix, "installer") {
+		t.Fatalf("a list without the home is not said so: %+v", f)
+	}
+	for _, roots := range [][]string{{"home://"}, {"*"}, {"home://src/*", "home://"}} {
+		ts.s.opt.Config.Policy.Repos.Allow = roots
+		r, _ = doctor(t, ts, false, nil)
+		for _, x := range r.Findings {
+			if x.Subject == subjectRepos {
+				t.Fatalf("still a finding with roots %v: %+v", roots, x)
+			}
+		}
+	}
+}
+
+// A delegate.allow that names no agent this node has closes delegate with
+// a denial that does not say why; the finding names the list, the agents
+// the node has, and the way out. The shipped policy — no list — is every
+// agent, and a list that names one of them is a fence, not a finding.
+func TestDoctorNamesADelegateListNoAgentMatches(t *testing.T) {
+	ts := newAssistServer(t, identity.Chain{}, setupRules("allow", "on-risk"), (&fakeRunner{}).run, time.Minute)
+	register(ts, &probeAdapter{name: agentCodex, st: agents.Status{Installed: true, Version: "0.144.6", Auth: agents.AuthReady}})
+	ts.s.opt.Config.Policy.Delegate.Allow = []string{"claude", "acp:gemini"}
+	r, _ := doctor(t, ts, false, nil)
+	var f *Finding
+	for i := range r.Findings {
+		if r.Findings[i].Subject == subjectDelegate {
+			f = &r.Findings[i]
+		}
+	}
+	if f == nil || f.State != stateEmpty || !strings.Contains(f.Fix, "claude, acp:gemini") || !strings.Contains(f.Fix, "codex") || !strings.Contains(f.Fix, "leave the list out") {
+		t.Fatalf("delegate finding %+v (all: %+v)", f, r.Findings)
+	}
+	for _, list := range [][]string{nil, {}, {"*"}, {"codex"}, {"codex", "claude"}} {
+		ts.s.opt.Config.Policy.Delegate.Allow = list
+		r, _ = doctor(t, ts, false, nil)
+		for _, x := range r.Findings {
+			if x.Subject == subjectDelegate {
+				t.Fatalf("still a finding with the list %v: %+v", list, x)
+			}
 		}
 	}
 }

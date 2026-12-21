@@ -58,4 +58,60 @@ func TestPolicyExplainEvaluatesAPlanAgainstTheConfiguredRules(t *testing.T) {
 	if err == nil || !strings.Contains(err.Error(), "unknown flag: --timeoutSec") {
 		t.Fatalf("the old spelling still parses: %v", err)
 	}
+
+	// A delegate plan with no delegate.allow in the file: every agent, so
+	// codex is allowed and only the repository is asked about.
+	out, err = runRoot(t, "policy", "explain", "--home", home, "--delegate", "codex", "--repo", "home://src/api")
+	if err != nil || !strings.Contains(out, "allowed (no approval needed)") {
+		t.Fatalf("delegate with no list: %v\n%s", err, out)
+	}
+	_, err = runRoot(t, "policy", "explain", "--home", home, "--delegate", "codex", "--repo", "home://private")
+	if err == nil || !strings.Contains(err.Error(), "policy denied: repos.allow") {
+		t.Fatalf("a delegate repository outside the roots is not explained as denied: %v", err)
+	}
+}
+
+// `reeve policy init` writes the shipped policy out as a file, once, so an
+// owner who wants to fence the node in starts from what is in force; what
+// it writes loads as the same policy, and a file that exists is never
+// touched.
+func TestPolicyInitWritesTheShippedPolicyOnce(t *testing.T) {
+	home := t.TempDir()
+	out, err := runRoot(t, "policy", "init", "--home", home)
+	if err != nil || !strings.Contains(out, "wrote") {
+		t.Fatalf("init: %v\n%s", err, out)
+	}
+	path := filepath.Join(home, "config", "reeve.yaml")
+	b, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, want := range []string{`repos: { allow: ["*"] }`, "delegate:", "commands:", "execApproval: on-risk", "egress: ask"} {
+		if !strings.Contains(string(b), want) {
+			t.Errorf("the file lacks %q:\n%s", want, b)
+		}
+	}
+	fi, err := os.Stat(path)
+	if err != nil || fi.Mode().Perm() != 0o600 {
+		t.Fatalf("mode %v %v", fi, err)
+	}
+	cfg, _, err := loadConfig(home)
+	if err != nil {
+		t.Fatalf("the written file does not load: %v", err)
+	}
+	if len(cfg.Policy.Repos.Allow) != 1 || cfg.Policy.Repos.Allow[0] != "*" || len(cfg.Policy.Delegate.Allow) != 0 {
+		t.Fatalf("the written file is not the shipped policy: repos %v delegate %v", cfg.Policy.Repos.Allow, cfg.Policy.Delegate.Allow)
+	}
+	// Existing file: said so, and left alone.
+	edited := "policy:\n  repos: { allow: [home://src] }\n"
+	if err := os.WriteFile(path, []byte(edited), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	out, err = runRoot(t, "policy", "init", "--home", home)
+	if err != nil || !strings.Contains(out, "exists") {
+		t.Fatalf("second init: %v\n%s", err, out)
+	}
+	if b, _ = os.ReadFile(path); string(b) != edited {
+		t.Fatalf("the existing file was rewritten: %s", b)
+	}
 }

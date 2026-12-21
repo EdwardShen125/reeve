@@ -4,6 +4,7 @@
 package card
 
 import (
+	"slices"
 	"time"
 
 	"github.com/EdwardShen125/reeve/internal/agents"
@@ -26,20 +27,18 @@ type BuildInput struct {
 	NodeID           string
 	Name             string
 	Facts            probe.Facts
-	DelegateAllow    []string // policy.delegate.allow, copied onto the card as-is; empty means no agent may be delegated to
+	DelegateAllow    []string // policy.delegate.allow, copied onto the card as it is written; empty means every agent, which Delegates spells out as the agents on the card
 	TransferMaxBytes int64
 	Now              time.Time
 }
 
 // Build produces an unsigned card; Sign (sign.go) signs DigestBytes of it.
 // The card is conservative (ARCHITECTURE section 8): exec is false until an
-// exec handler exists, and delegate is exactly policy.delegate.allow.
+// exec handler exists, and delegate is what a delegate may name —
+// Delegates.
 func Build(in BuildInput) wire.Card {
 	f := in.Facts
-	delegate := in.DelegateAllow
-	if delegate == nil {
-		delegate = []string{}
-	}
+	delegate := Delegates(in.DelegateAllow, f.Agents)
 	zero := 0
 	c := wire.Card{
 		Schema:       wire.CardSchema,
@@ -70,6 +69,24 @@ func Build(in BuildInput) wire.Card {
 		c.Capabilities = append(c.Capabilities, wire.Capability{ID: CapPrefix + "agent." + a.Name, Version: a.Version, Status: AgentStatus(a.Auth), Auth: a.Auth})
 	}
 	return c
+}
+
+// Delegates is the list a card carries under policy.delegate: the agents a
+// delegate may name. With a configured list, the list as written; with
+// none, every agent among those given, sorted — the shipped policy, where
+// an empty list means every agent, spelled out so a reader of the card (a
+// proxy's place filter on policy.delegate, an older orchestrator) never
+// has to know that. Never nil.
+func Delegates(configured []string, agents []wire.AgentInfo) []string {
+	if len(configured) > 0 {
+		return slices.Clone(configured)
+	}
+	out := make([]string, 0, len(agents))
+	for _, a := range agents {
+		out = append(out, a.Name)
+	}
+	slices.Sort(out)
+	return out
 }
 
 // AgentStatus maps an agent's auth state to its capability status, which is

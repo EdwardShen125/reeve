@@ -277,7 +277,7 @@ policy:
   pairing: { pendingTTL: 1h }     # how long a pairing request waits for the owner; 1h by default, 1m at least (a startup error below that)
   repos:    { allow: [home://src/*] }  # replaces the shipped ["*"]; commands.allow adds to the shipped probes
   commands: { allow: ["dotnet *", "go test*", "npm *"], deny: ["rm -rf *"] }
-  delegate:  { default: codex, defaultProfile: gateway, allow: [codex, claude] }   # allow is exactly what the card's policy.delegate lists; empty = no delegation
+  delegate:  { default: codex, defaultProfile: gateway, allow: [codex, claude] }   # allow is a fence, exactly what the card's policy.delegate lists; empty = every agent, which the card spells out as its agents
   durations: { maxSec: 3600 }
   egress: ask                     # allow | ask | deny
   execApproval: on-risk           # never | on-risk | always; never = allow list only, no prompts; on-risk = the allow list is pre-approved, the rest asks

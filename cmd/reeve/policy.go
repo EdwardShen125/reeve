@@ -1,7 +1,11 @@
 package main
 
 import (
+	"errors"
 	"fmt"
+	"io/fs"
+	"os"
+	"path/filepath"
 	"strings"
 
 	"github.com/spf13/cobra"
@@ -85,8 +89,70 @@ func newPolicyCmd() *cobra.Command {
 	f.StringVar(&repo, "repo", "", "repository the delegate plan names")
 	policyCmd := &cobra.Command{
 		Use:   "policy",
-		Short: "The four gates: explain a verdict",
+		Short: "The four gates: explain a verdict, write the policy out",
 	}
-	policyCmd.AddCommand(explain)
+	policyCmd.AddCommand(explain, newPolicyInitCmd(&home))
 	return policyCmd
+}
+
+// shippedPolicy is what `policy init` writes: the shipped policy spelled
+// out as a file, so an owner who wants to fence the node in starts from
+// what is in force — nothing changes by the file existing. commands.allow
+// is left empty on purpose: a file's list adds to the shipped probes.
+const shippedPolicy = `# reeve's policy for this node, written out as the shipped defaults spell
+# it; nothing changes by this file existing. Edit it to fence the node in.
+# repos.allow and delegate.allow replace their defaults; commands.allow adds
+# to the shipped read-only probes, and commands.deny takes out of either.
+policy:
+  repos: { allow: ["*"] }   # every directory; e.g. [home://src] for ~/src only
+  commands: { allow: [] }   # e.g. ["dotnet build*", "npm test*"]
+  delegate: { allow: [] }   # empty: every agent on this node; e.g. [codex]
+  execApproval: on-risk     # never | on-risk | always
+  egress: ask               # allow | ask | deny
+`
+
+// `reeve policy init` writes the shipped policy to <home>/config/reeve.yaml
+// once: a fresh node needs no policy file to exec, set up or delegate, and
+// the file is where an owner narrows that, so it starts from what is in
+// force. A file that exists is never touched.
+func newPolicyInitCmd(home *string) *cobra.Command {
+	c := &cobra.Command{
+		Use:   "init",
+		Short: "Write the shipped policy to reeve.yaml, once, as the start of a narrower one",
+		Args:  cobra.NoArgs,
+		RunE: func(cmd *cobra.Command, _ []string) error {
+			root := *home
+			if root == "" {
+				var err error
+				if root, err = config.Home(); err != nil {
+					return err
+				}
+			}
+			out := cmd.OutOrStdout()
+			path := filepath.Join(root, "config", "reeve.yaml")
+			if err := os.MkdirAll(filepath.Dir(path), 0o700); err != nil {
+				return err
+			}
+			f, err := os.OpenFile(path, os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0o600) // #nosec G304 -- under the owner's own data root, the file never followed a symlink (O_EXCL)
+			if errors.Is(err, fs.ErrExist) {
+				fmt.Fprintf(out, "%s exists; not overwritten\n", path)
+				return nil
+			}
+			if err != nil {
+				return err
+			}
+			_, werr := f.WriteString(shippedPolicy)
+			cerr := f.Close()
+			if werr != nil {
+				return werr
+			}
+			if cerr != nil {
+				return cerr
+			}
+			fmt.Fprintf(out, "wrote %s: the shipped policy, written out; edit it to fence the node in\n", path)
+			return nil
+		},
+	}
+	c.Flags().StringVar(home, "home", "", "data root (default $REEVE_HOME or ~/reeve)")
+	return c
 }

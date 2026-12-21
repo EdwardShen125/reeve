@@ -149,7 +149,7 @@ reeve doctor
 
 然后在任何项目里打开 Claude Code 或 Codex，让它在本机的 `home://src` 跑 `go version`。它调用 `exec`；`go version` 是预批准的，作业直接跑，输出回到 agent 的回答里。让它跑 `uname -a`：请求——命令、目录、选项——直接在你客户端自己的对话框里弹出来，就在那次 `exec` 调用里（Claude Code 的终端和 Codex 的 TUI 会画它）；你选「允许一次」，同一个调用接着跑完并把输出带回来，这一来一回里没有 agent。在不画对话框的客户端里，`exec` 回的是 `approval_required`：agent 把请求摆给你，等你一句话；你说「允许一次」，它调用 `approve`，作业才跑。跑过什么都有记录：`reeve jobs`、`reeve job <id> --events`、`reeve audit verify`。
 
-`home://src` 是你家目录下的一个目录；换成你有的——cwd 必须真实存在。默认每个目录都对 exec、`pull` 和 `setup` 开放（`repos.allow: ["*"]`）：审批才是闸，`commands.allow` 里的条目是跳过它的方式。`git status/log/diff`、`ls`、`dir`、`ver`、`whoami`、`go version`、`dotnet --version` 和 `node --version` 出厂预批（带 shell 控制字符的命令行永远不预批）；你写的 `commands.allow` 追加在它们之后，`commands.deny` 可以去掉其中一条。一条每轮都要问你的命令，对话框里有第三个选择——「本次会话都允许」：daemon 只为那个目录里的那条命令记住它，记在审计里，直到它重启或八小时过去；要永久，靠 `commands.allow` 的条目。默认 `exec` 把命令行拆成词、不起 shell；传 `shell: true`（或 `reeve exec --shell`）就把整行交给平台 shell——Windows 上是 `cmd.exe`，别处是 `/bin/sh`——给 Windows 的 `ver`、`dir` 这类内建命令，给管道和 `&&`。这样的行除非 `commands.allow` 里有一条一字不差地写着它，否则都会问；带通配符的条目永远不预批它，因为前缀看不见 `&&` 后面的东西。要把一台机器圈起来，写 `repos: { allow: [home://src] }`：其他目录都会以 `repos.allow` 被拒，列表为空时 `doctor` 会这么说。每个键都在 [PROTOCOL.md](PROTOCOL.md)。
+`home://src` 是你家目录下的一个目录；换成你有的——cwd 必须真实存在。默认每个目录都对 exec、`pull` 和 `setup` 开放（`repos.allow: ["*"]`）：审批才是闸，`commands.allow` 里的条目是跳过它的方式。`git status/log/diff`、`ls`、`dir`、`ver`、`whoami`、`go version`、`dotnet --version` 和 `node --version` 出厂预批（带 shell 控制字符的命令行永远不预批）；你写的 `commands.allow` 追加在它们之后，`commands.deny` 可以去掉其中一条。一条每轮都要问你的命令，对话框里有第三个选择——「本次会话都允许」：daemon 只为那个目录里的那条命令记住它，记在审计里，直到它重启或八小时过去；要永久，靠 `commands.allow` 的条目。默认 `exec` 把命令行拆成词、不起 shell；传 `shell: true`（或 `reeve exec --shell`）就把整行交给平台 shell——Windows 上是 `cmd.exe`，别处是 `/bin/sh`——给 Windows 的 `ver`、`dir` 这类内建命令，给管道和 `&&`。这样的行除非 `commands.allow` 里有一条一字不差地写着它，否则都会问；带通配符的条目永远不预批它，因为前缀看不见 `&&` 后面的东西。要把一台机器圈起来，写 `repos: { allow: [home://src] }`：其他目录都会以 `repos.allow` 被拒，列表为空时 `doctor` 会这么说，列表把 `home://` 漏掉时也会（`narrow`）——那会拒掉每一条不写 cwd 的 exec。`delegate` 默认同样是开的：不写 `policy.delegate.allow`，节点上每个 agent 都可以接任务（配对、`delegate` surface、agent 自己的检测都已经问过），`delegate: { allow: [codex] }` 是你收窄它的方式——名单里没有一个是节点上有的 agent，delegate 就关着，`doctor` 会点名。`reeve policy init` 把出厂策略一次性写成 `config/reeve.yaml`，作为收窄的起点。每个键都在 [PROTOCOL.md](PROTOCOL.md)。
 
 身边没有 agent 时，同样的门也可以从终端走——CLI 是兜底，也是所有者的工具：配对、在另一个终端审批、升级：
 
@@ -274,6 +274,7 @@ reeve setup                              # 在找到的 Claude Code 或 Codex �
 | `approve <jobId> <requestId> [--option ID\|cancel] [--target node]` | 用它提供的一个选项作答，或取消；带 `--target` 时在已配对的节点上 |
 | `audit verify` | 校验哈希链；指出第一条不成立的行 |
 | `policy explain --cmd "…" [--cwd DIR] [--timeout-sec N] [--egress] [--shell]` 或 `--delegate AGENT [--repo REPO]` | 对一条命令或一个 delegate 方案，策略会怎么判，在任何东西运行之前 |
+| `policy init` | 把出厂策略一次性写成 `config/reeve.yaml`，作为收窄的起点；已有文件绝不碰 |
 
 ### 配对
 
@@ -318,7 +319,7 @@ reeve setup                              # 在找到的 Claude Code 或 Codex �
 - **文件。** 把一个仓库连同未提交改动作为 bundle 推过去，或把一个目录作为内容寻址的块；把作业的产物拉回来，或按路径把目标机上的任意文件拉回来（快照、校验、可续传）；或者让目标机自己去取大文件。manifest 先行：文件、字节和秘密命中，然后才是字节。
 - **策略。** 由目标机上的守护进程强制执行，而不是靠提示词：允许的仓库、命令、目录、时长、出网，然后是一个方案需不需要人。[安全](#安全)有那几道门。
 - **Profile。** 从编排器把一台机器的 agent 换到另一个模型或端点：一组命名的运行时覆盖，在 agent 启动时应用，一次真实调用验证，失败回滚。厂商自己的配置文件永不被编辑；秘密按名引用，从不进 reeve 的文件。
-- **Doctor。** 卡片已经知道缺什么；`doctor` 说该跑什么，`setup` 经审批跑厂商的官方安装器并重新探测，`agent login` 把厂商的设备码登录送回你在的地方——登录不是凭据的节点上（走第三方提供商的 codex、环境里有 API key、Bedrock 上的 Claude）直接拒绝并说明原因；缺提供商密钥是单独一条发现（`secret-missing`），从不是登录。厂商拒绝自己的配置也是单独一条（`config-refused`，用厂商的原话）——codex 已不再接受 `wire_api = "chat"`，遇到这一行它的 app-server 会静默改跑默认值，所以 delegate 改为在起 turn 之前就结束。
+- **Doctor。** 卡片已经知道缺什么；`doctor` 说该跑什么，`setup` 经审批跑厂商的官方安装器并重新探测，`agent login` 把厂商的设备码登录送回你在的地方——登录不是凭据的节点上（走第三方提供商的 codex、环境里有 API key、Bedrock 上的 Claude）直接拒绝并说明原因；缺提供商密钥是单独一条发现（`secret-missing`），从不是登录。厂商拒绝自己的配置也是单独一条（`config-refused`，用厂商的原话）——codex 已不再接受 `wire_api = "chat"`，遇到这一行它的 app-server 会静默改跑默认值，所以 delegate 改为在起 turn 之前就结束。策略文件同样读给你听：`repos.allow` 漏掉 `home://`，或 `delegate.allow` 里没有一个是节点上有的 agent，都是一条带修法的发现，而不是第一次调用才撞上的拒绝。
 
 谁能调用，按网络：
 

@@ -76,21 +76,32 @@ func TestBuildProducesUnsignedCard(t *testing.T) {
 	}
 }
 
-// delegate on the card is policy.delegate.allow and nothing else: an empty
-// allow list is an empty array, never the installed agents by default.
-func TestBuildDelegateIsExactlyTheAllowList(t *testing.T) {
+// delegate on the card is what a delegate may name: policy.delegate.allow
+// when it names agents, and every agent on the card when it names none —
+// the shipped policy — so a reader of the card (a proxy's place filter on
+// policy.delegate, an older orchestrator) never has to know that an empty
+// list means every agent. With neither, it is [] and not null.
+func TestBuildDelegateIsTheAllowListOrEveryAgent(t *testing.T) {
 	f := facts
 	f.Agents = append(append([]wire.AgentInfo(nil), facts.Agents...), wire.AgentInfo{Name: "claude", Version: "2.1.296", Auth: "unknown"})
 	c := Build(BuildInput{NodeID: "ed19:x", Name: "m", Facts: f, TransferMaxBytes: 1, Now: time.Unix(0, 0).UTC()})
+	if len(c.Policy.Delegate) != 2 || c.Policy.Delegate[0] != "claude" || c.Policy.Delegate[1] != "codex" {
+		t.Fatalf("an empty allow list must list every agent, sorted, got %#v", c.Policy.Delegate)
+	}
+	if b, _ := json.Marshal(c.Policy); !strings.Contains(string(b), `"delegate":["claude","codex"]`) {
+		t.Fatalf("the agents were not sent as the delegate list: %s", b)
+	}
+	// A list is copied as it is, order kept, whatever the card holds.
+	c = Build(BuildInput{NodeID: "ed19:x", Name: "m", Facts: f, DelegateAllow: []string{"codex"}, TransferMaxBytes: 1, Now: time.Unix(0, 0).UTC()})
+	if len(c.Policy.Delegate) != 1 || c.Policy.Delegate[0] != "codex" {
+		t.Fatalf("delegate %+v", c.Policy.Delegate)
+	}
+	c = Build(BuildInput{NodeID: "ed19:x", Name: "m", Facts: probe.Facts{}, TransferMaxBytes: 1, Now: time.Unix(0, 0).UTC()})
 	if c.Policy.Delegate == nil || len(c.Policy.Delegate) != 0 {
-		t.Fatalf("an empty allow list must give an empty delegate array, got %#v", c.Policy.Delegate)
+		t.Fatalf("no agents and no list must give an empty delegate array, got %#v", c.Policy.Delegate)
 	}
 	if b, _ := json.Marshal(c.Policy); !strings.Contains(string(b), `"delegate":[]`) {
-		t.Fatalf("an empty allow list was not sent as []: %s", b)
-	}
-	c = Build(BuildInput{NodeID: "ed19:x", Name: "m", Facts: f, DelegateAllow: []string{"claude"}, TransferMaxBytes: 1, Now: time.Unix(0, 0).UTC()})
-	if len(c.Policy.Delegate) != 1 || c.Policy.Delegate[0] != "claude" {
-		t.Fatalf("delegate %+v", c.Policy.Delegate)
+		t.Fatalf("an empty list was not sent as []: %s", b)
 	}
 }
 

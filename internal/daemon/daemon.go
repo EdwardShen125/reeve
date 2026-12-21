@@ -297,6 +297,13 @@ func (s *Server) SetCard(c wire.Card) {
 	if c.Sig == nil {
 		c.Policy.Exec = s.opt.Jobs != nil && s.opt.Runner != nil
 	}
+	if s.opt.Config != nil {
+		// What a delegate may name, spelled out for whoever reads the
+		// card: the configured list, or every agent on it when the policy
+		// names none. The gate reads the same config, so the two agree as
+		// agents come and go.
+		c.Policy.Delegate = card.Delegates(s.opt.Config.Policy.Delegate.Allow, c.Agents)
+	}
 	if c.Sig == nil || s.opt.Key != nil {
 		s.projectFacts(&c)
 		if s.opt.Jobs != nil {

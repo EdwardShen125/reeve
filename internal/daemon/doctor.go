@@ -19,6 +19,7 @@ import (
 	"github.com/EdwardShen125/reeve/internal/agents"
 	"github.com/EdwardShen125/reeve/internal/card"
 	"github.com/EdwardShen125/reeve/internal/config"
+	"github.com/EdwardShen125/reeve/internal/policy"
 	"github.com/EdwardShen125/reeve/internal/secrets"
 	"github.com/EdwardShen125/reeve/internal/service"
 	"github.com/EdwardShen125/reeve/internal/wire"
@@ -56,6 +57,7 @@ const (
 	statePlaintext           = "plaintext"
 	stateSecretMissing       = "secret-missing"
 	stateConfigRefused       = "config-refused"
+	stateNarrow              = "narrow"
 	stateEmpty               = "empty"
 	stateOutdated            = "outdated"
 	// stateUnknown is a finding the daemon cannot check and does not
@@ -63,8 +65,12 @@ const (
 	stateUnknown = "unknown"
 
 	// subjectRepos is the exec roots' subject: with none allowed, every
-	// exec plan (an installer's included) is refused.
+	// exec plan is refused; with the home left out, an exec that names no
+	// cwd is. (An installer's plan is not asked for a root.)
 	subjectRepos = "policy.repos.allow"
+	// subjectDelegate is the delegate fence: a list that names no agent
+	// this node has closes delegate where nothing else says why.
+	subjectDelegate = "policy.delegate.allow"
 
 	// subjectNetwork is the network finding's subject; the fix is the key
 	// to set (network.tls: auto).
@@ -130,6 +136,9 @@ func (s *Server) doctor(ctx context.Context, target string) (DoctorResult, *wire
 		out = append(out, f)
 	}
 	if f, ok := s.reposFinding(); ok {
+		out = append(out, f)
+	}
+	if f, ok := s.delegateFinding(); ok {
 		out = append(out, f)
 	}
 	out = append(out, s.secretFindings()...)
@@ -331,16 +340,52 @@ func reachable(ctx context.Context, raw string) (string, error) {
 	return address, tconn.HandshakeContext(hctx)
 }
 
-// reposFinding is the empty-roots finding: a file that allows no root
-// refuses every exec plan, an installer's too, with a rule name that
-// does not say so; the fix is the key and the widest value.
+// reposFinding is the roots finding: a file that allows no root refuses
+// every exec plan, with a rule name that does not say so — the fix is the
+// key and the widest value; a file that leaves home:// out refuses every
+// exec that names no cwd (home:// is the default), though a narrower list
+// may be exactly what the owner meant — said so, with the two ways out.
 func (s *Server) reposFinding() (Finding, bool) {
-	if s.opt.Config == nil || len(s.opt.Config.Policy.Repos.Allow) > 0 {
+	if s.opt.Config == nil {
 		return Finding{}, false
 	}
+	roots := s.opt.Config.Policy.Repos.Allow
+	if len(roots) == 0 {
+		return Finding{
+			Subject: subjectRepos, State: stateEmpty,
+			Fix: "repos: { allow: [home://] } in reeve.yaml, or a narrower root: with none, every exec plan is refused as not an allowed root",
+		}, true
+	}
+	if !policy.AllowsHome(roots) {
+		return Finding{
+			Subject: subjectRepos, State: stateNarrow,
+			Fix: fmt.Sprintf("repos.allow is [%s] and leaves home:// out, so an exec that names no cwd (home://) and a pull from the home are refused; add home:// or \"*\" to the list, or name a cwd under an allowed root on every exec (the setup installer is not asked for a root)", strings.Join(roots, ", ")),
+		}, true
+	}
+	return Finding{}, false
+}
+
+// delegateFinding is the delegate fence's finding: with no list every agent
+// may be delegated to, and a list that names one of the node's agents is a
+// fence the owner wrote; a list that names none of them closes delegate
+// with a denial that does not say why.
+func (s *Server) delegateFinding() (Finding, bool) {
+	if s.opt.Config == nil || s.opt.Agents == nil {
+		return Finding{}, false
+	}
+	list := s.opt.Config.Policy.Delegate.Allow
+	if policy.AllowsEveryAgent(list) {
+		return Finding{}, false
+	}
+	have := s.opt.Agents.Names()
+	for _, name := range have {
+		if slices.Contains(list, name) {
+			return Finding{}, false
+		}
+	}
 	return Finding{
-		Subject: subjectRepos, State: stateEmpty,
-		Fix: "repos: { allow: [home://] } in reeve.yaml, or a narrower root: with none, every exec plan is refused as not an allowed root",
+		Subject: subjectDelegate, State: stateEmpty,
+		Fix: fmt.Sprintf("policy.delegate.allow is [%s] and this node's agents are %s: add one of them to the list, or leave the list out to allow every agent", strings.Join(list, ", "), strings.Join(have, ", ")),
 	}, true
 }
 

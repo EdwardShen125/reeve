@@ -67,7 +67,8 @@ func principalName(p wire.Principal) string {
 }
 
 // Rules is the node policy as configured (ARCHITECTURE section 8, policy:).
-// Every list is a glob; an empty list allows nothing.
+// Repos and commands are globs, and an empty list allows nothing. The
+// delegate list is exact agent names, and empty allows every agent.
 type Rules struct {
 	// Repos are allowed roots, as globs over paths: home://src/*, /opt/*,
 	// C:/work/*. `*` alone is every directory, the shipped default
@@ -79,7 +80,11 @@ type Rules struct {
 	CommandsAllow []string
 	// CommandsDeny wins over CommandsAllow.
 	CommandsDeny []string
-	// DelegateAllow is the agents a delegate plan may name; empty = none.
+	// DelegateAllow is the fence: exactly the agents a delegate plan may
+	// name. Empty, or `*`, is every agent — the shipped policy — since the
+	// pairing, the delegate surface and the target's own installed check
+	// have already been asked; the list is what an owner writes to narrow
+	// that to some agents.
 	DelegateAllow []string
 	// MaxSec caps a plan's timeoutSec; 0 = no cap.
 	MaxSec int
@@ -336,8 +341,8 @@ func (e *Engine) delegate(x *wire.DelegatePlan) Decision {
 	if x == nil {
 		return deny("surface", "a delegate plan without an agent")
 	}
-	if !slices.Contains(e.r.DelegateAllow, x.Agent) {
-		return deny("delegate.allow", "agent %q is not in policy.delegate.allow", x.Agent)
+	if !delegateAllowed(x.Agent, e.r.DelegateAllow) {
+		return deny("delegate.allow", "agent %q is not in policy.delegate.allow (%s); leave the list out to allow every agent", x.Agent, strings.Join(e.r.DelegateAllow, ", "))
 	}
 	// A repository must be an allowed root; no repository is a scratch
 	// worktree under the daemon's own data root, which guards nothing of
@@ -348,6 +353,30 @@ func (e *Engine) delegate(x *wire.DelegatePlan) Decision {
 	// No approval up front: the target agent's own permission requests come
 	// back as approval_required on the job (PROTOCOL section 8).
 	return Decision{Allowed: true}
+}
+
+// delegateAllowed reports whether the agent may be delegated to: with no
+// list, or `*` in it, every agent — the shipped policy, where the pairing,
+// the delegate surface and the target's own installed check have already
+// been asked, and a third "which agents" answered none by default; with a
+// list, exactly the agents it names, a glob being a name and not a pattern
+// (the list is short and spelled by hand).
+func delegateAllowed(agent string, list []string) bool {
+	return AllowsEveryAgent(list) || slices.Contains(list, agent)
+}
+
+// AllowsEveryAgent reports whether a delegate.allow list is the shipped
+// open policy: empty, or `*`.
+func AllowsEveryAgent(list []string) bool {
+	return len(list) == 0 || slices.Contains(list, "*")
+}
+
+// AllowsHome reports whether the roots cover home://, the user's home: the
+// cwd of an exec that names none, and of a pull from the home. The
+// installer's plan is not asked for a root (exec), so this is not about
+// setup.
+func AllowsHome(roots []string) bool {
+	return underAnyRoot("home://", roots)
 }
 
 // shellControl returns the first shell control character in a command, or
