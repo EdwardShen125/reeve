@@ -49,6 +49,7 @@ func stubbed(t *testing.T, fixture string) string {
 	t.Setenv("REEVE_CODEX_STUB_VERSION", "codex-cli 0.144.6")
 	t.Setenv("REEVE_CODEX_STUB_LOGIN", "0")
 	_ = os.Unsetenv("REEVE_CODEX_ECHO") // a stale value from another test must not leak
+	_ = os.Unsetenv("REEVE_CODEX_STUB_CONFIG_ERROR")
 	return rec
 }
 

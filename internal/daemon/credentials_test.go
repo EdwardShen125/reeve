@@ -257,10 +257,11 @@ func TestTheCardCarriesTheProvider(t *testing.T) {
 	}
 }
 
-// The refusal, by branch: a missing key names the key; a credential that is
-// not the login, when the adapter said which, names it; an adapter that
-// only said ready (an ACP agent), a login the agent needs, or an unknown
-// keeps the job.
+// The refusal, by branch: a missing key names the key; a configuration the
+// vendor refuses is named so, since a login stores nothing the owner
+// configured; a credential that is not the login, when the adapter said
+// which, names it; an adapter that only said ready (an ACP agent), a login
+// the agent needs, or an unknown keeps the job.
 func TestAgentNeedsNoLoginByBranch(t *testing.T) {
 	cases := []struct {
 		st     agents.Status
@@ -268,6 +269,7 @@ func TestAgentNeedsNoLoginByBranch(t *testing.T) {
 		refuse bool
 	}{
 		{agents.Status{Auth: agents.AuthSecretMissing, Provider: "zai", EnvKey: "ZAI_API_KEY", Detail: "provider zai reads its key from ZAI_API_KEY"}, "codex needs ZAI_API_KEY, not a login: provider zai reads its key from ZAI_API_KEY", true},
+		{agents.Status{Auth: agents.AuthConfigRefused, Provider: "zai", Detail: "Error loading configuration: `wire_api = \"chat\"` is no longer supported."}, "codex cannot run as configured, and a login does not change that: Error loading configuration: `wire_api = \"chat\"` is no longer supported.", true},
 		{agents.Status{Auth: agents.AuthReady, Provider: "zai", EnvKey: "ZAI_API_KEY"}, "codex talks to provider zai, which needs no ChatGPT login; a delegate runs as it is", true},
 		{agents.Status{Auth: agents.AuthReady, EnvKey: "OPENAI_API_KEY"}, "codex talks to a credential in the environment, which needs no ChatGPT login; a delegate runs as it is", true},
 		{agents.Status{Auth: agents.AuthReady, Provider: "bedrock"}, "claude talks to provider bedrock, which needs no Claude login; a delegate runs as it is", true},
@@ -308,5 +310,66 @@ func TestReprobeDetectsInADelegatesEnvironment(t *testing.T) {
 	}
 	if !found {
 		t.Fatalf("the card lacks the agent: %+v", ts.s.Card().Agents)
+	}
+}
+
+// A node whose codex refuses its own config.toml — one line the vendor no
+// longer takes, a provider it cannot find — would run a delegate on the
+// vendor's defaults, not the owner's provider. Doctor names the refusal in
+// the vendor's words, a delegate ends before a turn with the agent's
+// reason and not auth_required, agent.login is refused (a login changes
+// nothing the owner configured), and the card says the agent is not
+// usable.
+func TestAConfigTheVendorRefusesIsNamedAsThat(t *testing.T) {
+	vendor := "Error loading configuration: C:\\Users\\o\\.codex\\config.toml:10:12: `wire_api = \"chat\"` is no longer supported. How to fix: set `wire_api = \"responses\"` in your provider config."
+	refused := &probeAdapter{name: agentCodex, st: agents.Status{Installed: true, Version: "0.179.0", Auth: agents.AuthConfigRefused, Provider: "zai", Detail: vendor}}
+
+	fr := &fakeRunner{result: exec.Result{ExitCode: 0}}
+	ts := newAssistServer(t, identity.Chain{}, setupRules("allow", "on-risk"), fr.run, time.Minute)
+	register(ts, refused)
+	r, e := doctor(t, ts, false, map[string]any{"target": "win11-pro"})
+	if e != nil {
+		t.Fatal(e)
+	}
+	var found []Finding
+	for _, f := range r.Findings {
+		if f.Subject == "agent.codex" {
+			found = append(found, f)
+		}
+	}
+	if len(found) != 1 || found[0].State != "config-refused" || found[0].Fix != vendor {
+		t.Fatalf("findings for agent.codex: %+v", found)
+	}
+	_, e = loginRPC(t, ts, false, map[string]any{"agent": agentCodex})
+	if e == nil || e.Code != wire.CodeInvalidParams || !strings.Contains(e.Message, "cannot run as configured") || !strings.Contains(e.Message, "wire_api") {
+		t.Fatalf("agent.login over a refused config: %+v", e)
+	}
+	if fr.calls != 0 {
+		t.Fatalf("the vendor's login ran %d time(s)", fr.calls)
+	}
+
+	rules := delegateRules()
+	rules.DelegateAllow = []string{agentCodex}
+	dts := newDelegateServer(t, identity.Chain{}, rules, refused, nil)
+	j := delegateRPC(t, dts.ctl, map[string]any{"task": "x", "agent": agentCodex})
+	if j = waitTerminal(t, dts, j.JobID); j.State != wire.JobFailed {
+		t.Fatalf("over a refused config: %s", j.State)
+	}
+	evs := events(t, dts, j.JobID)
+	if ps := decodePhase(t, terminalPhase(t, evs)); ps.Phase != wire.JobFailed || ps.Reason != reasonAgent {
+		t.Fatalf("terminal phase %+v", ps)
+	}
+	named := false
+	for _, e := range evs {
+		// The line is JSON on the wire; its words are what to look for.
+		if e.Kind == wire.EvLogLine && strings.Contains(string(e.Payload), "cannot run as configured") && strings.Contains(string(e.Payload), "How to fix") {
+			named = true
+		}
+	}
+	if !named {
+		t.Fatalf("no log line carries the vendor's text: %+v", evs)
+	}
+	if card.AuthOf(agents.AuthConfigRefused) != card.AuthExpired {
+		t.Fatalf("the card reads a refused config as %q", card.AuthOf(agents.AuthConfigRefused))
 	}
 }

@@ -106,6 +106,11 @@ func agentNeedsNoLogin(agent string, st agents.Status) (string, bool) {
 	switch {
 	case st.Auth == agents.AuthSecretMissing:
 		return agent + " needs " + st.EnvKey + ", not a login: " + st.Detail, true
+	case st.Auth == agents.AuthConfigRefused:
+		// The vendor refuses the node's configuration; the app-server a
+		// login would start runs on the vendor's defaults, and a login
+		// stored there changes nothing the owner configured.
+		return agent + " cannot run as configured, and a login does not change that: " + st.Detail, true
 	case st.Auth == agents.AuthReady && !st.ViaLogin && (st.Provider != "" || st.EnvKey != ""):
 		// An adapter that said what the credential is; one that only said
 		// ready (an ACP agent) keeps the job and its own finding.
@@ -116,6 +121,28 @@ func agentNeedsNoLogin(agent string, st agents.Status) (string, bool) {
 		return agent + " talks to " + who + ", which needs no " + vendorLoginName(agent) + "; a delegate runs as it is", true
 	}
 	return "", false
+}
+
+// unusableText is the line a job's log and a verify outcome carry for an
+// installed agent that cannot run as it is — the key it needs, the login
+// it needs, or the configuration its vendor refuses — and unusableReason
+// the fail reason: a credential gap is auth_required; a refused
+// configuration is the agent's own state, as a missing one is.
+func unusableText(agent string, st agents.Status) string {
+	switch st.Auth {
+	case agents.AuthConfigRefused:
+		return agent + " cannot run as configured: " + st.Detail
+	case agents.AuthSecretMissing:
+		return agent + " needs " + st.EnvKey + ", not a login: " + st.Detail
+	}
+	return agent + " needs a login: " + st.Detail
+}
+
+func unusableReason(st agents.Status) string {
+	if st.Auth == agents.AuthConfigRefused {
+		return reasonAgent
+	}
+	return reasonAuth
 }
 
 // vendorLoginName is the vendor's own login, by hearsay: ChatGPT for

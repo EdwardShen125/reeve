@@ -435,7 +435,9 @@ func (s *Server) delegateAgent(ctx context.Context, name string) (agents.Adapter
 	if !st.Installed {
 		return nil, agents.Status{}, invalidParam("agent", "agent %q is not installed on this target", name)
 	}
-	if st.Auth == agents.AuthLoginRequired || st.Auth == agents.AuthSecretMissing {
+	if st.Auth == agents.AuthLoginRequired || st.Auth == agents.AuthSecretMissing || st.Auth == agents.AuthConfigRefused {
+		// Installed, and not usable as it is: no adapter, the status
+		// says why, and the caller ends the job before a turn.
 		return nil, st, nil
 	}
 	return adapter, st, nil
@@ -537,19 +539,17 @@ func (s *Server) delegateLog(jobID string, lines ...string) {
 	l.stop()
 }
 
-// delegateAuthRequired ends a job whose agent needs a credential it does
-// not have — a login, or its provider's key: the hint is a log line, then
-// the terminal phase with reason auth_required.
+// delegateAuthRequired ends a job whose agent is installed and cannot run
+// as it is — it needs a login or its provider's key, or its vendor refuses
+// the node's configuration: the hint is a log line, then the terminal
+// phase, with reason auth_required for a credential gap and agent for a
+// refused configuration.
 func (s *Server) delegateAuthRequired(_ context.Context, rr *run, j wire.Job, agent string, st agents.Status) {
 	defer close(rr.done)
 	defer s.runs.remove(j.JobID)
 	defer rr.cancel()
-	what := "a login"
-	if st.Auth == agents.AuthSecretMissing {
-		what = st.EnvKey
-	}
-	s.delegateLog(j.JobID, "agent "+agent+" needs "+what+": "+st.Detail)
-	s.finishDelegate(j, delegateOutcome{state: wire.JobFailed, reason: reasonAuth})
+	s.delegateLog(j.JobID, "agent "+unusableText(agent, st))
+	s.finishDelegate(j, delegateOutcome{state: wire.JobFailed, reason: unusableReason(st)})
 }
 
 // runDelegate is the job's goroutine: syncing, running, finalizing, then

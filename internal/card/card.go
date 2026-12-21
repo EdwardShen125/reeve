@@ -96,7 +96,10 @@ func AuthOf(adapterAuth string) string {
 	switch adapterAuth {
 	case agents.AuthReady, AuthOK:
 		return AuthOK
-	case agents.AuthLoginRequired, agents.AuthSecretMissing, AuthExpired:
+	case agents.AuthLoginRequired, agents.AuthSecretMissing, agents.AuthConfigRefused, AuthExpired:
+		// Not usable as it is: a login, a key or a configuration it
+		// lacks, which is what expired means on the card — doctor names
+		// which.
 		return AuthExpired
 	}
 	return AuthUnknown

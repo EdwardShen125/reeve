@@ -24,8 +24,11 @@ type Status struct {
 	// vendor's own login, an API key or a provider's key in the
 	// environment —, "login-required" when the vendor's login is the way
 	// and there is none, "secret-missing" when the agent's provider needs
-	// a key the environment does not have, and "unknown" when Detect
-	// cannot tell.
+	// a key the environment does not have, "config-refused" when the
+	// vendor refuses the node's own configuration, so a delegate would
+	// run on the vendor's defaults and not the owner's (Detail is the
+	// vendor's text, which names the file and the fix), and "unknown"
+	// when Detect cannot tell.
 	Auth string
 	// Provider is who the agent would talk to, as its own configuration
 	// names it: codex's model_provider ("openai" when it names none),
@@ -57,6 +60,7 @@ const (
 	AuthReady         = "ready"
 	AuthLoginRequired = "login-required"
 	AuthSecretMissing = "secret-missing"
+	AuthConfigRefused = "config-refused"
 	AuthUnknown       = "unknown"
 )
 

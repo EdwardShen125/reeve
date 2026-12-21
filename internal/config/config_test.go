@@ -527,7 +527,7 @@ func TestProfileNamesAnAgent(t *testing.T) {
 func TestProfileProviderIsValidated(t *testing.T) {
 	base := "agent_profiles:\n  p: { codex: { provider: { %s } } }\n"
 	for _, tc := range []struct{ fields, want string }{
-		{"base_url: https://x, wire_api: chat", "provider.id"},
+		{"base_url: https://x, wire_api: responses", "provider.id"},
 		{"id: a.b, base_url: https://x", "provider.id"},
 		{"id: " + strings.Repeat("n", 41) + ", base_url: https://x", "provider.id"},
 		{"id: a", "provider.base_url"},
@@ -535,6 +535,10 @@ func TestProfileProviderIsValidated(t *testing.T) {
 		{"id: a, base_url: ftp://llm.internal", "provider.base_url"},
 		{"id: a, base_url: https://", "provider.base_url"},
 		{"id: a, base_url: https://x, wire_api: bogus", "provider.wire_api"},
+		// Codex removed `chat` in 0.95.0, below the adapter's floor, and
+		// refuses the whole config.toml over one such line: refused at
+		// load, with that said.
+		{"id: a, base_url: https://x, wire_api: chat", `provider.wire_api: "chat" is not responses; codex removed "chat" in 0.95.0`},
 		{"id: a, base_url: https://x, env_key: 'bad name'", "provider.env_key"},
 	} {
 		_, err := Load(write(t, fmt.Sprintf(base, tc.fields)))
@@ -542,9 +546,9 @@ func TestProfileProviderIsValidated(t *testing.T) {
 			t.Errorf("%s: %v", tc.fields, err)
 		}
 	}
-	// A provider without a model, a chat wire_api, an http base URL on
-	// loopback, and no env_key are all allowed.
-	if _, err := Load(write(t, "agent_profiles: { p: { codex: { provider: { id: gw-2, base_url: http://127.0.0.1:8080, wire_api: chat } } } }\n")); err != nil {
+	// A provider without a model, an explicit responses wire_api, an http
+	// base URL on loopback, and no env_key are all allowed.
+	if _, err := Load(write(t, "agent_profiles: { p: { codex: { provider: { id: gw-2, base_url: http://127.0.0.1:8080, wire_api: responses } } } }\n")); err != nil {
 		t.Fatalf("provider without model: %v", err)
 	}
 }

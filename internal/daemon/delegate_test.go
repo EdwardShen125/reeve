@@ -1661,7 +1661,7 @@ func TestDelegateClaudeProfileIsEnvironmentOnly(t *testing.T) {
 func TestDelegateProfileRefusalsStoreNoJob(t *testing.T) {
 	fa := &fakeAdapter{name: "codex", status: agents.Status{Installed: true, Auth: agents.AuthReady}}
 	other := gatewayProfile()
-	other.Codex = &config.CodexProfile{Model: "m", Provider: &config.Provider{ID: "gw", BaseURL: "https://other.internal", EnvKey: "OTHER_KEY", WireAPI: "chat"}}
+	other.Codex = &config.CodexProfile{Model: "m", Provider: &config.Provider{ID: "gw", BaseURL: "https://other.internal", EnvKey: "OTHER_KEY", WireAPI: "responses"}}
 	other.Claude = &config.ClaudeProfile{Env: map[string]string{"ANTHROPIC_API_KEY_FROM": "OTHER_KEY"}}
 	ts := newDelegateServer(t, identity.Chain{}, profileRules(), fa, func(c *config.Config) {
 		c.AgentProfiles = map[string]config.Profile{

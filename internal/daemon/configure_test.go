@@ -326,6 +326,37 @@ func TestAgentConfigureFailedVerifyKeepsThePreviousDefault(t *testing.T) {
 	assertNoSecretValue(t, ts, j, log)
 }
 
+// An agent whose configuration its vendor refuses is not asked to verify:
+// the job ends failed with reason agent and the vendor's text, nothing
+// starts, and the previous default is untouched. Not reason verify (no
+// call ran) and not auth_required (no login would change it).
+func TestAgentConfigureOverAConfigTheVendorRefusesRunsNothing(t *testing.T) {
+	vendor := "Error loading configuration: config.toml:10:12: `wire_api = \"chat\"` is no longer supported. How to fix: set `wire_api = \"responses\"` in your provider config."
+	fa := &fakeAdapter{name: agentCodex, status: agents.Status{Installed: true, Auth: agents.AuthConfigRefused, Provider: "zai", Detail: vendor}}
+	ts := newProfileServer(t, identity.Chain{}, profileRules(), fa, fileProfileConfig)
+	_, fc := bothAgents(ts)
+	ts.s.SetCard(twoVendorCard(time.Now().UTC()))
+	_ = withSecrets(ts, memSecrets{"LLAM_KEY": secretSentinel})
+	if j := waitTerminal(t, ts, configureRPC(t, ts.ctl, map[string]any{"profile": "claude-only", "verify": false}).JobID); j.State != wire.JobCompleted {
+		t.Fatalf("first switch: %s", j.State)
+	}
+	before, rawBefore := readDefault(t, ts.home)
+	j := waitTerminal(t, ts, configureRPC(t, ts.ctl, map[string]any{"profile": "gateway"}).JobID)
+	if j.State != wire.JobFailed {
+		t.Fatalf("%s", j.State)
+	}
+	phases := configurePhases(t, events(t, ts, j.JobID))
+	if len(phases) != 2 || phases[1].Phase != wire.JobFailed || phases[1].Reason != reasonAgent || phases[1].Detail != "codex cannot run as configured: "+vendor {
+		t.Fatalf("phases %+v", phases)
+	}
+	if fa.started() != 0 || fc.started() != 0 {
+		t.Fatalf("started codex %d claude %d", fa.started(), fc.started())
+	}
+	if after, rawAfter := readDefault(t, ts.home); after.Profile != before.Profile || string(rawAfter) != string(rawBefore) {
+		t.Fatalf("the default was rewritten: %s", rawAfter)
+	}
+}
+
 // verify:false runs nothing: no Detect, no call; the switch is committed
 // and the card says so.
 func TestAgentConfigureWithoutVerifyRunsNothing(t *testing.T) {

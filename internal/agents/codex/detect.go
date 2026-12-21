@@ -34,7 +34,12 @@ const (
 // `codex login status` does: that command reads auth.json alone, and so
 // answers "Not logged in" on a node whose model_provider is a third
 // party's with its key in the environment, and on one with only
-// OPENAI_API_KEY set — nodes where a delegate runs as it is.
+// OPENAI_API_KEY set — nodes where a delegate runs as it is. It runs on
+// every node all the same, for what else it does: it loads the config.toml
+// a delegate's app-server loads, and says when the vendor refuses it —
+// which the app-server itself does not, it logs "Invalid configuration;
+// using defaults" and starts on the vendor's defaults, not the owner's
+// provider.
 func (a Adapter) Detect(ctx context.Context, env agents.Env) (agents.Status, error) {
 	out, err := a.run(ctx, env, "--version")
 	if err != nil {
@@ -61,10 +66,19 @@ func (a Adapter) Detect(ctx context.Context, env agents.Env) (agents.Status, err
 	}
 	pc := a.providerConfig(env)
 	st.Provider = pc.provider
-	if !pc.defined {
-		// A config codex refuses to start with; a delegate would end the
-		// same way, so this is not ready.
-		st.Detail = fmt.Sprintf("config.toml names model_provider %q but defines no model_providers.%s; codex refuses to start with it", pc.provider, pc.provider)
+	out, err = a.run(ctx, env, "login", "status")
+	if ctx.Err() != nil {
+		return agents.Status{}, ctx.Err()
+	}
+	if refused, text := configRefused(out); refused {
+		// The vendor refuses the config — a line it no longer takes, a
+		// provider it cannot find; a delegate's app-server would start on
+		// the vendor's defaults and run against the wrong provider, or
+		// none. The vendor's own text names the line. Whether the file
+		// defines the provider is the vendor's to say too: it builds some
+		// in (ollama, lmstudio), which no table in the file names.
+		st.Auth = agents.AuthConfigRefused
+		st.Detail = text
 		return st, nil
 	}
 	if pc.provider != openaiProvider {
@@ -85,7 +99,6 @@ func (a Adapter) Detect(ctx context.Context, env agents.Env) (agents.Status, err
 		}
 		return st, nil
 	}
-	out, err = a.run(ctx, env, "login", "status")
 	text := strings.TrimSpace(out)
 	switch {
 	case err == nil:
@@ -93,8 +106,6 @@ func (a Adapter) Detect(ctx context.Context, env agents.Env) (agents.Status, err
 		// the vendor's own storage holds, and the line itself is not
 		// repeated — it may hold a key prefix.
 		st.Auth, st.ViaLogin = agents.AuthReady, true
-	case ctx.Err() != nil:
-		return agents.Status{}, ctx.Err()
 	case env["OPENAI_API_KEY"] != "":
 		// Codex reads OPENAI_API_KEY at request time when auth.json holds
 		// nothing; `login status` does not look at the environment.
@@ -111,6 +122,25 @@ func (a Adapter) Detect(ctx context.Context, env agents.Env) (agents.Status, err
 		st.Detail = "codex login status: " + err.Error()
 	}
 	return st, nil
+}
+
+// configRefused reads `codex login status`'s output for a config.toml the
+// vendor refuses to load, which it reports before it answers the login
+// question ("Error loading configuration: <file>:<line>:<col>: ..." on
+// 0.179.0, "Error loading config.toml: ..." before), and answers the
+// vendor's text as one line: the error, its fix, where to read more.
+func configRefused(out string) (bool, string) {
+	lines := strings.Split(out, "\n")
+	if len(lines) == 0 || !strings.HasPrefix(strings.TrimSpace(lines[0]), "Error loading config") {
+		return false, ""
+	}
+	var keep []string
+	for _, l := range lines {
+		if l = strings.TrimSpace(l); l != "" {
+			keep = append(keep, l)
+		}
+	}
+	return true, strings.Join(keep, " ")
 }
 
 // run runs one short codex command to completion in env, with ctx as its

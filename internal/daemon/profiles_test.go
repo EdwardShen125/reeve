@@ -176,8 +176,14 @@ func TestProfileSetHoldsTheConfigRules(t *testing.T) {
 			params: map[string]any{"name": "p", "spec": map[string]any{"codex": map[string]any{"extra": map[string]string{"approval_policy": "never"}}}},
 		},
 		{
-			name: "a bad wire_api", has: `provider.wire_api: "grpc" is not one of chat, responses`,
+			name: "a bad wire_api", has: `provider.wire_api: "grpc" is not responses`,
 			params: map[string]any{"name": "p", "spec": map[string]any{"codex": map[string]any{"provider": map[string]string{"id": "gw", "base_url": "https://x.test", "wire_api": "grpc"}}}},
+		},
+		{
+			// The value the tutorials still carry: codex removed it in
+			// 0.95.0 and refuses the whole config over it.
+			name: "the removed chat wire_api", has: `provider.wire_api: "chat" is not responses; codex removed "chat" in 0.95.0`,
+			params: map[string]any{"name": "p", "spec": map[string]any{"codex": map[string]any{"provider": map[string]string{"id": "gw", "base_url": "https://x.test", "wire_api": "chat"}}}},
 		},
 		{
 			name: "no section", has: "agent_profiles.p: a profile names codex, claude or both",

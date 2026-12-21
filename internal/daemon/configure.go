@@ -444,9 +444,10 @@ func (s *Server) verifyProfile(ctx context.Context, rr *run, j wire.Job, plan wi
 			continue
 		}
 		if adapter == nil {
-			// Installed, not logged in: the vendor's hint, as a delegate
+			// Installed, not usable as it is (a login or key it needs, a
+			// configuration its vendor refuses): the reason as a delegate
 			// job carries it.
-			return verifyOutcome{state: wire.JobFailed, reason: reasonAuth, text: agent + " needs a login: " + st.Detail}
+			return verifyOutcome{state: wire.JobFailed, reason: unusableReason(st), text: unusableText(agent, st)}
 		}
 		targets = append(targets, verifyTarget{agent: agent, adapter: adapter, compiled: c.compiled[agent]})
 	}

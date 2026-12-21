@@ -27,10 +27,12 @@ type providerConfig struct {
 	// envKey is model_providers.<provider>.env_key, "" when the provider
 	// needs none.
 	envKey string
-	// defined reports whether the named provider is one codex can find:
-	// the built-in openai, or a table (or dotted key) under
-	// model_providers. One the file names and does not define is a
-	// config codex refuses to start with.
+	// defined reports whether the named provider is the built-in openai
+	// or one the file defines: a table or a dotted key under
+	// model_providers. A fact about the file, not a verdict: codex builds
+	// providers in (ollama, lmstudio) that no table names, and a provider
+	// the file names and defines nowhere is one codex refuses — which its
+	// own load of the file says (Detect), not this.
 	defined bool
 }
 

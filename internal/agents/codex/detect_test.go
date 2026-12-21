@@ -111,18 +111,59 @@ func TestDetectIsReadyForAProviderThatNeedsNoKey(t *testing.T) {
 	}
 }
 
-// A config.toml that names a provider it does not define is one codex
-// refuses to start with: Detect cannot call the agent ready, and says so.
-func TestDetectCannotVouchForAProviderItCannotRead(t *testing.T) {
+// The hazard this pins, probed on codex-cli 0.179.0: a config.toml with one
+// line the vendor no longer takes — a leftover table with `wire_api =
+// "chat"`, removed in 0.95.0 — is refused by every command that loads it,
+// while the app-server itself only logs "Invalid configuration; using
+// defaults" and starts on the vendor's defaults. A delegate would run
+// against the wrong provider, or none, over a node Detect would otherwise
+// have called ready: the provider it names is defined and its key is in
+// the environment. The vendor's own load of the file decides, and its
+// text is the detail, on one line.
+func TestDetectReportsAConfigTheVendorRefuses(t *testing.T) {
 	_ = stubbed(t, "")
-	t.Setenv("REEVE_CODEX_STUB_LOGIN", "1")
-	env := withConfig(t, "model_provider = \"ghost\"\n", nil)
+	// What `codex login status` printed on that node, before its login answer.
+	t.Setenv("REEVE_CODEX_STUB_CONFIG_ERROR", "`wire_api = \"chat\"` is no longer supported.")
+
+	env := withConfig(t, zaiConfig+"\n[model_providers.old]\nname = \"old\"\nbase_url = \"https://x.test/v1\"\nwire_api = \"chat\"\n", map[string]string{"ZAI_API_KEY": "probe"})
 	st, err := (Adapter{}).Detect(context.Background(), env)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if st.Auth != agents.AuthUnknown || st.Provider != "ghost" || !strings.Contains(st.Detail, "model_providers.ghost") {
+	if st.Auth != agents.AuthConfigRefused || st.Provider != "zai" || st.EnvKey != "" || st.ViaLogin {
+		t.Fatalf("refused config: %+v", st)
+	}
+	for _, want := range []string{"config.toml", "`wire_api = \"chat\"` is no longer supported.", "How to fix:", "discussions/7782"} {
+		if !strings.Contains(st.Detail, want) {
+			t.Errorf("detail lacks %q: %q", want, st.Detail)
+		}
+	}
+	if strings.Contains(st.Detail, "\n") {
+		t.Errorf("detail is not one line: %q", st.Detail)
+	}
+
+	// A provider the file names and defines nowhere is the same refusal
+	// in the vendor's words — not reeve's guess at them.
+	t.Setenv("REEVE_CODEX_STUB_CONFIG_ERROR", "Model provider `ghost` not found")
+	env = withConfig(t, "model_provider = \"ghost\"\n", nil)
+	if st, _ = (Adapter{}).Detect(context.Background(), env); st.Auth != agents.AuthConfigRefused || st.Provider != "ghost" || !strings.Contains(st.Detail, "Model provider `ghost` not found") {
 		t.Fatalf("undefined provider: %+v", st)
+	}
+}
+
+// A provider codex builds in — ollama, lmstudio — has no table in the
+// file, and the vendor loads the config and runs with it. The file's
+// silence is not a refusal; the vendor's own answer is the verdict.
+func TestDetectLetsTheVendorVouchForABuiltInProvider(t *testing.T) {
+	_ = stubbed(t, "")
+	t.Setenv("REEVE_CODEX_STUB_LOGIN", "1")
+	env := withConfig(t, "model_provider = \"ollama\"\n", nil)
+	st, err := (Adapter{}).Detect(context.Background(), env)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if st.Auth != agents.AuthReady || st.Provider != "ollama" || st.EnvKey != "" {
+		t.Fatalf("built-in provider: %+v", st)
 	}
 }
 

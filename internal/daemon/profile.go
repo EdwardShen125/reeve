@@ -77,7 +77,8 @@ func compileProfile(name string, p config.Profile, agent string, store secrets.S
 // compileCodex is the codex section as `-c key=value` pairs: the model, the
 // provider as an inline model_providers.<id> table (model_provider selects
 // it; wire_api responses when the config left it out, as the config's own
-// validation fills it), then the extras in key order (model_reasoning_effort
+// validation fills it — the one protocol codex speaks, `chat` being
+// removed in 0.95.0), then the extras in key order (model_reasoning_effort
 // and the like travel there). A provider's env_key is passed through by
 // name and its value put in the environment, which is where Codex reads it.
 func compileCodex(name string, p *config.CodexProfile, store secrets.Store) ([]string, map[string]string, *wire.Error) {
@@ -95,8 +96,8 @@ func compileCodex(name string, p *config.CodexProfile, store secrets.Store) ([]s
 		if wireAPI == "" {
 			wireAPI = "responses"
 		}
-		if wireAPI != "chat" && wireAPI != "responses" {
-			return nil, nil, invalidParam("profile", "profile %s: provider wire_api %q is not chat or responses", name, wireAPI)
+		if wireAPI != "responses" {
+			return nil, nil, invalidParam("profile", "profile %s: provider wire_api %q is not responses; codex removed \"chat\" in 0.95.0", name, wireAPI)
 		}
 		add("model_provider=" + pr.ID)
 		add("model_providers." + pr.ID + ".name=" + pr.ID)

@@ -373,7 +373,10 @@ type Provider struct {
 	ID      string `yaml:"id"`
 	BaseURL string `yaml:"base_url"`
 	EnvKey  string `yaml:"env_key"`
-	// WireAPI is chat or responses; responses when empty.
+	// WireAPI is the provider's wire protocol: responses, or empty for
+	// responses. Codex removed `chat` in 0.95.0 — below the adapter's
+	// floor — and refuses a config.toml that names it, so it is refused
+	// here, where the message can say so.
 	WireAPI string `yaml:"wire_api"`
 }
 
@@ -663,7 +666,8 @@ const (
 	// value. A secret is longer than this in practice, and never belongs.
 	MaxLiteralLen = 4 << 10
 
-	wireAPIChat      = "chat"
+	// wireAPIResponses is the one wire protocol a codex profile's provider
+	// speaks: `chat` was removed in codex 0.95.0, below the adapter's floor.
 	wireAPIResponses = "responses"
 )
 
@@ -724,8 +728,11 @@ func (c *CodexProfile) validate(field string) error {
 			return fmt.Errorf("config: %s.provider.id: %q is not 1..40 chars of [A-Za-z0-9_-]", field, p.ID)
 		case !httpURL(p.BaseURL):
 			return fmt.Errorf("config: %s.provider.base_url: must be an http:// or https:// URL with a host", field)
-		case p.WireAPI != wireAPIChat && p.WireAPI != wireAPIResponses:
-			return fmt.Errorf("config: %s.provider.wire_api: %q is not one of chat, responses", field, p.WireAPI)
+		case p.WireAPI != wireAPIResponses:
+			// Codex removed `chat` in 0.95.0 and refuses the whole
+			// config.toml over one such line; a profile that set it
+			// would end every delegate run at the vendor's load.
+			return fmt.Errorf("config: %s.provider.wire_api: %q is not responses; codex removed \"chat\" in 0.95.0 — set wire_api = responses, or leave it out", field, p.WireAPI)
 		case p.EnvKey != "" && !secrets.ValidName(p.EnvKey):
 			return fmt.Errorf("config: %s.provider.env_key: must be a secret name (1..120 chars of [A-Za-z0-9_.-]), the name of the secret holding the credential", field)
 		}

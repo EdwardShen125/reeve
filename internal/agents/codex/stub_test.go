@@ -11,6 +11,7 @@ package codex
 //	REEVE_CODEX_STUB_RECORD=<path>     where the record is written
 //	REEVE_CODEX_STUB_VERSION=<text>    what --version prints
 //	REEVE_CODEX_STUB_LOGIN=<code>      what login status exits with
+//	REEVE_CODEX_STUB_CONFIG_ERROR=<t>  login status answers the config-load error <t> (0.179.0's words) and exits 1, as the real one does before the login question
 //	REEVE_CODEX_ECHO=<text>            echoed into the record, to prove Session.Env arrived
 
 import (
@@ -106,6 +107,13 @@ func stubMain() int {
 		fmt.Fprintln(os.Stdout, envOr("REEVE_CODEX_STUB_VERSION", "codex-cli 0.144.6"))
 		return 0
 	case len(args) == 2 && args[0] == "login" && args[1] == "status":
+		if e := os.Getenv("REEVE_CODEX_STUB_CONFIG_ERROR"); e != "" {
+			// What codex-cli 0.179.0 prints, with the file it read: the
+			// refusal comes before the login question, and the app-server
+			// (which loads the same file) only logs it and uses defaults.
+			fmt.Fprintf(os.Stderr, "Error loading configuration: %s: %s\nHow to fix: set `wire_api = \"responses\"` in your provider config.\nMore info: https://github.com/openai/codex/discussions/7782\n", filepath.Join(os.Getenv("CODEX_HOME"), "config.toml"), e)
+			return 1
+		}
 		if envOr("REEVE_CODEX_STUB_LOGIN", "0") == "0" {
 			fmt.Fprintln(os.Stdout, "Logged in using ChatGPT")
 			return 0

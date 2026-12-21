@@ -51,9 +51,9 @@ func TestCompileProfile(t *testing.T) {
 			env:  map[string]string{"K": secretSentinel},
 		},
 		{
-			name: "codex provider over chat, no secret", agent: "codex", store: nil,
-			p:    config.Profile{Codex: &config.CodexProfile{Provider: provider("gw", "https://x.test", "", "chat")}},
-			args: []string{"-c", "model_provider=gw", "-c", "model_providers.gw.name=gw", "-c", "model_providers.gw.base_url=https://x.test", "-c", "model_providers.gw.wire_api=chat"},
+			name: "codex provider, responses named, no secret", agent: "codex", store: nil,
+			p:    config.Profile{Codex: &config.CodexProfile{Provider: provider("gw", "https://x.test", "", "responses")}},
+			args: []string{"-c", "model_provider=gw", "-c", "model_providers.gw.name=gw", "-c", "model_providers.gw.base_url=https://x.test", "-c", "model_providers.gw.wire_api=responses"},
 			env:  map[string]string{},
 		},
 		{
@@ -65,7 +65,14 @@ func TestCompileProfile(t *testing.T) {
 		{
 			name: "codex wire_api other", agent: "codex", store: memSecrets{},
 			p:    config.Profile{Codex: &config.CodexProfile{Provider: provider("gw", "https://x.test", "", "grpc")}},
-			code: wire.CodeInvalidParams, reason: "invalid_params", has: `profile gw: provider wire_api "grpc" is not chat or responses`,
+			code: wire.CodeInvalidParams, reason: "invalid_params", has: `profile gw: provider wire_api "grpc" is not responses; codex removed "chat" in 0.95.0`,
+		},
+		{
+			// The value the tutorials still carry; codex 0.95.0 removed it
+			// and refuses the config over it, so no delegate could run it.
+			name: "codex wire_api chat", agent: "codex", store: memSecrets{},
+			p:    config.Profile{Codex: &config.CodexProfile{Provider: provider("gw", "https://x.test", "", "chat")}},
+			code: wire.CodeInvalidParams, reason: "invalid_params", has: `profile gw: provider wire_api "chat" is not responses; codex removed "chat" in 0.95.0`,
 		},
 		{
 			name: "codex provider without base_url", agent: "codex", store: memSecrets{},

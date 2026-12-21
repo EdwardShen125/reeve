@@ -55,6 +55,7 @@ const (
 	stateEndpointUnreachable = "endpoint-unreachable"
 	statePlaintext           = "plaintext"
 	stateSecretMissing       = "secret-missing"
+	stateConfigRefused       = "config-refused"
 	stateEmpty               = "empty"
 	stateOutdated            = "outdated"
 	// stateUnknown is a finding the daemon cannot check and does not
@@ -146,9 +147,10 @@ func (s *Server) doctor(ctx context.Context, target string) (DoctorResult, *wire
 
 // agentFindings asks every adapter the registry holds: one not installed
 // is missing, one installed whose provider's key the environment does not
-// have needs the key, one not logged in needs a login. An adapter that
-// could not be asked leaves its card entry to speak: expired on the card
-// is a finding, as a delegate reads it.
+// have needs the key, one not logged in needs a login, one whose own
+// configuration its vendor refuses is said so in the vendor's words. An
+// adapter that could not be asked leaves its card entry to speak: expired
+// on the card is a finding, as a delegate reads it.
 func (s *Server) agentFindings(ctx context.Context) []Finding {
 	var out []Finding
 	known := map[string]bool{}
@@ -186,6 +188,12 @@ func (s *Server) agentFindings(ctx context.Context) []Finding {
 				out = append(out, Finding{Subject: "agent." + name, State: stateUnverified, Fix: st.Note})
 			}
 			switch {
+			case st.Auth == agents.AuthConfigRefused:
+				// The vendor refuses the node's own configuration, so a
+				// delegate would run on the vendor's defaults and not the
+				// owner's; the fix is the vendor's own text, which names
+				// the file and the line.
+				out = append(out, Finding{Subject: "agent." + name, State: stateConfigRefused, Fix: st.Detail})
 			case st.Auth == agents.AuthSecretMissing:
 				// A provider's key the environment does not have: fixed
 				// by the key, never by the vendor's login.
