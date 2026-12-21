@@ -91,10 +91,7 @@ func TestPolicyInitWritesTheShippedPolicyOnce(t *testing.T) {
 			t.Errorf("the file lacks %q:\n%s", want, b)
 		}
 	}
-	fi, err := os.Stat(path)
-	if err != nil || fi.Mode().Perm() != 0o600 {
-		t.Fatalf("mode %v %v", fi, err)
-	}
+	// The file's mode is a Unix question; policy_unix_test.go asks it.
 	cfg, _, err := loadConfig(home)
 	if err != nil {
 		t.Fatalf("the written file does not load: %v", err)
