@@ -217,26 +217,31 @@ sequenceDiagram
 
 跑工作的一台（这里叫 `mac-studio`，就是它的主机名；两台同名时在 `reeve.yaml` 里设 `node.name`），和跑 Claude Code 或 Codex 的一台；两台都用上面那一行装好。命令都用默认数据根 `~/reeve`（`--home` 指定别的）。
 
-目标机上，一条命令：
+目标机上，一条命令，它会打印配对行：
 
 ```sh
 reeve serve --listen 0.0.0.0:4747        # 超出 loopback：TLS，并在局域网上宣告自己（mDNS）
 ```
 
-调用方上：
+```
+reeve 0.16.0  node ed19:1a2b3c4d5e6f (mac-studio)  listening on 0.0.0.0:4747  transport tls  fingerprint …
+pair: reeve pair join https://192.168.1.20:4747#ed19:1a2b3c4d5e6f
+```
+
+调用方上，把那一行粘过去（局域网宣告过的名字也行：`reeve pair join mac-studio`）：
 
 ```sh
 reeve serve &                            # 这里 loopback 就够
-reeve pair request --to mac-studio --surface exec,delegate,transfer
+reeve pair join https://192.168.1.20:4747#ed19:1a2b3c4d5e6f
 ```
 
-`pair request` 按名字找到了目标机，什么都没配：目标机一开始监听就宣告了自己，调用方的守护进程从记录里取地址，再用钉到记录里节点 id 的 TLS 拉卡片。它打印配对 id、目标机的节点 id（目标机上 `reeve hello` 可对一下）、精确的 approve 命令，然后等待。在目标机上跑那一行：
+`pair join` 要三个调用面并等待。走 TLS 时 `#` 后的节点 id 就是证书被钉住的对象，不用拿眼睛对。它打印请求、目标机出示的身份和 approve 那一行——在目标机上就是一个词：等着的那一个请求拿到它要的，机器得到的第一个配对就是它所有者的。
 
 ```sh
-reeve pending approve p-1a2b3c4d5e6 --surface exec,delegate,transfer
+reeve pending approve
 ```
 
-`pair request` 打印 `paired with mac-studio (ed19:…)`，凭据存下。调用方上最后一条：
+`pair join` 打印 `paired with mac-studio (ed19:…)`，凭据存到 `identity/pairings.json`，节点立刻出现在 `reeve list` 里：配对过的节点就是对等节点，不用写 `discovery.static`，不用重启。调用方上最后一条：
 
 ```sh
 reeve setup                              # 在找到的 Claude Code 或 Codex 里注册 reeve
@@ -244,7 +249,7 @@ reeve setup                              # 在找到的 Claude Code 或 Codex �
 
 在调用方的某个项目里启动 Claude Code 或 Codex，让它到 `mac-studio` 上跑 `go version`（目标机也带[五分钟，一台机器](#五分钟一台机器)里那行 `commands.allow`）：它带着调用方持有的凭据调用 `exec`，过目标机的策略。别的节点上的审批是那边所有者的调用面：那个节点用 `--owner` 配对了调用方时才行，拒绝时会说明。CLI 兜底只跑本机（`reeve exec --cwd home://src -- 'go version'`）；另一台机器是 agent 的 `target`。
 
-**局域网没有组播时**（访客网络和公司网常常屏蔽 UDP 5353），把地址给出来代替名字：`reeve pair request --to https://192.168.1.20:4747 --surface exec,delegate,transfer`，就是目标机 `reeve serve` 打印的地址；走 TLS 时首次接触会打印节点 id，批准前拿它和目标机上的 `reeve hello` 对一下。配对之后 `reeve list` 按名字列出它，其余完全一样。说明文的节点（可信网络）从不宣告：调用方的 `reeve.yaml` 在 `discovery.static` 下以 `host:port` 列出它们。这样的网络上只走 TLS 的监听，条目在 `#` 后带上它的节点 id：`https://192.168.1.20:4747#ed19:…`（就是那边 `reeve hello` 打印的 id），它的卡片从此像 mDNS 对等节点一样被钉到那个 id。
+**局域网没有组播时**（访客网络和公司网常常屏蔽 UDP 5353；WireGuard 链路从来没有），配对行就是全部：地址就在里面，没什么要找的。`pair request` 和 `pair poll` 留给分两步的请求（`--no-wait`，之后再取 token）；`pair forget <节点id|url|名字>` 丢掉本机持有的一份凭据：重装过的机器是新节点，下一个在它旧地址上的配对会替换掉死掉的那个。说明文的节点（可信网络）从不宣告：调用方的 `reeve.yaml` 在 `discovery.static` 下以 `host:port` 列出它们。这样的网络上只走 TLS 的监听，条目在 `#` 后带上它的节点 id：`https://192.168.1.20:4747#ed19:…`，它的卡片像配对过的节点一样被钉到那个 id。
 
 发现只是叫出名字。mDNS 记录谁都能发，所以记录背后的卡片必须证明那个节点 id；两台机器共用一个名字时会被拒绝、要改写节点 id；`discovery.mdns: false` 关掉。[安全](#安全)有其余的。
 
@@ -258,10 +263,10 @@ reeve setup                              # 在找到的 Claude Code 或 Codex �
 
 | 命令 | 做什么 |
 |---|---|
-| `serve [--listen IP:4747] [--log-level debug\|info\|warn\|error]` | 守护进程：给所有者的控制 socket、网络监听（loopback 或可信网络上明文，其余 TLS），一行启动信息写明传输、地址、节点 id 和证书指纹；别的机器能连上的 TLS 监听会经 mDNS 宣告自己，每个守护进程都浏览其他的节点 |
+| `serve [--listen IP:4747] [--log-level debug\|info\|warn\|error]` | 守护进程：给所有者的控制 socket、网络监听（loopback 或可信网络上明文，其余 TLS），一行启动信息写明传输、地址、节点 id 和证书指纹，然后是另一台机器粘进 `pair join` 的配对行；别的机器能连上的 TLS 监听会经 mDNS 宣告自己，每个守护进程都浏览其他的节点 |
 | `probe` | 这台机器签名的卡片，JSON，然后退出 |
 | `hello [target] [--pinned-node ed19:…]` | `reeve.hello`；默认走控制 socket 找本机守护进程；`https://` 目标钉到一个节点 id，或首次通过自签叶子证书见面（有存下的凭据时，以配对的身份再调用） |
-| `list [target]` | 一个守护进程看到的机群：自己、配置里的对等节点和 mDNS 找到的节点 |
+| `list [target]` | 一个守护进程看到的机群：自己、配置里的对等节点、mDNS 找到的节点和持有配对凭据的节点 |
 
 ### 作业与审批
 
@@ -280,10 +285,12 @@ reeve setup                              # 在找到的 Claude Code 或 Codex �
 
 | 命令 | 做什么 |
 |---|---|
-| `pair request --to URL\|名字\|节点id --surface exec[,delegate\|transfer] [--name NAME] [--no-wait] [--pinned-node ed19:…]` | 请一台目标机与本机配对；打印 id 和 approve 命令，然后等待并存下凭据（`--no-wait` 立即返回）；名字或节点 id 是守护进程找到的那台，钉到卡片带来的节点 id，两台共用一个名字会被拒绝 |
+| `pair join <url[#节点id]\|名字> [--surface exec,delegate,transfer] [--name NAME] [--owner]` | 短路径：要三个调用面、打印一个词的 approve、等待、存凭据并让节点成为本机的对等节点；参数是目标机 `reeve serve` 打印的配对行——走 TLS 时 `#` 后的节点 id 就是证书被钉住的对象——或守护进程找到的名字 |
+| `pair request --to URL\|名字\|节点id --surface exec[,delegate\|transfer] [--name NAME] [--no-wait] [--pinned-node ed19:…]` | 分两步的形式：请一台目标机与本机配对；打印 id 和 approve 命令，然后等待并存下凭据（`--no-wait` 立即返回）；名字或节点 id 是守护进程找到的那台，钉到卡片带来的节点 id，两台共用一个名字会被拒绝 |
 | `pair poll --to URL --pairing ID [--pinned-node ed19:…]` | 取回早先请求的 token，或得知它仍在等待、已被拒 |
 | `pending list` | 等决定或等领取的配对请求 |
-| `pending approve <pairingId> --surface exec[,…] [--owner]` | 批准，并给出授予的调用面 |
+| `pending approve [<pairingId>] [--surface exec[,…]] [--owner\|--no-owner]` | 批准；不给 id 就是等着的那一个请求，不给 `--surface` 就给它要的，新机器得到的第一个配对是它所有者的——之后的不是，除非 `--owner` |
+| `pair forget <节点id\|url\|名字>` | 丢掉本机持有的一份凭据；本机守护进程立刻不再列出它 |
 | `pending deny <pairingId>` | 拒绝；调用方的 poll 听到 `denied` |
 | `pairings` | 允许调用本机的节点，即 `pending approve` 批准过的；本机为别的节点持有的凭据在 `identity/pairings.json` |
 | `revoke <nodeId>` | 解除一个配对；它的 token 和密钥一起失效 |

@@ -41,6 +41,9 @@ type Pending struct {
 	EncryptionKey []byte `json:"encryptionKey"`
 	// Surfaces are what the caller asked for; the owner decides.
 	Surfaces []string `json:"surfaces"`
+	// Owner is the caller's wish to be an owner of this machine; the
+	// owner decides at approve.
+	Owner bool `json:"owner,omitempty"`
 	// ClientInfo is what the caller says about itself (name, version).
 	ClientInfo map[string]string `json:"clientInfo,omitempty"`
 	// FirstSeen is when the request arrived.

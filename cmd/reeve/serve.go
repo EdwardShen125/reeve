@@ -23,6 +23,7 @@ import (
 	"github.com/EdwardShen125/reeve/internal/config"
 	"github.com/EdwardShen125/reeve/internal/control"
 	"github.com/EdwardShen125/reeve/internal/daemon"
+	"github.com/EdwardShen125/reeve/internal/discover"
 	"github.com/EdwardShen125/reeve/internal/fleet"
 	"github.com/EdwardShen125/reeve/internal/identity"
 	"github.com/EdwardShen125/reeve/internal/jobs"
@@ -206,6 +207,9 @@ func newServeCmd() *cobra.Command {
 				homeFlag = " --home " + home
 			}
 			fmt.Fprintf(out, "hello: reeve hello%s\n", homeFlag)
+			// The pair line another machine pastes into `reeve pair join`;
+			// a loopback listener has none.
+			fmt.Fprint(out, pairLine(ln.Addr(), ln.transport, c.NodeID))
 			// When the network carries identity, the login the daemon
 			// resolves for its own address is an owner principal for this
 			// run (DESIGN FR6); owner.logins is read live, never written.
@@ -282,6 +286,37 @@ func newServeCmd() *cobra.Command {
 // platform has one, each item bound to this node's id. keychain without a
 // keychain on this machine is a startup error naming the key; auto and
 // file never are.
+// pairLine is the line another machine pastes into `reeve pair join`:
+// over TLS the node id rides after `#`, so the joiner verifies the
+// certificate against it and nothing is compared by eye. A loopback
+// listener has nothing to pair with; a wildcard one names each private
+// address it is reached on.
+func pairLine(addr net.Addr, transport, nodeID string) string {
+	if addr == nil {
+		return ""
+	}
+	host, port, err := net.SplitHostPort(addr.String())
+	if err != nil {
+		return ""
+	}
+	scheme := "http"
+	if transport == transportTLS {
+		scheme = "https"
+	}
+	var lines []string
+	for _, ip := range discover.AddrsFor(host) {
+		line := fmt.Sprintf("pair: reeve pair join %s://%s:%s", scheme, ip, port)
+		if scheme == "https" {
+			line += "#" + nodeID
+		}
+		lines = append(lines, line)
+	}
+	if len(lines) == 0 {
+		return ""
+	}
+	return strings.Join(lines, "\n") + "\n"
+}
+
 // pairedPeers is what the fleet reads at every refresh: the address →
 // node id of every pairing this machine holds (identity/pairings.json),
 // so a node paired after start is a peer without a restart or a config

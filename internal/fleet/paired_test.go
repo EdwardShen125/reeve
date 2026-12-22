@@ -71,6 +71,9 @@ func TestPairedPeersArePeers(t *testing.T) {
 	if err := f.Refresh(context.Background()); err != nil {
 		t.Fatalf("Refresh with a malformed pairing: %v", err)
 	}
+	if got := f.Peers(); len(got) != 1 {
+		t.Fatalf("a malformed pairing became a peer: %v", got)
+	}
 	delete(paired, "not a url")
 
 	// A server whose key is not the pin's is refused, as a discovered

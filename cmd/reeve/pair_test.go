@@ -76,7 +76,8 @@ func TestPairRequestThenApproveAndPoll(t *testing.T) {
 		t.Fatal(err)
 	}
 	id := pairingIDIn(t, out)
-	if !strings.Contains(out, "reeve pending approve "+id+" --surface exec,transfer") || !strings.Contains(out, "collect the token later") {
+	// The approve line names the request; its surfaces are what was asked.
+	if !strings.Contains(out, "reeve pending approve "+id+"\n") || !strings.Contains(out, "collect the token later") {
 		t.Fatalf("output:\n%s", out)
 	}
 	// The target's owner sees the request with the client's name.
@@ -157,8 +158,10 @@ func TestPairRequestRefusals(t *testing.T) {
 	if _, err := runRoot(t, "pair", "request", "--to", url, "--surface", "shell", "--home", t.TempDir()); err == nil || !strings.Contains(err.Error(), "shell") {
 		t.Fatalf("bad surface: %v", err)
 	}
-	if _, err := runRoot(t, "pending", "approve", "p-x", "--home", t.TempDir()); err == nil {
-		t.Fatal("approve without --surface accepted")
+	// A name is the daemon's to resolve: with none running, join says so
+	// rather than dialing anything.
+	if _, err := runRoot(t, "pair", "join", "dev-win", "--home", t.TempDir()); err == nil || !strings.Contains(err.Error(), "no daemon is serving") {
+		t.Fatalf("join by a name with no daemon: %v", err)
 	}
 	ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) { w.WriteHeader(http.StatusTeapot) }))
 	t.Cleanup(ts.Close)

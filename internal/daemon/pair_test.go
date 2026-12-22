@@ -407,9 +407,8 @@ func TestPairingApproveRefusesAnInvalidSurface(t *testing.T) {
 	if !errors.As(err, &we) || we.Code != wire.CodeInvalidParams || we.Data.Rule != "surfaces" || !strings.Contains(err.Error(), "shell") {
 		t.Fatalf("invalid surface: %v (%+v)", err, resp.Error)
 	}
-	if _, err := approve(t, srv, id, nil, false); !errors.As(err, &we) || we.Code != wire.CodeInvalidParams {
-		t.Fatalf("no surface: %v", err)
-	}
+	// No surface named is not a refusal: the request's surfaces stand
+	// (TestPairingApproveDefaultsToTheRequestAndTheFirstOwner).
 	if list := pendingList(t, srv); len(list) != 1 || list[0].State != "pending" {
 		t.Fatalf("still pending %+v", list)
 	}

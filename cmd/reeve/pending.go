@@ -1,6 +1,7 @@
 package main
 
 import (
+	"errors"
 	"fmt"
 	"strings"
 	"time"
@@ -66,6 +67,12 @@ func newPendingListCmd() *cobra.Command {
 				fmt.Fprintln(w, "no pairing requests")
 				return nil
 			}
+			waiting := 0
+			for _, p := range list {
+				if p.State == "pending" {
+					waiting++
+				}
+			}
 			for _, p := range list {
 				name := p.ClientInfo["name"]
 				if name == "" {
@@ -73,7 +80,12 @@ func newPendingListCmd() *cobra.Command {
 				}
 				fmt.Fprintf(w, "%s  %s  %-8s  %-20s  %s  surfaces: %s\n", p.PairingID, p.NodeID, p.State, name, p.FirstSeen.Format(time.RFC3339), strings.Join(p.Surfaces, ", "))
 				if p.State == "pending" {
-					fmt.Fprintf(w, "  approve: %s%s\n  deny:    reeve pending deny %s%s\n", approveCommand(p.PairingID, p.Surfaces, home), ownerHint(p), p.PairingID, homeFlag(home))
+					// One request waiting: the id is not needed.
+					id := p.PairingID
+					if waiting == 1 {
+						id = ""
+					}
+					fmt.Fprintf(w, "  approve: %s\n  deny:    reeve pending deny %s%s\n", approveCommand(id, p.Owner, home), p.PairingID, homeFlag(home))
 				}
 			}
 			return nil
@@ -83,18 +95,23 @@ func newPendingListCmd() *cobra.Command {
 	return cmd
 }
 
-// `reeve pending approve <pairingId> --surface exec,transfer [--owner]`
-// approves the request with the surfaces the node may call; --owner makes
-// the node an owner of this machine.
+// `reeve pending approve [<pairingId>] [--surface exec,transfer] [--owner|--no-owner]`
+// approves the request with the surfaces the node may call. No id names
+// the one request that waits; no --surface grants what was asked for;
+// neither --owner nor --no-owner makes the first pairing a fresh machine
+// gets its owner's and one after that not, unless said.
 func newPendingApproveCmd() *cobra.Command {
 	var home string
 	var surfaces []string
-	var owner bool
+	var owner, noOwner bool
 	cmd := &cobra.Command{
-		Use:   "approve <pairingId> --surface exec[,transfer] [--owner]",
+		Use:   "approve [<pairingId>] [--surface exec[,transfer]] [--owner|--no-owner]",
 		Short: "Approve a pairing request with the surfaces the node may call",
-		Args:  cobra.ExactArgs(1),
+		Args:  cobra.RangeArgs(0, 1),
 		RunE: func(cmd *cobra.Command, args []string) error {
+			if owner && noOwner {
+				return errors.New("--owner and --no-owner name opposite decisions")
+			}
 			surfs, err := parseSurfaces(surfaces)
 			if err != nil {
 				return err
@@ -103,8 +120,44 @@ func newPendingApproveCmd() *cobra.Command {
 			if err != nil {
 				return err
 			}
+			id := ""
+			if len(args) == 1 {
+				id = args[0]
+			} else {
+				var list []pendingView
+				if err := c.Call(cmd.Context(), "reeve.pending.list", map[string]any{}, &list); err != nil {
+					return explain(err, root)
+				}
+				var waiting []pendingView
+				for _, p := range list {
+					if p.State == "pending" {
+						waiting = append(waiting, p)
+					}
+				}
+				switch len(waiting) {
+				case 0:
+					return errors.New("no pairing requests are waiting")
+				case 1:
+					id = waiting[0].PairingID
+				default:
+					var lines strings.Builder
+					for _, p := range waiting {
+						fmt.Fprintf(&lines, "  %s  %s  %s\n", p.PairingID, p.ClientInfo["name"], strings.Join(p.Surfaces, ","))
+					}
+					return fmt.Errorf("%d pairing requests are waiting; name the id:\n%s", len(waiting), lines.String())
+				}
+			}
+			params := map[string]any{"pairingId": id}
+			if len(surfs) > 0 {
+				params["surfaces"] = surfs
+			}
+			if owner {
+				params["owner"] = true
+			} else if noOwner {
+				params["owner"] = false
+			}
 			var rec pairingRecord
-			if err := c.Call(cmd.Context(), "reeve.pending.approve", map[string]any{"pairingId": args[0], "surfaces": surfs, "owner": owner}, &rec); err != nil {
+			if err := c.Call(cmd.Context(), "reeve.pending.approve", params, &rec); err != nil {
 				return explain(err, root)
 			}
 			out := cmd.OutOrStdout()
@@ -115,9 +168,9 @@ func newPendingApproveCmd() *cobra.Command {
 	}
 	f := cmd.Flags()
 	f.StringVar(&home, "home", "", "data root whose daemon to ask (default $REEVE_HOME or ~/reeve)")
-	f.StringSliceVar(&surfaces, "surface", nil, "surfaces the node may call (exec, delegate, transfer)")
+	f.StringSliceVar(&surfaces, "surface", nil, "surfaces the node may call (exec, delegate, transfer); default what the request asked for")
 	f.BoolVar(&owner, "owner", false, "make the node an owner of this machine")
-	_ = cmd.MarkFlagRequired("surface")
+	f.BoolVar(&noOwner, "no-owner", false, "do not make the node an owner, even where the default would")
 	return cmd
 }
 
@@ -144,13 +197,6 @@ func newPendingDenyCmd() *cobra.Command {
 	}
 	cmd.Flags().StringVar(&home, "home", "", "data root whose daemon to ask (default $REEVE_HOME or ~/reeve)")
 	return cmd
-}
-
-func ownerHint(p pendingView) string {
-	if p.Owner {
-		return " --owner"
-	}
-	return ""
 }
 
 func ownerNote(owner bool) string {

@@ -6,6 +6,8 @@ import (
 	"encoding/base64"
 	"errors"
 	"fmt"
+	"net"
+	"os"
 	"strings"
 	"time"
 
@@ -42,7 +44,7 @@ func newPairCmd() *cobra.Command {
 		Short: "Pair this machine with another reeve node",
 		Args:  cobra.NoArgs,
 	}
-	cmd.AddCommand(newPairRequestCmd(), newPairPollCmd())
+	cmd.AddCommand(newPairJoinCmd(), newPairRequestCmd(), newPairPollCmd(), newPairForgetCmd())
 	return cmd
 }
 
@@ -87,7 +89,10 @@ func newPairRequestCmd() *cobra.Command {
 				return errors.New("give --to, the target's URL, name or node id")
 			}
 			surfs, err := parseSurfaces(surfaces)
-			if err != nil {
+			if err != nil || len(surfs) == 0 {
+				if err == nil {
+					err = errors.New("--surface: name at least one of exec, delegate, transfer")
+				}
 				return err
 			}
 			root, err := dataRoot(home)
@@ -131,7 +136,7 @@ func newPairRequestCmd() *cobra.Command {
 			fmt.Fprint(out, serverCheck(cmd.Context(), c, to, pinned))
 			// The target's data root is the target's; this machine's
 			// --home does not belong on a command run over there.
-			fmt.Fprintf(out, "on the target, run:\n\n  %s\n\n", approveCommand(id, surfs, ""))
+			fmt.Fprintf(out, "on the target, run:\n\n  %s\n\n", approveCommand(id, false, ""))
 			if noWait {
 				fmt.Fprintf(out, "collect the token later: reeve pair poll --to %s --pairing %s%s\n", to, id, homeFlag(home))
 				return nil
@@ -291,6 +296,13 @@ func storeDelivered(cmd *cobra.Command, c *rpcclient.Client, keys pairKeys, root
 	if err != nil {
 		return err
 	}
+	// A machine reinstalled at the same address is a new node: the
+	// credential keyed by its old id is dead and is dropped here.
+	for id, p := range pairings {
+		if id != card.NodeID && p.URL == to {
+			delete(pairings, id)
+		}
+	}
 	// Keyed by the server's node id, which is also what the client pins
 	// the server's certificate to from now on (rpcclient.Credentials.NodeID).
 	pairings[card.NodeID] = identity.Pairing{URL: to, Token: string(token), Name: card.Name, Surfaces: r.Surfaces, PairedAt: time.Now().UTC()}
@@ -300,7 +312,157 @@ func storeDelivered(cmd *cobra.Command, c *rpcclient.Client, keys pairKeys, root
 	out := cmd.OutOrStdout()
 	fmt.Fprintf(out, "paired with %s (%s)  surfaces: %s\n", card.Name, card.NodeID, strings.Join(r.Surfaces, ", "))
 	fmt.Fprintf(out, "credential stored in %s\n", identity.PairingsPath(root))
+	if nudgeFleet(cmd.Context(), root) {
+		fmt.Fprintf(out, "%s is a peer of this machine now (`reeve list`)\n", card.Name)
+	}
 	return nil
+}
+
+// nudgeFleet tells this machine's daemon to read the pairings now, so the
+// node just paired is a peer instead of on the next tick. It says whether
+// a daemon answered; one that is not running is not an error here.
+func nudgeFleet(ctx context.Context, root string) bool {
+	c, _, err := clientFor("", root)
+	if err != nil {
+		return false
+	}
+	return c.Call(ctx, "reeve.fleet.refresh", map[string]any{}, nil) == nil
+}
+
+// `reeve pair join <url[#node-id]|name>` is the short path: it asks for
+// the three surfaces, prints the one-word approve the target's owner runs,
+// waits, stores the credential and makes the node a peer here. The url is
+// the pair line `reeve serve` prints on the target: with the node id after
+// `#` the certificate is verified against it, and nothing is left to
+// compare by eye; a name or node id is the one the daemon here found.
+func newPairJoinCmd() *cobra.Command {
+	var home, name string
+	var surfaces []string
+	var owner bool
+	cmd := &cobra.Command{
+		Use:   "join <url[#node-id]|name>",
+		Short: "Pair with a target in one step: ask, wait, store",
+		Args:  cobra.ExactArgs(1),
+		RunE: func(cmd *cobra.Command, args []string) error {
+			// The pair line carries the address and, over TLS, the node
+			// id after `#`; a name or node id alone is the one the
+			// daemon here found (resolveTo), pinned the same way.
+			to, pinned, _ := strings.Cut(args[0], "#")
+			surfs, err := parseSurfaces(surfaces)
+			if err != nil || len(surfs) == 0 {
+				if err == nil {
+					err = errors.New("--surface: name at least one of exec, delegate, transfer")
+				}
+				return err
+			}
+			root, err := dataRoot(home)
+			if err != nil {
+				return err
+			}
+			if !strings.Contains(to, "://") {
+				if to, pinned, err = resolveTo(cmd, home, to, pinned); err != nil {
+					return err
+				}
+			}
+			keys, err := loadPairKeys(root)
+			if err != nil {
+				return err
+			}
+			c, err := pairClient(to, keys, pinned)
+			if err != nil {
+				return err
+			}
+			if name == "" {
+				name = hostName()
+			}
+			params := map[string]any{
+				"nodeId":        keys.nodeID,
+				"signingKey":    base64.StdEncoding.EncodeToString(keys.sign.Public().(ed25519.PublicKey)),
+				"encryptionKey": base64.StdEncoding.EncodeToString(keys.encPub),
+				"surfaces":      surfs,
+				"clientInfo":    map[string]string{"name": name},
+			}
+			if owner {
+				params["owner"] = true
+			}
+			err = c.Call(cmd.Context(), "reeve.pair.request", params, nil)
+			var we *wire.Error
+			if !errors.As(err, &we) || we.Code != wire.CodePrincipalUnknown || !we.Data.Pending || we.Data.PairingID == "" {
+				return fmt.Errorf("the target did not record the request: %w", err)
+			}
+			id := we.Data.PairingID
+			out := cmd.OutOrStdout()
+			fmt.Fprintf(out, "request %s pending on %s (from %s)\n", id, to, name)
+			fmt.Fprint(out, serverCheck(cmd.Context(), c, to, pinned))
+			fmt.Fprintf(out, "on the target, run:\n\n  %s\n\n", approveCommand("", owner, ""))
+			return awaitPairing(cmd, c, keys, root, to, id)
+		},
+	}
+	f := cmd.Flags()
+	f.StringSliceVar(&surfaces, "surface", allSurfaces, "surfaces to ask for (exec, delegate, transfer)")
+	f.StringVar(&home, "home", "", "data root for the node key and the credential (default $REEVE_HOME or ~/reeve)")
+	f.StringVar(&name, "name", "", "what the target's owner sees as this machine's name (default: the hostname)")
+	f.BoolVar(&owner, "owner", false, "ask to be an owner of the target; its owner decides")
+	return cmd
+}
+
+// hostName is the machine's short name, or "reeve" when unknown.
+func hostName() string {
+	h, err := os.Hostname()
+	if err != nil {
+		return "reeve"
+	}
+	if host, _, err := net.SplitHostPort(h); err == nil {
+		h = host
+	}
+	return strings.Split(h, ".")[0]
+}
+
+// `reeve pair forget <node-id|url|name>` drops a pairing this machine
+// holds: a node reinstalled at another address, a machine sold. The other
+// side is the target's own `reeve revoke`.
+func newPairForgetCmd() *cobra.Command {
+	var home string
+	cmd := &cobra.Command{
+		Use:   "forget <node-id|url|name>",
+		Short: "Drop a pairing this machine holds",
+		Args:  cobra.ExactArgs(1),
+		RunE: func(cmd *cobra.Command, args []string) error {
+			root, err := dataRoot(home)
+			if err != nil {
+				return err
+			}
+			pairings, err := identity.ReadPairings(root)
+			if err != nil {
+				return err
+			}
+			var id string
+			for k, p := range pairings {
+				if k == args[0] || p.URL == args[0] || p.Name == args[0] {
+					if id != "" {
+						return fmt.Errorf("%q names more than one pairing; name the node id", args[0])
+					}
+					id = k
+				}
+			}
+			if id == "" {
+				return fmt.Errorf("this machine holds no pairing with %q; `reeve list` shows the paired nodes", args[0])
+			}
+			name := pairings[id].Name
+			delete(pairings, id)
+			if err := identity.WritePairings(root, pairings); err != nil {
+				return err
+			}
+			out := cmd.OutOrStdout()
+			fmt.Fprintf(out, "forgot %s (%s)\n", name, id)
+			if nudgeFleet(cmd.Context(), root) {
+				fmt.Fprintf(out, "the daemon here no longer lists it\n")
+			}
+			return nil
+		},
+	}
+	cmd.Flags().StringVar(&home, "home", "", "data root holding the pairing (default $REEVE_HOME or ~/reeve)")
+	return cmd
 }
 
 // `reeve pair poll --to <url> --pairing <id>` collects a decision made
@@ -371,15 +533,23 @@ func parseSurfaces(flag []string) ([]string, error) {
 			out = append(out, s)
 		}
 	}
-	if len(out) == 0 {
-		return nil, errors.New("--surface: name at least one of exec, delegate, transfer")
-	}
 	return out, nil
 }
 
-// approveCommand is the exact command the owner runs on the target.
-func approveCommand(id string, surfaces []string, home string) string {
-	return fmt.Sprintf("reeve pending approve %s --surface %s%s", id, strings.Join(surfaces, ","), homeFlag(home))
+// allSurfaces is what `pair join` asks for.
+var allSurfaces = []string{"exec", "delegate", "transfer"}
+
+// approveCommand is the exact command the owner runs on the target: with
+// no id when one request waits (the surfaces are what was asked for).
+func approveCommand(id string, owner bool, home string) string {
+	line := "reeve pending approve"
+	if id != "" {
+		line += " " + id
+	}
+	if owner {
+		line += " --owner"
+	}
+	return line + homeFlag(home)
 }
 
 // homeFlag is " --home <home>" when a data root was given explicitly.

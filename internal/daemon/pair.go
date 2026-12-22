@@ -196,6 +196,7 @@ func (s *Server) pairRequest(req *wire.Request, r *http.Request, body []byte) *w
 		SigningKey    string            `json:"signingKey"`
 		EncryptionKey string            `json:"encryptionKey"`
 		Surfaces      []string          `json:"surfaces"`
+		Owner         bool              `json:"owner"`
 		ClientInfo    map[string]string `json:"clientInfo"`
 	}
 	if e := wire.DecodeParams(req, &p); e != nil {
@@ -223,7 +224,7 @@ func (s *Server) pairRequest(req *wire.Request, r *http.Request, body []byte) *w
 	}
 	id, err := s.pair.pending.Add(pairing.Pending{
 		NodeID: p.NodeID, SigningKey: signingKey, EncryptionKey: encryptionKey,
-		Surfaces: p.Surfaces, ClientInfo: p.ClientInfo,
+		Surfaces: p.Surfaces, Owner: p.Owner, ClientInfo: p.ClientInfo,
 	}, now)
 	if err != nil {
 		// The fields were validated above; what is left is a duplicate id.
@@ -295,7 +296,7 @@ func (s *Server) pendingList() (any, *wire.Error) {
 	out := []pendingView{}
 	for _, p := range s.pair.pending.All() {
 		out = append(out, pendingView{
-			PairingID: p.PairingID, NodeID: p.NodeID, Surfaces: p.Surfaces, ClientInfo: p.ClientInfo,
+			PairingID: p.PairingID, NodeID: p.NodeID, Surfaces: p.Surfaces, Owner: p.Owner, ClientInfo: p.ClientInfo,
 			FirstSeen: p.FirstSeen, State: "pending",
 		})
 	}
@@ -319,7 +320,9 @@ type pendingView struct {
 	ClientInfo map[string]string `json:"clientInfo,omitempty"`
 	FirstSeen  time.Time         `json:"firstSeen"`
 	// State is pending or approved (the token waits for the caller's poll).
-	State      string    `json:"state"`
+	State string `json:"state"`
+	// Owner is the caller's wish while pending and what the owner granted
+	// once approved.
 	Owner      bool      `json:"owner,omitempty"`
 	ApprovedAt time.Time `json:"approvedAt,omitzero"`
 }
@@ -344,7 +347,11 @@ func (s *Server) pendingApprove(principal wire.Principal, req *wire.Request) (an
 	var p struct {
 		PairingID string   `json:"pairingId"`
 		Surfaces  []string `json:"surfaces"`
-		Owner     bool     `json:"owner"`
+		// Owner is nil unless the owner said --owner or --no-owner: the
+		// first pairing a fresh machine gets is its owner's (the person at
+		// the keyboard is pairing their own machine), and a pairing after
+		// that is not, unless said.
+		Owner *bool `json:"owner"`
 	}
 	if e := wire.DecodeParams(req, &p); e != nil {
 		return nil, e
@@ -352,8 +359,10 @@ func (s *Server) pendingApprove(principal wire.Principal, req *wire.Request) (an
 	if p.PairingID == "" {
 		return nil, paramError("pairingId", "pairingId is required")
 	}
-	if e := validSurfaces(p.Surfaces); e != nil {
-		return nil, e
+	if len(p.Surfaces) > 0 {
+		if e := validSurfaces(p.Surfaces); e != nil {
+			return nil, e
+		}
 	}
 	now := s.opt.Now()
 	s.expirePairing(now)
@@ -375,21 +384,48 @@ func (s *Server) pendingApprove(principal wire.Principal, req *wire.Request) (an
 	if err != nil {
 		return nil, s.internal(err)
 	}
+	// No surfaces named: what the request asked for.
 	surfaces := slices.Clone(p.Surfaces)
+	if len(surfaces) == 0 {
+		surfaces = slices.Clone(pend.Surfaces)
+	}
+	owner := p.Owner != nil && *p.Owner
+	if p.Owner == nil {
+		owner = s.freshMachine()
+	}
 	if err := s.opt.Jobs.PutPairing(jobs.Pairing{
-		NodeID: pend.NodeID, SigningKey: pend.SigningKey, TokenSHA256: sum[:], Surfaces: surfaces, Owner: p.Owner,
+		NodeID: pend.NodeID, SigningKey: pend.SigningKey, TokenSHA256: sum[:], Surfaces: surfaces, Owner: owner,
 	}); err != nil {
 		return nil, s.internal(err)
 	}
 	s.pair.mu.Lock()
 	s.pair.approved[p.PairingID] = approvedPairing{
-		nodeID: pend.NodeID, signingKey: pend.SigningKey, surfaces: surfaces, owner: p.Owner,
+		nodeID: pend.NodeID, signingKey: pend.SigningKey, surfaces: surfaces, owner: owner,
 		blob: blob, firstSeen: pend.FirstSeen, approvedAt: now,
 	}
 	s.pair.mu.Unlock()
 	s.pair.pending.Remove(p.PairingID)
-	s.auditPairing("pending.approve", principal, pend.NodeID, "approved", fmt.Sprintf("surfaces: %s; owner: %t", strings.Join(surfaces, ", "), p.Owner))
-	return pairingRecord{PairingID: p.PairingID, NodeID: pend.NodeID, Surfaces: surfaces, Owner: p.Owner, State: "approved", FirstSeen: pend.FirstSeen, DecidedAt: now.UTC()}, nil
+	s.auditPairing("pending.approve", principal, pend.NodeID, "approved", fmt.Sprintf("surfaces: %s; owner: %t", strings.Join(surfaces, ", "), owner))
+	return pairingRecord{PairingID: p.PairingID, NodeID: pend.NodeID, Surfaces: surfaces, Owner: owner, State: "approved", FirstSeen: pend.FirstSeen, DecidedAt: now.UTC()}, nil
+}
+
+// freshMachine reports whether no owner is known yet: no pairing with the
+// owner bit and no node in owner.nodes. The first pairing such a machine
+// gets is its owner's; one after that is not, unless the owner says so.
+func (s *Server) freshMachine() bool {
+	if s.opt.Config != nil && len(s.opt.Config.Owner.Nodes) > 0 {
+		return false
+	}
+	ps, err := s.opt.Jobs.Pairings()
+	if err != nil {
+		return false
+	}
+	for _, p := range ps {
+		if p.Owner {
+			return false
+		}
+	}
+	return true
 }
 
 // pendingDeny is reeve.pending.deny: the request is remembered as denied

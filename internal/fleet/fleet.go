@@ -222,7 +222,7 @@ func (f *Fleet) pairedPeers() map[string]string {
 	out := make(map[string]string, len(src))
 	for addr, pin := range src {
 		addr = BaseURL(addr)
-		if static[addr] || !nodeIDRe.MatchString(pin) || !(strings.HasPrefix(addr, "http://") || strings.HasPrefix(addr, "https://")) {
+		if static[addr] || !nodeIDRe.MatchString(pin) || (!strings.HasPrefix(addr, "http://") && !strings.HasPrefix(addr, "https://")) {
 			continue
 		}
 		out[addr] = pin

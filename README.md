@@ -215,26 +215,31 @@ sequenceDiagram
 
 The machine that will run the work (here `mac-studio`, its hostname; `node.name` in `reeve.yaml` when two share one), and the machine where Claude Code or Codex runs; both installed with the line above. The commands use the default data root, `~/reeve` (`--home` names another).
 
-On the target, one command:
+On the target, one command, which prints the pair line:
 
 ```sh
 reeve serve --listen 0.0.0.0:4747        # beyond loopback: TLS, and announced on the LAN (mDNS)
 ```
 
-On the caller:
+```
+reeve 0.16.0  node ed19:1a2b3c4d5e6f (mac-studio)  listening on 0.0.0.0:4747  transport tls  fingerprint …
+pair: reeve pair join https://192.168.1.20:4747#ed19:1a2b3c4d5e6f
+```
+
+On the caller, paste that line (a name the LAN announced works too: `reeve pair join mac-studio`):
 
 ```sh
 reeve serve &                            # loopback is enough here
-reeve pair request --to mac-studio --surface exec,delegate,transfer
+reeve pair join https://192.168.1.20:4747#ed19:1a2b3c4d5e6f
 ```
 
-`pair request` found the target by name, nothing configured: the target announced itself the moment it listened, and the caller's daemon took its address from the record, then fetched the card over TLS pinned to the node id in it. It prints the pairing id, the target's node id (`reeve hello` on the target confirms it), the exact approve command, and waits. Run that line on the target:
+`pair join` asks for the three surfaces and waits. Over TLS the node id after `#` is what the certificate is held to, so nothing is compared by eye. It prints the request, what the target presented, and the approve line — on the target that is one word: the one request waiting gets what it asked for, and the first pairing a machine gets is its owner's.
 
 ```sh
-reeve pending approve p-1a2b3c4d5e6 --surface exec,delegate,transfer
+reeve pending approve
 ```
 
-`pair request` prints `paired with mac-studio (ed19:…)` and stores the credential. One command left, on the caller:
+`pair join` prints `paired with mac-studio (ed19:…)`, stores the credential under `identity/pairings.json`, and the node is in `reeve list` at once: a paired node is a peer with no `discovery.static` entry and no restart. One command left, on the caller:
 
 ```sh
 reeve setup                              # registers reeve in the Claude Code or Codex it finds
@@ -242,7 +247,7 @@ reeve setup                              # registers reeve in the Claude Code or
 
 Open Claude Code or Codex in a project on the caller and ask it to run `go version` on `mac-studio` (which carries the same `commands.allow` line as [Five minutes, one machine](#five-minutes-one-machine)): it calls `exec` there with the credential the caller holds, through the target's policy. An approval on another node is the owner's surface there: it works when that node paired the caller with `--owner`, and the refusal says so. The CLI fallback runs on this machine only (`reeve exec --cwd home://src -- 'go version'`); another machine is the agent's `target`.
 
-**When the LAN has no multicast** (guest and corporate networks often block UDP 5353), give the address instead of the name: `reeve pair request --to https://192.168.1.20:4747 --surface exec,delegate,transfer`, the address `reeve serve` printed on the target; over TLS the node id is printed on first contact, to compare with `reeve hello` there before approving. Once paired, `reeve list` shows the node by name and everything above is the same. Nodes that speak plaintext (a trusted network) are never advertised: the caller's `reeve.yaml` lists them under `discovery.static` as `host:port`. A TLS-only listener on such a network is listed with its node id after `#`, `https://192.168.1.20:4747#ed19:…` (the id `reeve hello` prints there), and its card is then held to that id like an mDNS peer's.
+**When the LAN has no multicast** (guest and corporate networks often block UDP 5353; a WireGuard link never has it), the pair line is the whole story: it carries the address, so there is nothing to find. `pair request` and `pair poll` remain for a request made in two steps (`--no-wait`, then collect the token), and `pair forget <node-id|url|name>` drops a credential this machine holds: a machine reinstalled is a new node, and the next pairing at its old address replaces the dead one. Nodes that speak plaintext (a trusted network) are never advertised: the caller's `reeve.yaml` lists them under `discovery.static` as `host:port`. A TLS-only listener on such a network is listed with its node id after `#`, `https://192.168.1.20:4747#ed19:…`, and its card is then held to that id like a paired node's.
 
 Discovery only names a node. An mDNS record is anyone's to send, so the card behind it has to prove the node id; a name two nodes share is refused until you name the node id; `discovery.mdns: false` turns it off. [Security](#security) has the rest.
 
@@ -256,10 +261,10 @@ Day to day an MCP client calls the tools in [Tools](#tools); the CLI is the fall
 
 | Verb | Does |
 |---|---|
-| `serve [--listen IP:4747] [--log-level debug\|info\|warn\|error]` | the daemon: the control socket for the owner, the network listener (plaintext on loopback or a trusted network, TLS elsewhere), one start-up line naming the transport, the address, the node id and the certificate fingerprint; a TLS listener other machines can reach advertises itself over mDNS, and every daemon browses for the others |
+| `serve [--listen IP:4747] [--log-level debug\|info\|warn\|error]` | the daemon: the control socket for the owner, the network listener (plaintext on loopback or a trusted network, TLS elsewhere), one start-up line naming the transport, the address, the node id and the certificate fingerprint, then the pair line another machine pastes into `pair join`; a TLS listener other machines can reach advertises itself over mDNS, and every daemon browses for the others |
 | `probe` | this machine's signed card, as JSON, then exit |
 | `hello [target] [--pinned-node ed19:…]` | `reeve.hello`; by default this machine's daemon over the control socket; an `https://` target is pinned to a node id, or met for the first time over a self-signed leaf (and with a stored credential, called again as the paired principal) |
-| `list [target]` | the fleet a daemon sees: itself, its configured peers and the nodes mDNS found |
+| `list [target]` | the fleet a daemon sees: itself, its configured peers, the nodes mDNS found and the nodes it holds a pairing for |
 
 ### Jobs and approvals
 
@@ -278,10 +283,12 @@ Day to day an MCP client calls the tools in [Tools](#tools); the CLI is the fall
 
 | Verb | Does |
 |---|---|
-| `pair request --to URL\|name\|node-id --surface exec[,delegate\|transfer] [--name NAME] [--no-wait] [--pinned-node ed19:…]` | ask a target to pair with this machine; prints the id and the approve command, then waits and stores the credential (`--no-wait` returns at once); a name or node id is the one the daemon found, pinned to the node id its card carried, and a name two nodes carry is refused |
+| `pair join <url[#node-id]\|name> [--surface exec,delegate,transfer] [--name NAME] [--owner]` | the short path: ask for the three surfaces, print the one-word approve, wait, store the credential and make the node a peer here; the argument is the pair line `reeve serve` printed on the target — over TLS the node id after `#` is what the certificate is held to — or a name the daemon found |
+| `pair request --to URL\|name\|node-id --surface exec[,delegate\|transfer] [--name NAME] [--no-wait] [--pinned-node ed19:…]` | the two-step form: ask a target to pair with this machine; prints the id and the approve command, then waits and stores the credential (`--no-wait` returns at once); a name or node id is the one the daemon found, pinned to the node id its card carried, and a name two nodes carry is refused |
 | `pair poll --to URL --pairing ID [--pinned-node ed19:…]` | collect the token of a request made earlier, or hear that it is still pending or denied |
 | `pending list` | pairing requests waiting for a decision or for their pickup |
-| `pending approve <pairingId> --surface exec[,…] [--owner]` | approve with the surfaces to grant |
+| `pending approve [<pairingId>] [--surface exec[,…]] [--owner\|--no-owner]` | approve; no id names the one request waiting, no `--surface` grants what was asked for, and the first pairing a fresh machine gets is its owner's — one after that is not, unless `--owner` |
+| `pair forget <node-id\|url\|name>` | drop a credential this machine holds; the daemon here stops listing the node at once |
 | `pending deny <pairingId>` | deny; the caller's poll hears `denied` |
 | `pairings` | the nodes allowed to call this machine, what `pending approve` granted; the credentials this machine holds for others are in `identity/pairings.json` |
 | `revoke <nodeId>` | drop a pairing; its token and key stop working together |
