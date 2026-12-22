@@ -271,10 +271,39 @@ func (r *run) handshake(s agents.Session) error {
 
 // threadParams is thread/start or thread/resume's params.
 func threadParams(s agents.Session) any {
+	sandbox, approval := threadGates(s.Args)
 	if s.Resume != "" {
-		return threadResumeParams{ThreadID: s.Resume, CWD: s.Worktree}
+		return threadResumeParams{ThreadID: s.Resume, CWD: s.Worktree, Sandbox: sandbox, ApprovalPolicy: approval}
 	}
-	return threadStartParams{CWD: s.Worktree}
+	return threadStartParams{CWD: s.Worktree, Sandbox: sandbox, ApprovalPolicy: approval}
+}
+
+// threadGates is what a delegate thread asks the vendor for: a worktree it
+// may edit, and approvals only when the agent itself asks to leave the
+// sandbox. Codex's own defaults are read-only and untrusted, which would
+// put every edit the task is made of to the orchestrator as a permission
+// request. A profile's `-c sandbox_mode=…` / `-c approval_policy=…` is the
+// thread's value instead — the vendor takes the thread's value over the
+// command line's, so the profile's is passed on rather than overridden;
+// config.validate has already refused the two values that would switch the
+// vendor's gates off (approval_policy=never, sandbox_mode=
+// danger-full-access), so the orchestrator's approval stays the only one.
+func threadGates(args []string) (sandbox, approval string) {
+	sandbox, approval = "workspace-write", "on-request"
+	for i := 0; i+1 < len(args); i++ {
+		if args[i] != "-c" {
+			continue
+		}
+		key, value, _ := strings.Cut(args[i+1], "=")
+		switch key {
+		case "sandbox_mode":
+			sandbox = value
+		case "approval_policy":
+			approval = value
+		}
+		i++
+	}
+	return sandbox, approval
 }
 
 // call sends a request and waits for its response, ctx, or the end of the

@@ -567,6 +567,69 @@ func TestResumeSendsThreadResume(t *testing.T) {
 	}
 }
 
+// threadParamsOf is what a thread/start or thread/resume carried.
+type threadParamsOf struct {
+	CWD            string `json:"cwd"`
+	Sandbox        string `json:"sandbox"`
+	ApprovalPolicy string `json:"approvalPolicy"`
+}
+
+// A delegate thread may edit its worktree: the adapter asks codex for
+// workspace-write and on-request (codex's own defaults are read-only and
+// untrusted, which would ask the orchestrator about every edit the task is
+// made of). A profile's -c sandbox_mode=… / approval_policy=… is the
+// thread's value instead; config.validate already refused the two values
+// that switch the vendor's gates off.
+func TestThreadAsksForAWritableWorktree(t *testing.T) {
+	for _, c := range []struct {
+		name            string
+		args            []string
+		sandbox, policy string
+	}{
+		{"no profile", nil, "workspace-write", "on-request"},
+		{"other extras", []string{"-c", "model_reasoning_effort=high"}, "workspace-write", "on-request"},
+		{"profile names both", []string{"-c", "sandbox_mode=read-only", "-c", "approval_policy=untrusted"}, "read-only", "untrusted"},
+		{"profile names the sandbox", []string{"-c", "sandbox_mode=read-only"}, "read-only", "on-request"},
+		{"profile names the policy", []string{"-c", "approval_policy=on-failure"}, "workspace-write", "on-failure"},
+	} {
+		recPath := stubbed(t, "turn.jsonl")
+		s := session(t)
+		s.Args = c.args
+		if _, err := start(t, s, &recordedSink{}).Wait(); err != nil {
+			t.Fatalf("%s: Wait: %v", c.name, err)
+		}
+		rec := readRecord(t, recPath)
+		var p threadParamsOf
+		if err := json.Unmarshal(rec.Start, &p); err != nil {
+			t.Fatalf("%s: thread/start params %s: %v", c.name, rec.Start, err)
+		}
+		if p.Sandbox != c.sandbox || p.ApprovalPolicy != c.policy {
+			t.Errorf("%s: thread/start sandbox %q approvalPolicy %q, want %q %q", c.name, p.Sandbox, p.ApprovalPolicy, c.sandbox, c.policy)
+		}
+		wd, _ := filepath.EvalSymlinks(s.Worktree)
+		if p.CWD != s.Worktree && p.CWD != wd {
+			t.Errorf("%s: thread/start cwd %q, want %q", c.name, p.CWD, s.Worktree)
+		}
+	}
+
+	// thread/resume asks for the same.
+	recPath := stubbed(t, "resume.jsonl")
+	s := session(t)
+	s.Resume = "th-1"
+	s.Timeout = 5 * time.Second
+	if _, err := start(t, s, &recordedSink{}).Wait(); err != nil {
+		t.Fatalf("Wait: %v", err)
+	}
+	rec := readRecord(t, recPath)
+	var p threadParamsOf
+	if err := json.Unmarshal(rec.Resume, &p); err != nil {
+		t.Fatalf("thread/resume params %s: %v", rec.Resume, err)
+	}
+	if p.Sandbox != "workspace-write" || p.ApprovalPolicy != "on-request" {
+		t.Fatalf("thread/resume sandbox %q approvalPolicy %q, want workspace-write on-request", p.Sandbox, p.ApprovalPolicy)
+	}
+}
+
 // Cancel ends the run with the ctx error and the process tree with it;
 // Wait after Cancel answers the same.
 func TestCancelKillsTheStub(t *testing.T) {

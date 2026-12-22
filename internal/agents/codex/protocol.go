@@ -163,11 +163,18 @@ type initializeParams struct {
 
 type threadStartParams struct {
 	CWD string `json:"cwd"`
+	// Sandbox and ApprovalPolicy are the vendor's own gates for the
+	// thread; threadGates names their values.
+	Sandbox        string `json:"sandbox"`
+	ApprovalPolicy string `json:"approvalPolicy"`
 }
 
 type threadResumeParams struct {
 	ThreadID string `json:"threadId"`
 	CWD      string `json:"cwd"`
+
+	Sandbox        string `json:"sandbox"`
+	ApprovalPolicy string `json:"approvalPolicy"`
 }
 
 // userInput is TextUserInput, the one UserInput shape a task needs.

@@ -62,6 +62,10 @@ type stubRecord struct {
 	Echo      string         `json:"echo,omitempty"`
 	Methods   []string       `json:"methods"`
 	Decisions map[string]any `json:"decisions"`
+	// Start and Resume are thread/start's and thread/resume's params as
+	// sent, for the tests that read what the thread was asked for.
+	Start  json.RawMessage `json:"start,omitempty"`
+	Resume json.RawMessage `json:"resume,omitempty"`
 	// Violations are wire rules the adapter broke.
 	Violations []string `json:"violations,omitempty"`
 }
@@ -182,6 +186,13 @@ func stubServer(_ []string, rec *stubRecord, save func()) int {
 			}
 		} else {
 			rec.Methods = append(rec.Methods, key)
+			if key == "thread/start" || key == "thread/resume" {
+				if key == "thread/start" {
+					rec.Start = m["params"]
+				} else {
+					rec.Resume = m["params"]
+				}
+			}
 		}
 		save()
 		for i := range steps {

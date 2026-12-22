@@ -756,7 +756,10 @@ func (c *CodexProfile) validate(field string) error {
 		// The two switches that would switch Codex's own gates off: the
 		// approval the orchestrator gives is the only approval there is
 		// (THREAT_MODEL, "never a blanket skip-permissions"), and the sandbox
-		// is the vendor's, which the daemon does not replace.
+		// is the vendor's, which the daemon does not replace: the adapter asks
+		// each delegate thread for workspace-write and on-request, and a
+		// profile's sandbox_mode or approval_policy is the thread's value
+		// instead (codex.threadGates).
 		if (k == "approval_policy" && v == "never") || (k == "sandbox_mode" && v == "danger-full-access") {
 			return fmt.Errorf("config: %s.extra.%s=%s would switch off Codex's own gate; remove it", field, k, v)
 		}
