@@ -348,7 +348,7 @@ type jobEventsIn struct {
 
 var approveTool = &mcp.Tool{
 	Name:        ToolApprove,
-	Description: "Answer an approval request with one of the options it offered — request.options[].optionId, such as allow-once, allow-for-session or reject-once — with the user's choice, never the agent's own: the option goes to the daemon as a selected outcome. An option that was not offered is approval_outcome_invalid (-32010) and is never read as approval. allow-for-session is a command request's third option: the daemon remembers it for exactly that plan, so offer it only when the user says so. Returns the Job.",
+	Description: "Answer an approval request with one of the options it offered — request.options[].optionId — an exec command's allow-once, allow-for-session or reject-once, a Codex command's accept, acceptForSession, decline or cancel — with the user's choice, never the agent's own: the option goes to the daemon as a selected outcome. An option that was not offered is approval_outcome_invalid (-32010) and is never read as approval. allow-for-session is a command request's third option: the daemon remembers it for exactly that plan, so offer it only when the user says so. Returns the Job.",
 	Annotations: &mcp.ToolAnnotations{ReadOnlyHint: false, DestructiveHint: boolPtr(false), IdempotentHint: false, OpenWorldHint: boolPtr(false)},
 	InputSchema: schema(map[string]any{
 		"jobId":     stringProperty("the paused job"),
