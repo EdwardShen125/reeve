@@ -1,8 +1,10 @@
 package daemon
 
 import (
+	"context"
 	"fmt"
 	"strings"
+	"time"
 
 	"github.com/EdwardShen125/reeve/internal/fleet"
 	"github.com/EdwardShen125/reeve/internal/wire"
@@ -52,4 +54,21 @@ func (s *Server) handleResolve(p wire.Principal, req *wire.Request) (any, *wire.
 		parts[i] = fmt.Sprintf("%s (%s)", r.Addr, r.NodeID)
 	}
 	return nil, wire.Errf(wire.CodeInvalidParams, "ambiguous", "%d cached nodes are named %q: %s; name a node id", len(peers), params.Target, strings.Join(parts, ", "))
+}
+
+// handleFleetRefresh answers reeve.fleet.refresh: the owner's nudge that
+// re-reads the pairings file and the network, so a node just paired is a
+// peer now instead of on the next tick. The answer is empty — the cards
+// come from reeve.fleet — and a peer that is away is not an error here:
+// the tick retries it. Owner only (the control endpoint).
+func (s *Server) handleFleetRefresh(p wire.Principal, req *wire.Request) (any, *wire.Error) {
+	if !p.Owner {
+		return nil, wire.Errf(wire.CodeMethodNotFound, "method_not_found", "method %q not found", req.Method)
+	}
+	if s.opt.Fleet != nil {
+		ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+		defer cancel()
+		_ = s.opt.Fleet.Refresh(ctx)
+	}
+	return map[string]any{}, nil
 }

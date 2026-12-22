@@ -122,7 +122,7 @@ func newServeCmd() *cobra.Command {
 				return err
 			}
 			peers := fleet.New(fleet.Options{
-				Peers: cfg.Discovery.Static, Self: identity.NodeID(key.Public()), SelfName: cfg.Node.Name, Log: log,
+				Peers: cfg.Discovery.Static, Paired: pairedPeers(root), Self: identity.NodeID(key.Public()), SelfName: cfg.Node.Name, Log: log,
 			})
 			// The resolver chain for the network listener (DESIGN FR6): the
 			// control endpoint is the owner's and never goes through it; the
@@ -282,6 +282,24 @@ func newServeCmd() *cobra.Command {
 // platform has one, each item bound to this node's id. keychain without a
 // keychain on this machine is a startup error naming the key; auto and
 // file never are.
+// pairedPeers is what the fleet reads at every refresh: the address →
+// node id of every pairing this machine holds (identity/pairings.json),
+// so a node paired after start is a peer without a restart or a config
+// edit. A file that cannot be read is no pairing.
+func pairedPeers(root string) func() map[string]string {
+	return func() map[string]string {
+		m, err := identity.ReadPairings(root)
+		if err != nil {
+			return nil
+		}
+		out := make(map[string]string, len(m))
+		for id, p := range m {
+			out[p.URL] = id
+		}
+		return out
+	}
+}
+
 func openSecrets(root string, cfg *config.Config, key ed25519.PrivateKey) (secrets.Store, error) {
 	priv, _, err := identity.EnsureEncKey(root)
 	if err != nil {

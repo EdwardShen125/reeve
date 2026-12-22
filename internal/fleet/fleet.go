@@ -44,6 +44,14 @@ type Options struct {
 	// an https URL base with the node id it is pinned to after `#`
 	// (ParsePeer).
 	Peers []string
+	// Paired returns the address → node id of every node this machine
+	// holds a pairing credential for (identity/pairings.json), read at
+	// each refresh: a pairing that just landed is a peer without a
+	// restart, pinned to the id its credential is keyed by. Unlike a
+	// record the network sent it is never forgotten while it is away —
+	// the owner vouched for it — and a static entry naming the same
+	// address is the one fetched.
+	Paired func() map[string]string
 	// Keys returns the pinned key for a node id (pairing, M2). A signed card
 	// is cached only when it verifies against that key.
 	Keys func(nodeID string) (ed25519.PublicKey, bool)
@@ -61,9 +69,12 @@ type Options struct {
 // BaseURL of its static-list entry), never by the node id the card claims:
 // a peer can only ever replace what that same address served before.
 type Fleet struct {
-	opt     Options
-	mu      sync.RWMutex
-	entries map[string]entry
+	opt Options
+	mu  sync.RWMutex
+	// refreshing serializes Refresh: Run's tick and the owner's nudge
+	// (reeve.fleet.refresh) never fetch in the same instant.
+	refreshing sync.Mutex
+	entries    map[string]entry
 	// discovered are the mDNS peers: address to the node id the record
 	// pinned it to and when it was added. Discovered peers refresh with
 	// the rest, but one that fails is retried on the slow cadence and
@@ -174,7 +185,7 @@ func (f *Fleet) Add(peer, nodeID string) bool {
 	return true
 }
 
-// Peers lists every configured and discovered address, sorted (the
+// Peers lists every configured, discovered and paired address, sorted (the
 // start-up line and the tests read it).
 func (f *Fleet) Peers() []string {
 	f.mu.RLock()
@@ -183,11 +194,40 @@ func (f *Fleet) Peers() []string {
 	for addr := range f.discovered {
 		out = append(out, addr)
 	}
+	for addr := range f.pairedPeers() {
+		out = append(out, addr)
+	}
 	for i, p := range out {
 		out[i] = BaseURL(p)
 	}
 	slices.Sort(out)
 	return slices.Compact(out)
+}
+
+// pairedPeers is what Paired answers as address → pin, less the addresses
+// a static entry names (that entry is the one fetched) and less a
+// malformed address or pin, which is left out rather than dialed.
+func (f *Fleet) pairedPeers() map[string]string {
+	if f.opt.Paired == nil {
+		return nil
+	}
+	src := f.opt.Paired()
+	if len(src) == 0 {
+		return nil
+	}
+	static := make(map[string]bool, len(f.opt.Peers))
+	for _, p := range f.opt.Peers {
+		static[BaseURL(p)] = true
+	}
+	out := make(map[string]string, len(src))
+	for addr, pin := range src {
+		addr = BaseURL(addr)
+		if static[addr] || !nodeIDRe.MatchString(pin) || !(strings.HasPrefix(addr, "http://") || strings.HasPrefix(addr, "https://")) {
+			continue
+		}
+		out[addr] = pin
+	}
+	return out
 }
 
 // Resolve lists the cached nodes a target names, by name or node id, in
@@ -298,6 +338,8 @@ func ParsePeer(peer string) (addr, pin string, err error) {
 // logged (once per outage) and not returned: it is retried on the next slow
 // tick, and its last card goes stale.
 func (f *Fleet) Refresh(ctx context.Context) error {
+	f.refreshing.Lock()
+	defer f.refreshing.Unlock()
 	type failure struct {
 		addr, peer string
 		err        error
@@ -343,6 +385,30 @@ func (f *Fleet) Refresh(ctx context.Context) error {
 			}
 		}(addr, dp)
 	}
+	for addr, pin := range f.pairedPeers() {
+		wg.Add(1)
+		go func(addr, pin string) {
+			defer wg.Done()
+			// A pairing is a peer the owner vouched for: fetched pinned to
+			// its credential's node id, kept while it is away (never
+			// expired like a record's), and its outage is noted like a
+			// discovered peer's, once.
+			accepted, err := f.fetchPinned(ctx, addr, pin)
+			if err != nil {
+				var claims *claimsError
+				if errors.As(err, &claims) {
+					f.opt.Log.Info("fleet: a paired node's card names this node; ignoring it", "peer", addr, "err", err.Error())
+					return
+				}
+				f.noteDiscoveredFailure(addr, err)
+				return
+			}
+			f.answeredAgain(addr)
+			if err := f.put(addr, accepted, f.opt.Now()); err != nil {
+				f.noteDiscoveredFailure(addr, err)
+			}
+		}(addr, pin)
+	}
 	wg.Wait()
 	slices.SortFunc(failures, func(a, b failure) int { return strings.Compare(a.addr, b.addr) })
 	errs := make([]error, len(failures))
@@ -366,17 +432,25 @@ func (f *Fleet) refreshDiscovered(ctx context.Context, addr string, dp discovere
 		return err
 	}
 	f.mu.Lock()
-	recovered := f.discoveredFailing[addr]
-	delete(f.discoveredFailing, addr)
 	if d, ok := f.discovered[addr]; ok {
 		d.answered = true
 		f.discovered[addr] = d
 	}
 	f.mu.Unlock()
-	if recovered {
-		f.opt.Log.Info("fleet: a discovered peer answers again", "peer", addr)
-	}
+	f.answeredAgain(addr)
 	return f.put(addr, accepted, f.opt.Now())
+}
+
+// answeredAgain clears a peer's outage note and logs its recovery once:
+// a discovered peer's or a paired node's.
+func (f *Fleet) answeredAgain(addr string) {
+	f.mu.Lock()
+	recovered := f.discoveredFailing[addr]
+	delete(f.discoveredFailing, addr)
+	f.mu.Unlock()
+	if recovered {
+		f.opt.Log.Info("fleet: a peer answers again", "peer", addr)
+	}
 }
 
 // expire forgets a discovered peer that has never answered once it is a

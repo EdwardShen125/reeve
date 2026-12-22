@@ -589,6 +589,10 @@ func (s *Server) handleRPC(w http.ResponseWriter, r *http.Request) {
 		} else if req.Method == "reeve.fleet.resolve" {
 			// The owner's lookup of a target's address (pair --to by name).
 			result, rpcErr = s.handleResolve(principal, req)
+		} else if req.Method == "reeve.fleet.refresh" {
+			// The owner's nudge after a pairing landed: the paired node
+			// is a peer now, not on the next tick.
+			result, rpcErr = s.handleFleetRefresh(principal, req)
 		} else if s.opt.Home != "" && slices.Contains(transferMethods, req.Method) {
 			result, rpcErr = s.handleTransferMethod(req, principal)
 		} else if isProfileMethod(req.Method) {
