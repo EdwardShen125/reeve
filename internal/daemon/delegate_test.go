@@ -313,13 +313,15 @@ func TestDelegateHappyPathWithAGitRepo(t *testing.T) {
 		t.Fatalf("diffstat %q", j.Result.Diffstat)
 	}
 	// The session the adapter got: the worktree under the data root, named
-	// after the repo and the job, the task, the ceiling.
+	// after the repo and the job, the task; no ceiling of its own — the
+	// run's context is the ceiling, which the daemon can stop while a
+	// permission request waits (PROTOCOL 8.2).
 	s := fa.last()
 	want := filepath.Join(realPath(t, ts.home), "worktrees", "api-"+j.JobID)
 	if filepath.Clean(s.Worktree) != filepath.Clean(want) {
 		t.Fatalf("worktree %s, wanted %s", s.Worktree, want)
 	}
-	if s.Task != "add a file" || s.Resume != "" || s.Timeout != time.Hour || s.Profile != "" {
+	if s.Task != "add a file" || s.Resume != "" || s.Timeout != 0 || s.Profile != "" {
 		t.Fatalf("session %+v", s)
 	}
 	if out := strings.TrimSpace(testGit(t, s.Worktree, "log", "-1", "--format=%an <%ae> %s")); out != "reeve <reeve@localhost> reeve "+j.JobID {
@@ -682,8 +684,9 @@ func TestDelegateCancelCancelsTheRun(t *testing.T) {
 	}
 }
 
-// timeoutSec bounds the run: the job fails with reason timeout and the
-// adapter's session carried the ceiling.
+// timeoutSec bounds the run: the job fails with reason timeout, and the
+// ceiling is the run's context, not a bound of the adapter's own (the
+// daemon stops it while a permission request waits).
 func TestDelegateTimeoutEndsTheJobFailed(t *testing.T) {
 	fa := &fakeAdapter{name: "fake", status: agents.Status{Installed: true, Auth: agents.AuthReady}}
 	fa.script = func(ctx context.Context, s agents.Session, sink agents.Sink) (agents.Result, error) {
@@ -700,8 +703,8 @@ func TestDelegateTimeoutEndsTheJobFailed(t *testing.T) {
 	if d := time.Since(began); d > 5*time.Second {
 		t.Fatalf("the ceiling took %v", d)
 	}
-	if s := fa.last(); s.Timeout != time.Second {
-		t.Fatalf("session timeout %v", s.Timeout)
+	if s := fa.last(); s.Timeout != 0 {
+		t.Fatalf("session timeout %v, want none: the context is the ceiling", s.Timeout)
 	}
 	if ps := decodePhase(t, terminalPhase(t, events(t, ts, j.JobID))); ps.Phase != wire.JobFailed || ps.Reason != reasonTimeout {
 		t.Fatalf("terminal phase %+v", ps)
@@ -721,11 +724,67 @@ func TestDelegateTimeoutEndsTheJobFailed(t *testing.T) {
 	if j.State != wire.JobFailed {
 		t.Fatalf("with the default ceiling: %s", j.State)
 	}
-	if fa.last().Timeout != time.Second || j.Deadline.IsZero() {
+	if fa.last().Timeout != 0 || j.Deadline.IsZero() {
 		t.Fatalf("session timeout %v, deadline %v", fa.last().Timeout, j.Deadline)
 	}
 	if ps := decodePhase(t, terminalPhase(t, events(t, ts2, j.JobID))); ps.Phase != wire.JobFailed || ps.Reason != reasonTimeout {
 		t.Fatalf("terminal phase %+v", ps)
+	}
+}
+
+// The ceiling is the agent's time, not the human's: a permission request
+// that waits longer than the whole timeoutSec does not end the job, the
+// job's deadline moves by the wait, and once answered the clock goes on
+// from where it stopped.
+func TestDelegateCeilingStopsWhileARequestWaits(t *testing.T) {
+	fa := &fakeAdapter{name: "fake", status: agents.Status{Installed: true, Auth: agents.AuthReady}}
+	fa.script = func(ctx context.Context, s agents.Session, sink agents.Sink) (agents.Result, error) {
+		if _, err := sink.RequestApproval(ctx, wire.ApprovalRequest{
+			Kind: policy.KindCommand, Title: "run tests",
+			Options: []wire.ApprovalOption{{OptionID: "allow-once", Kind: wire.ApprovalKindAllowOnce}, {OptionID: "reject-once", Kind: wire.ApprovalKindRejectOnce}},
+		}); err != nil {
+			return agents.Result{}, err
+		}
+		<-ctx.Done() // the agent works on until the ceiling
+		return agents.Result{}, ctx.Err()
+	}
+	ts := newDelegateServer(t, identity.Chain{}, delegateRules(), fa, nil)
+	j := delegateRPC(t, ts.ctl, map[string]any{"task": "run the tests", "agent": "fake", "timeoutSec": 1})
+	j = waitState(t, ts, j.JobID, wire.JobAuthRequired)
+	before := j.Deadline
+	// Two and a half ceilings go by with nobody deciding.
+	time.Sleep(2500 * time.Millisecond)
+	if cur := getJob(t, ts, j.JobID); cur.State != wire.JobAuthRequired {
+		t.Fatalf("after 2.5x timeoutSec waiting: %s", cur.State)
+	}
+	var req wire.ApprovalRequest
+	for _, e := range events(t, ts, j.JobID) {
+		if e.Kind == wire.EvApprovalRequested {
+			if err := json.Unmarshal(e.Payload, &req); err != nil {
+				t.Fatal(err)
+			}
+		}
+	}
+	if req.RequestID == "" {
+		t.Fatal("no approval.requested event")
+	}
+	_, resp := rpc(t, ts.ctl, "", "reeve.approvals.decide", map[string]any{"jobId": j.JobID, "requestId": req.RequestID, "outcome": wire.ApprovalOutcome{Outcome: wire.ApprovalSelected, OptionID: "allow-once"}}, nil)
+	if resp.Error != nil {
+		t.Fatalf("decide: %+v", resp.Error)
+	}
+	decided := time.Now()
+	j = waitTerminal(t, ts, j.JobID)
+	if ps := decodePhase(t, terminalPhase(t, events(t, ts, j.JobID))); j.State != wire.JobFailed || ps.Reason != reasonTimeout {
+		t.Fatalf("after the wait: %s %+v, want failed by the ceiling that went on", j.State, ps)
+	}
+	// The remaining ceiling, about a second, ran after the decision —
+	// the clock did not run down while the request waited.
+	if d := time.Since(decided); d < 700*time.Millisecond {
+		t.Fatalf("the run ended %v after the decision: the ceiling ran during the wait", d)
+	}
+	// The deadline on the wire moved by the wait.
+	if moved := j.Deadline.Sub(before); moved < 2*time.Second {
+		t.Fatalf("deadline moved by %v, want the 2.5s wait", moved)
 	}
 }
 

@@ -117,8 +117,10 @@ type Session struct {
 	// merged the environment with the values it read from the keychain.
 	Args []string
 	Env  map[string]string
-	// Timeout is the wall-clock ceiling the daemon enforces on top of
-	// whatever the agent does about its own prompts.
+	// Timeout is a wall-clock bound of the adapter's own, on top of ctx,
+	// for a caller that wants a second one. The daemon gives none: its
+	// run context is the ceiling, which it stops while a permission
+	// request waits (PROTOCOL 8.2).
 	Timeout time.Duration
 	// OnBehalfOf is the principal the task is for.
 	OnBehalfOf *wire.Subject

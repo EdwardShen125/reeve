@@ -581,15 +581,18 @@ func (s *Server) runDelegate(ctx context.Context, rr *run, j wire.Job, plan wire
 		s.finishDelegate(j, delegateOutcome{state: wire.JobCanceled, reason: reasonCanceled})
 		return
 	}
-	// Running: the adapter, bounded by the ceiling.
+	// Running: the adapter, bounded by the ceiling — a clock that stops
+	// while a permission request waits, so the run's context carries no
+	// deadline of its own and the adapter is given none either.
 	s.delegatePhase(j.JobID, wire.JobWorking, phaseRunning, nil)
 	runCtx := ctx
+	var clock *runClock
 	if ceiling > 0 {
 		var cancel context.CancelFunc
-		runCtx, cancel = context.WithTimeout(ctx, ceiling)
+		runCtx, cancel, clock = startRunClock(ctx, ceiling, s.opt.Now)
 		defer cancel()
 	}
-	sink := &delegateSink{s: s, jobID: j.JobID, planID: plan.PlanID, rr: rr}
+	sink := &delegateSink{s: s, jobID: j.JobID, planID: plan.PlanID, rr: rr, clock: clock}
 	// A held secret under a name the agent reads its credential from goes
 	// with the run as it went to Detect: a provider's key set with
 	// `reeve secret set` needs no profile to name it.
@@ -600,7 +603,9 @@ func (s *Server) runDelegate(ctx context.Context, rr *run, j wire.Job, plan wire
 	run, err := adapter.Start(runCtx, agents.Session{
 		Worktree: wt, Task: d.Task, Resume: d.SessionID, Profile: d.Profile,
 		Args: compiled.args, Env: compiled.env,
-		Timeout: ceiling, OnBehalfOf: principal.OnBehalfOf,
+		// No bound of the adapter's own: the run's context is the
+		// ceiling, which the daemon can stop while a request waits.
+		Timeout: 0, OnBehalfOf: principal.OnBehalfOf,
 	}, sink)
 	if err != nil {
 		sink.close()
@@ -617,7 +622,7 @@ func (s *Server) runDelegate(ctx context.Context, rr *run, j wire.Job, plan wire
 		// sure the agent's own process is gone too.
 		run.Cancel()
 		o := delegateOutcome{state: wire.JobCanceled, reason: reasonCanceled, res: &res, base: base}
-		if errors.Is(runCtx.Err(), context.DeadlineExceeded) {
+		if clock != nil && clock.expired() {
 			o.state, o.reason = wire.JobFailed, reasonTimeout
 		}
 		s.finishDelegate(j, o)
@@ -1034,6 +1039,9 @@ type delegateSink struct {
 	jobID  string
 	planID string
 	rr     *run
+	// clock is the run's ceiling, nil when the run has none; it stops
+	// while a permission request waits.
+	clock  *runClock
 	mu     sync.Mutex
 	closed bool
 }
@@ -1117,9 +1125,24 @@ func (k *delegateSink) RequestApproval(ctx context.Context, r wire.ApprovalReque
 	}
 	timer := time.NewTimer(window)
 	defer timer.Stop()
+	// The human's time is not the run's: the ceiling stops here and goes
+	// on, with the job's deadline moved by the wait, when the run does.
+	if k.clock != nil {
+		k.clock.pause()
+	}
+	resume := func() {
+		if k.clock == nil {
+			return
+		}
+		k.clock.resume()
+		s.updateJob(k.jobID, func(stored *wire.Job) {
+			stored.Deadline = k.clock.deadline()
+		})
+	}
 	for {
 		a, ok, err := s.opt.Jobs.Approval(k.jobID, r.RequestID)
 		if err != nil || !ok {
+			resume()
 			return wire.ApprovalOutcome{}, fmt.Errorf("approval %s: %v", r.RequestID, err)
 		}
 		if a.Decided() {
@@ -1131,6 +1154,7 @@ func (k *delegateSink) RequestApproval(ctx context.Context, r wire.ApprovalReque
 				k.rr.cancel()
 				return a.Outcome, nil
 			}
+			resume()
 			s.resumeDelegate(k.jobID)
 			return a.Outcome, nil
 		}
@@ -1141,6 +1165,7 @@ func (k *delegateSink) RequestApproval(ctx context.Context, r wire.ApprovalReque
 			return wire.ApprovalOutcome{}, ctx.Err()
 		case <-timer.C:
 			s.timeoutPending(j, reqs)
+			resume()
 			s.resumeDelegate(k.jobID)
 			return wire.ApprovalOutcome{}, errors.New("no decision within the approval window")
 		case <-k.rr.wake:
