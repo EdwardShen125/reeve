@@ -618,6 +618,11 @@ func (s *Server) handleRPC(w http.ResponseWriter, r *http.Request) {
 			// resolved principal; they answer method_not_found
 			// themselves without a store.
 			result, rpcErr = s.handleLeaseMethod(req, principal)
+		} else if req.Method == "reeve.jobs.track" || req.Method == "reeve.jobs.where" {
+			// The owner's job-to-node record (PROTOCOL section 7): a proxy
+			// that restarted follows a job by its id. Owner only, never
+			// advertised; it answers method_not_found itself without a store.
+			result, rpcErr = s.handleJobWhere(req, principal)
 		} else if s.opt.Jobs != nil {
 			result, rpcErr = s.handleJobMethod(r.Context(), req, principal)
 		} else {
