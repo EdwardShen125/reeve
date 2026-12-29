@@ -18,6 +18,8 @@ jobs:
     runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@v5
+        with:
+          fetch-depth: 0 # the previous tag daemon step (Linux) builds the last release from its tag
       - uses: actions/setup-go@v6
         with:
           go-version: "1.26"
@@ -31,6 +33,42 @@ jobs:
           # prints a megabyte page stalled a runner for the better part
           # of an hour, looking like a hang. pipefail keeps go test's exit.
           if [[ "$RUNNER_OS" == "Windows" ]]; then go test ./...; else go test -race ./... 2>&1 | cut -c1-8192; fi
+      # The compat a release is hand-checked for, as a gate: the CURRENT
+      # client (reeve hello, reeve job, the proxy's local client) against
+      # the PREVIOUS release's daemon. The newest tag whose commit is not
+      # HEAD's (the tag just cut on a release push is) is built in a
+      # worktree, and its reeve is handed to the prevtag test, which
+      # drives it over the control endpoint and fails, never skips, when
+      # the variable is missing. The log goes to a file first: the step's
+      # exit is go test's, and the gate is the PASS line in that file, so
+      # a test that never ran is a red step and not a green one.
+      - name: previous tag daemon
+        if: runner.os == 'Linux'
+        shell: bash
+        run: |
+          git fetch --tags --force
+          prev=""
+          for tag in $(git tag --sort=-v:refname); do
+            if [ "$(git rev-parse "${tag}^{commit}")" != "$(git rev-parse HEAD)" ]; then
+              prev="$tag"
+              break
+            fi
+          done
+          if [ -z "$prev" ]; then
+            echo "::error::no tag whose commit differs from HEAD: the previous release is missing"
+            exit 1
+          fi
+          echo "previous tag: $prev"
+          git worktree add "$RUNNER_TEMP/reeve-prev" "$prev"
+          cd "$RUNNER_TEMP/reeve-prev"
+          go build -o "$RUNNER_TEMP/reeve-prev-bin" ./cmd/reeve
+          cd "$GITHUB_WORKSPACE"
+          status=0
+          REEVE_PREV_BIN="$RUNNER_TEMP/reeve-prev-bin" go test -tags prevtag -count=1 -v -timeout 300s -run '^TestPreviousTagDaemonAnswersTheCurrentClient$' ./internal/daemon/ > "$RUNNER_TEMP/prevtag.log" 2>&1 || status=$?
+          cat "$RUNNER_TEMP/prevtag.log"
+          # go test's exit is kept; then the PASS line is the gate.
+          [ "$status" -eq 0 ]
+          grep -q -- '--- PASS: TestPreviousTagDaemonAnswersTheCurrentClient' "$RUNNER_TEMP/prevtag.log"
       - name: the real schtasks takes the task XML
         # The Windows runner has the real schtasks: the one test that
         # hands it the file runs here, verbosely, so its PASS or SKIP is
