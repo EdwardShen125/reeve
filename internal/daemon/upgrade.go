@@ -248,7 +248,7 @@ func (s *Server) upgradeGate(p wire.Principal) *wire.Error {
 		return nil
 	}
 	if !slices.Contains(p.Surfaces, policy.SurfaceExec) {
-		return wire.Errf(wire.CodePolicyDenied, "surface.exec", "%s is not a surface granted to %s", policy.SurfaceExec, p.Subject)
+		return wire.Errf(wire.CodePolicyDenied, "surface.exec", "%s is not a surface granted to %s: pair with the surface granted: `reeve pair request --to <url> --surface %s`", policy.SurfaceExec, p.Subject, policy.SurfaceExec)
 	}
 	return nil
 }
@@ -319,7 +319,7 @@ func upgradeResolveError(err error) *wire.Error {
 	if errors.Is(err, upgrade.ErrVersion) {
 		return invalidParam("version", "%v", err)
 	}
-	return upgradeFailed("%v", err)
+	return upgradeFailed("%v; check the version and the release manifest, and the key that verifies it (`reeve upgrade [VERSION]` names the release)", err)
 }
 
 // upgradeVerifier is the release verifier: the option's key, or the one
@@ -338,7 +338,7 @@ func (s *Server) upgradeTarget() (string, *wire.Error) {
 	if bin == "" {
 		exe, err := os.Executable()
 		if err != nil {
-			return "", upgradeFailed("the running binary's path: %v", err)
+			return "", upgradeFailed("the running binary's path: %v; run `reeve upgrade` from an installed binary (~/reeve/bin/reeve)", err)
 		}
 		bin = exe
 	}
@@ -346,18 +346,18 @@ func (s *Server) upgradeTarget() (string, *wire.Error) {
 		bin = real
 	}
 	if strings.Contains(bin, string(filepath.Separator)+"go-build") {
-		return "", upgradeFailed("%s is a go-build temporary; install reeve under ~/reeve/bin first (`go install` or a release archive)", bin)
+		return "", upgradeFailed("%s is a go-build temporary; install reeve under ~/reeve/bin first (`go install` or a release archive) and run `reeve upgrade` from there", bin)
 	}
 	dir := filepath.Dir(bin)
 	probe, err := os.CreateTemp(dir, ".reeve-upgrade-*")
 	if err != nil {
-		return "", upgradeFailed("the directory of %s is not writable by this user, so the binary cannot be replaced there: %v", bin, err)
+		return "", upgradeFailed("the directory of %s is not writable by this user, so the binary cannot be replaced there: %v; install reeve under ~/reeve/bin and run `reeve upgrade` from there", bin, err)
 	}
 	name := probe.Name()
 	_ = probe.Close()
 	_ = os.Remove(name)
 	if _, err := os.Stat(bin); err != nil {
-		return "", upgradeFailed("nothing to upgrade at %s: %v", bin, err)
+		return "", upgradeFailed("nothing to upgrade at %s: %v; install reeve under ~/reeve/bin and run `reeve upgrade` from there", bin, err)
 	}
 	return bin, nil
 }
@@ -394,7 +394,7 @@ func (s *Server) upgradeRun(principal wire.Principal, planID string) (wire.Job, 
 	// would race for bin.new and bin.prev, and the window between the
 	// restart's stop request and the daemon's exit is one too.
 	if !s.upgrading.CompareAndSwap(false, true) {
-		return wire.Job{}, upgradeFailed("an upgrade is in flight on this node")
+		return wire.Job{}, upgradeFailed("an upgrade is in flight on this node; wait for it to end (`reeve job <id>` follows it), then run the plan again")
 	}
 	release := func() { s.upgrading.Store(false) }
 	now := s.opt.Now().UTC()
@@ -832,10 +832,10 @@ func (s *Server) upgradeRollback(principal wire.Principal, target string) (wire.
 	}
 	prev := bin + ".prev"
 	if _, err := os.Stat(prev); err != nil {
-		return wire.UpgradeRollbackResult{}, upgradeFailed("nothing to roll back to at %s", prev)
+		return wire.UpgradeRollbackResult{}, upgradeFailed("nothing to roll back to at %s; `reeve upgrade` keeps the previous binary as reeve.prev when it replaces this one", prev)
 	}
 	if err := upgrade.Rollback(bin); err != nil {
-		return wire.UpgradeRollbackResult{}, upgradeFailed("rollback: %v", err)
+		return wire.UpgradeRollbackResult{}, upgradeFailed("rollback: %v; the previous binary is kept at %s: put it back in place of %s by hand and start it with `reeve serve`", err, prev, bin)
 	}
 	detail := fmt.Sprintf("version rolled back: %s → %s", prev, bin)
 	if _, err := s.opt.Audit.Append(audit.Row{Kind: "policy_mutation", Op: wire.OpUpgrade, Principal: principal.Subject, OnBehalfOf: principal.OnBehalfOf, Target: s.opt.Config.Node.Name, Outcome: "allowed", Detail: detail}); err != nil {

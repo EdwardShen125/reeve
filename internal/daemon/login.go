@@ -233,7 +233,7 @@ func (s *Server) loginGate(p wire.Principal) *wire.Error {
 		return nil
 	}
 	if !slices.Contains(p.Surfaces, policy.SurfaceDelegate) {
-		return wire.Errf(wire.CodePolicyDenied, "surface.exec", "%s is not a surface granted to %s", policy.SurfaceDelegate, p.Subject)
+		return wire.Errf(wire.CodePolicyDenied, "surface.exec", "%s is not a surface granted to %s: pair with the surface granted: `reeve pair request --to <url> --surface %s`", policy.SurfaceDelegate, p.Subject, policy.SurfaceDelegate)
 	}
 	return nil
 }

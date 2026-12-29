@@ -400,15 +400,14 @@ func (s *Server) profileGate(p wire.Principal) *wire.Error {
 		return nil
 	}
 	if !slices.Contains(p.Surfaces, policy.SurfaceDelegate) {
-		return wire.Errf(wire.CodePolicyDenied, "surface.exec", "%s is not a surface granted to %s", policy.SurfaceDelegate, p.Subject)
+		return wire.Errf(wire.CodePolicyDenied, "surface.exec", "%s is not a surface granted to %s: pair with the surface granted: `reeve pair request --to <url> --surface %s`", policy.SurfaceDelegate, p.Subject, policy.SurfaceDelegate)
 	}
-	e := wire.NewError(wire.CodePolicyDenied, "policy_denied", "")
 	if s.opt.Config.Policy.Configure == config.ConfigureApproval {
-		e.Message = "a profile is set by the owner on the machine (`reeve profile set`): policy.configure is approval, and a profile is configuration, not a job that can wait for one"
+		e := wire.NewError(wire.CodePolicyDenied, "policy_denied", "a profile is set by the owner on the machine (`reeve profile set`): policy.configure is approval, and a profile is configuration, not a job that can wait for one")
 		e.Data.Rule = "configure.approval"
 		return e
 	}
-	e.Message = "policy.configure is owner: a profile is set by the owner on the machine (`reeve profile set`)"
+	e := wire.NewError(wire.CodePolicyDenied, "policy_denied", "policy.configure is owner: a profile is set by the owner on the machine (`reeve profile set`)")
 	e.Data.Rule = "configure.owner"
 	return e
 }

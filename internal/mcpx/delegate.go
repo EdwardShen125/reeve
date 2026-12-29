@@ -112,7 +112,7 @@ func (b *Backend) pushBundle(ctx context.Context, c *rpcclient.Client, repo, syn
 		return "", "", b.daemonError(c, err)
 	}
 	if res.NeedsConfirm {
-		return "", "", wire.Errf(wire.CodePolicyDenied, "transfer.confirm_bytes", "%s is too large to send unconfirmed: its bundle is %d bytes, over the size a delegate sends without a confirmation, so no job was started and the push %s was discarded; raise policy.transfer.confirmBytes on the target for a repository this size", repo, res.TotalBytes, res.TxID)
+		return "", "", wire.Errf(wire.CodePolicyDenied, "transfer.confirm_bytes", "%s is too large to send unconfirmed: its bundle is %d bytes, over the size a delegate sends without a confirmation, so no job was started and the push %s was discarded; raise policy.transfer.confirmBytes in the target's reeve.yaml for a repository this size, or delegate from a smaller checkout", repo, res.TotalBytes, res.TxID)
 	}
 	return res.TxID, base, nil
 }

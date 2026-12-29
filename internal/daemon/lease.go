@@ -146,19 +146,20 @@ func (s *Server) leaseRelease(req *wire.Request, p wire.Principal) (any, *wire.E
 	return leaseReleaseResult{Resource: params.Resource}, nil
 }
 
-// leaseBusy is the acquire's busy answer.
+// leaseBusy is the acquire's busy answer: the resource and the expiry, never
+// the holder (PROTOCOL section 10), and what to do: wait, or a release by
+// the holder or the owner.
 func leaseBusy(busy *jobs.BusyLease) *wire.Error {
-	return wire.Errf(wire.CodeLeaseBusy, "lease_busy", "%s is leased until %s", busy.Resource, busy.ExpiresAt.Format(time.RFC3339))
+	return wire.Errf(wire.CodeLeaseBusy, "lease_busy", "%s is leased until %s; wait for it to expire, or have its holder or the owner release it (reeve.lease.release)", busy.Resource, busy.ExpiresAt.Format(time.RFC3339))
 }
 
 // leaseNotHeld is the release's refusal for a principal that is neither
 // the holder nor the owner: the policy_denied shape with rule
 // lease.holder, as jobs.cancel on another principal's job carries
-// job.principal.
+// job.principal. The detail names the resource and the expiry, never the
+// holder, and the message adds the way out.
 func leaseNotHeld(busy *jobs.BusyLease) *wire.Error {
-	e := policyDenied("lease.holder", fmt.Sprintf("%s is leased until %s", busy.Resource, busy.ExpiresAt.Format(time.RFC3339)))
-	e.Message = fmt.Sprintf("policy denied: lease.holder: %s is leased by another principal until %s", busy.Resource, busy.ExpiresAt.Format(time.RFC3339))
-	return e
+	return policyDenied("lease.holder", fmt.Sprintf("%s is leased by another principal until %s", busy.Resource, busy.ExpiresAt.Format(time.RFC3339)))
 }
 
 // validLeaseResource reports whether resource is a name: 1 to 120

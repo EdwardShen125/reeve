@@ -16,8 +16,9 @@ import "time"
 var bucketRemoteJobs = []byte("remoteJobs")
 
 // RemoteJob is a job this machine's proxy started on another node: the
-// node that runs it (its id), the target as the caller named it, and when
-// the proxy recorded it.
+// node that runs it (its id), the address the proxy reached that node at
+// (the credential's url, for humans and the CLI; the proxy follows the job
+// by the node's id and never by this), and when the proxy recorded it.
 type RemoteJob struct {
 	JobID     string    `json:"jobId"`
 	NodeID    string    `json:"nodeId"`

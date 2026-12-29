@@ -129,7 +129,7 @@ func (s *Server) delegate(ctx context.Context, principal wire.Principal, p deleg
 	case "", name, s.Card().NodeID:
 	default:
 		// Another node's job is not a malformed request (PROTOCOL section 3).
-		return wire.Job{}, wire.Errf(wire.CodeTargetUnavailable, "target_unavailable", "this daemon runs on %q; %q is another node's", name, p.Target)
+		return wire.Job{}, wire.Errf(wire.CodeTargetUnavailable, "target_unavailable", "this daemon runs on %q; %q is another node's: send it there through the proxy's delegate tool (it routes by target), or target %q to run it here", name, p.Target, name)
 	}
 	task := strings.TrimSpace(p.Task)
 	if task == "" {
@@ -386,7 +386,7 @@ func (s *Server) bundledSync(principal wire.Principal, p delegateParams) (*bundl
 		return nil, invalidParam("bundleTx", "push %q is %s, not landed: finalize lands a push", p.BundleTx, rec.State)
 	}
 	if !principal.Owner && rec.Principal != principal.Subject {
-		e := wire.Errf(wire.CodePolicyDenied, "policy_denied", "push %s belongs to another principal", p.BundleTx)
+		e := wire.Errf(wire.CodePolicyDenied, "policy_denied", "push %s belongs to another principal: push the bundle from the session that delegates it (the proxy's delegate tool pushes its own), or as the owner", p.BundleTx)
 		e.Data.Rule, e.Data.Detail = bundleRule, "bundleTx"
 		return nil, e
 	}

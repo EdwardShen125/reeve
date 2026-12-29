@@ -372,7 +372,7 @@ type face struct {
 func caller(ctx context.Context) (wire.Principal, error) {
 	v, ok := ctx.Value(principalKey{}).(principalValue)
 	if !ok || !v.resolved {
-		return wire.Principal{}, wire.NewError(wire.CodePrincipalUnknown, "principal_unknown", "no identity for the caller")
+		return wire.Principal{}, wire.NewError(wire.CodePrincipalUnknown, "principal_unknown", "no identity for the caller: pair with this node first: `reeve pair request --to https://<host>:4747`; the owner over the control endpoint needs no pairing")
 	}
 	return v.p, nil
 }

@@ -212,13 +212,12 @@ func (s *Server) configureGate(p wire.Principal) (approval bool, e *wire.Error) 
 		return false, nil
 	}
 	if !slices.Contains(p.Surfaces, policy.SurfaceDelegate) {
-		return false, wire.Errf(wire.CodePolicyDenied, "surface.exec", "%s is not a surface granted to %s", policy.SurfaceDelegate, p.Subject)
+		return false, wire.Errf(wire.CodePolicyDenied, "surface.exec", "%s is not a surface granted to %s: pair with the surface granted: `reeve pair request --to <url> --surface %s`", policy.SurfaceDelegate, p.Subject, policy.SurfaceDelegate)
 	}
-	e = wire.NewError(wire.CodePolicyDenied, "policy_denied", "")
 	if s.opt.Config.Policy.Configure == config.ConfigureApproval {
 		return true, nil
 	}
-	e.Message = "policy.configure is owner: the machine default is set by the owner on the machine (`reeve agent configure`)"
+	e = wire.NewError(wire.CodePolicyDenied, "policy_denied", "policy.configure is owner: the machine default is set by the owner on the machine (`reeve agent configure`)")
 	e.Data.Rule = "configure.owner"
 	return false, e
 }

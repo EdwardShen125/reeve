@@ -150,12 +150,12 @@ func (s *Server) handleJobMethod(ctx context.Context, req *wire.Request, princip
 	// (PROTOCOL section 3); the check is before any dispatch, so nothing
 	// is stored for a peer.
 	if ownersOnly(req.Method) && !principal.Owner {
-		return nil, wire.Errf(wire.CodePolicyDenied, "surface.exec", "exec and approvals are the owner's surface")
+		return nil, wire.Errf(wire.CodePolicyDenied, "surface.exec", "approvals and pairing administration are the owner's surface: approve on the target with `reeve approve` (the node that runs the job decides), or pair with --owner")
 	}
 	// exec.* passes for the owner or for a principal whose pairing granted
 	// the exec surface; the policy's gate 2 decides the same again per plan.
 	if surf := surfaceForMethod(req.Method); surf != "" && !principal.Owner && !slices.Contains(principal.Surfaces, surf) {
-		return nil, wire.Errf(wire.CodePolicyDenied, "surface.exec", "%s is not a surface granted to %s", surf, principal.Subject)
+		return nil, wire.Errf(wire.CodePolicyDenied, "surface.exec", "%s is not a surface granted to %s: pair with the surface granted: `reeve pair request --to <url> --surface %s`", surf, principal.Subject, surf)
 	}
 	switch req.Method {
 	case "reeve.exec.prepare":
@@ -199,7 +199,7 @@ func (s *Server) handleJobMethod(ctx context.Context, req *wire.Request, princip
 			return nil, s.internal(err)
 		}
 		if !ok {
-			return nil, wire.Errf(wire.CodeInvalidParams, "invalid_params", "unknown job %q", p.JobID)
+			return nil, wire.Errf(wire.CodeInvalidParams, "invalid_params", "unknown job %q: `reeve jobs` lists the jobs this daemon runs; a job another node runs is followed through the proxy or with `reeve job %s`", p.JobID, p.JobID)
 		}
 		return j, nil
 	case "reeve.jobs.list":
@@ -303,7 +303,7 @@ func (s *Server) execPrepare(principal wire.Principal, target string, x wire.Exe
 	default:
 		// Another node's job is not a malformed request: the target is
 		// well-formed and simply not served here (PROTOCOL section 3).
-		return wire.Plan{}, wire.Errf(wire.CodeTargetUnavailable, "target_unavailable", "this daemon runs on %q; %q is another node's", name, target)
+		return wire.Plan{}, wire.Errf(wire.CodeTargetUnavailable, "target_unavailable", "this daemon runs on %q; %q is another node's: send it there with `reeve exec --target %s`, or target %q to run it here", name, target, target, name)
 	}
 	plan := wire.Plan{Op: "exec", Target: name, Exec: &x}
 	d := s.opt.Policy.Evaluate(principal, plan)
@@ -342,7 +342,7 @@ func (s *Server) execRun(ctx context.Context, principal wire.Principal, planID s
 		return wire.Job{}, wire.Errf(wire.CodeInvalidParams, "invalid_params", "plan %q is not an exec plan", planID)
 	}
 	if h, err := plan.Digest(); err != nil || h != plan.Hash {
-		return wire.Job{}, wire.Errf(wire.CodeApprovalMismatch, "approval_mismatch", "the stored plan does not match its hash; prepare it again")
+		return wire.Job{}, wire.Errf(wire.CodeApprovalMismatch, "approval_mismatch", "the stored plan does not match its hash; prepare it again (`reeve exec` prepares and runs its own plan)")
 	}
 	now := s.opt.Now().UTC()
 	j := wire.Job{JobID: newID("j"), Target: plan.Target, Op: plan.Op, PlanID: planID, State: wire.JobSubmitted, Principal: principal.Subject, OnBehalfOf: principal.OnBehalfOf, CreatedAt: now, UpdatedAt: now}
@@ -459,8 +459,7 @@ func (s *Server) runJob(ctx context.Context, rr *run, j wire.Job, plan wire.Plan
 	if derr != nil {
 		// The directory's failure goes on the record as a denial with
 		// its rule, as prepare's refusals do, so the job alone says why.
-		we := wire.NewError(wire.CodePolicyDenied, "policy_denied", derr.Error())
-		we.Data.Rule, we.Data.Detail = "cwd", derr.Error()
+		we := policyDenied("cwd", derr.Error())
 		s.auditDecision(principal, "exec.run", plan.Exec.Cmd, policy.Decision{Rule: "cwd", Detail: derr.Error()})
 		s.finish(j, wire.JobRejected, "policy_denied", exec.Result{ExitCode: notRun}, we)
 		return
@@ -930,7 +929,7 @@ func (s *Server) jobCancel(principal wire.Principal, jobID string) (wire.Job, *w
 		return wire.Job{}, s.internal(err)
 	}
 	if !ok {
-		return wire.Job{}, wire.Errf(wire.CodeInvalidParams, "invalid_params", "unknown job %q", jobID)
+		return wire.Job{}, wire.Errf(wire.CodeInvalidParams, "invalid_params", "unknown job %q: `reeve jobs` lists the jobs this daemon runs; a job another node runs is followed through the proxy or with `reeve job %s`", jobID, jobID)
 	}
 	if !principal.Owner && principal.Subject != j.Principal {
 		return wire.Job{}, policyDenied("job.principal", "the job belongs to another principal")
@@ -968,7 +967,7 @@ func (s *Server) jobEvents(ctx context.Context, jobID string, cursor uint64, lim
 			return nil, s.internal(err)
 		}
 		if !ok {
-			return nil, wire.Errf(wire.CodeInvalidParams, "invalid_params", "unknown job %q", jobID)
+			return nil, wire.Errf(wire.CodeInvalidParams, "invalid_params", "unknown job %q: `reeve jobs` lists the jobs this daemon runs; a job another node runs is followed through the proxy or with `reeve job %s`", jobID, jobID)
 		}
 		// Read one page past the bound, then cut to it: a chatty job is
 		// read with the cursor, never in one answer the client's MaxBody
@@ -1024,7 +1023,7 @@ func (s *Server) approvalDecide(principal wire.Principal, jobID, requestID strin
 		return wire.Job{}, s.internal(err)
 	}
 	if !ok {
-		return wire.Job{}, wire.Errf(wire.CodeInvalidParams, "invalid_params", "unknown job %q", jobID)
+		return wire.Job{}, wire.Errf(wire.CodeInvalidParams, "invalid_params", "unknown job %q: `reeve jobs` lists the jobs this daemon runs; a job another node runs is followed through the proxy or with `reeve job %s`", jobID, jobID)
 	}
 	if !principal.Owner && principal.Subject != j.Principal {
 		return wire.Job{}, policyDenied("job.principal", "the job belongs to another principal")
@@ -1042,15 +1041,15 @@ func (s *Server) approvalDecide(principal wire.Principal, jobID, requestID strin
 	case wire.ApprovalSelected:
 		opt, offered := offeredOption(a.Request, o.OptionID)
 		if !offered {
-			return wire.Job{}, wire.Errf(wire.CodeApprovalOutcomeInvalid, "approval_outcome_invalid", "option %q was not offered for request %q", o.OptionID, requestID)
+			return wire.Job{}, wire.Errf(wire.CodeApprovalOutcomeInvalid, "approval_outcome_invalid", "option %q was not offered for request %q: choose an option the request offers (`reeve approvals` lists them)", o.OptionID, requestID)
 		}
 		if opt.Kind != wire.ApprovalKindAllowOnce && opt.Kind != wire.ApprovalKindAllowAlways && opt.Kind != wire.ApprovalKindRejectOnce && opt.Kind != wire.ApprovalKindRejectAlways {
-			return wire.Job{}, wire.Errf(wire.CodeApprovalOutcomeInvalid, "approval_outcome_invalid", "option kind %q is not an approval kind", opt.Kind)
+			return wire.Job{}, wire.Errf(wire.CodeApprovalOutcomeInvalid, "approval_outcome_invalid", "option kind %q is not an approval kind: the request is malformed; cancel it (outcome cancelled) and prepare the plan again", opt.Kind)
 		}
 	case wire.ApprovalCancelled:
 		o.OptionID = ""
 	default:
-		return wire.Job{}, wire.Errf(wire.CodeApprovalOutcomeInvalid, "approval_outcome_invalid", "outcome %q is neither selected nor cancelled", o.Outcome)
+		return wire.Job{}, wire.Errf(wire.CodeApprovalOutcomeInvalid, "approval_outcome_invalid", "outcome %q is neither selected nor cancelled: send selected with an offered optionId, as `reeve approve` does, or cancelled", o.Outcome)
 	}
 	if a.Decided() {
 		return wire.Job{}, wire.Errf(wire.CodeInvalidParams, "invalid_params", "request %s is already decided", requestID)
@@ -1094,7 +1093,7 @@ func samePrincipal(a, b wire.Principal) bool {
 }
 
 func policyDenied(rule, detail string) *wire.Error {
-	e := wire.NewError(wire.CodePolicyDenied, "policy_denied", "policy denied: "+rule)
+	e := wire.NewError(wire.CodePolicyDenied, "policy_denied", policy.Denial(rule, detail))
 	e.Data.Rule, e.Data.Detail = rule, detail
 	return e
 }

@@ -102,7 +102,7 @@ func (b mcpBackend) Describe(_ context.Context, p wire.Principal, target string,
 	default:
 		peer, ok := b.s.peer(target)
 		if !ok {
-			return wire.Card{}, wire.Errf(wire.CodeTargetUnavailable, "target_unavailable", "unknown target %q", target)
+			return wire.Card{}, wire.Errf(wire.CodeTargetUnavailable, "target_unavailable", "unknown target %q: `reeve list` names the nodes this daemon knows, by name or node id", target)
 		}
 		c = peerView(p, peer)
 	}

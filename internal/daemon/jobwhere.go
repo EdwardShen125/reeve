@@ -69,7 +69,7 @@ func (s *Server) handleJobWhere(req *wire.Request, principal wire.Principal) (an
 		if _, here, err := s.opt.Jobs.Job(p.JobID); err != nil {
 			return nil, s.internal(err)
 		} else if here {
-			return nil, wire.Errf(wire.CodeInvalidParams, "invalid_params", "job %q runs here", p.JobID)
+			return nil, wire.Errf(wire.CodeInvalidParams, "invalid_params", "job %q runs here: nothing to track; read it from this daemon (`reeve jobs`, or `reeve job %s`)", p.JobID, p.JobID)
 		}
 		r := jobs.RemoteJob{JobID: p.JobID, NodeID: p.NodeID, Target: p.Target, TrackedAt: s.opt.Now().UTC()}
 		if err := s.opt.Jobs.PutRemoteJob(r); err != nil {

@@ -220,7 +220,7 @@ func (s *Server) pairRequest(req *wire.Request, r *http.Request, body []byte) *w
 	s.expirePairing(now)
 	if err := s.pair.verifier.Verify(r, body, signingKey); err != nil {
 		s.log.Info("pairing: request refused: " + err.Error())
-		return wire.NewError(wire.CodePrincipalUnknown, "principal_unknown", "the request signature does not verify under signingKey")
+		return wire.NewError(wire.CodePrincipalUnknown, "principal_unknown", "the request signature does not verify under signingKey: sign the request with the key pair whose public key is signingKey, as `reeve pair request` does")
 	}
 	id, err := s.pair.pending.Add(pairing.Pending{
 		NodeID: p.NodeID, SigningKey: signingKey, EncryptionKey: encryptionKey,
@@ -275,7 +275,7 @@ func (s *Server) pairPoll(req *wire.Request, r *http.Request, body []byte) (any,
 		if err := s.pair.verifier.Verify(r, body, denied.SigningKey); err != nil {
 			return nil, unknownCaller(r)
 		}
-		e := wire.NewError(wire.CodePrincipalUnknown, "principal_unknown", "the pairing request was denied")
+		e := wire.NewError(wire.CodePrincipalUnknown, "principal_unknown", "the pairing request was denied: the owner decides; ask them to approve a new `reeve pair request`, or run the work from the owner's own session")
 		e.Data.Denied, e.Data.PairingID = true, p.PairingID
 		return nil, e
 	}
@@ -508,11 +508,16 @@ func (s *Server) expirePairing(now time.Time) {
 	}
 }
 
+// noIdentity is the -32001 text for a caller that proved nothing: the
+// address it came from, and the way out, which is a pairing or the owner's
+// own control endpoint. It says nothing of any pending request.
+const noIdentity = "no identity for %s: pair with this node first: `reeve pair request --to https://<host>:4747`, or call over the control endpoint as the owner"
+
 // principalUnknown is the -32001 an unresolved caller gets: with
 // data.pending:true and the pairing id when a request is pending for the
 // key the caller signed with, else when any request is pending.
 func (s *Server) principalUnknown(r *http.Request) *wire.Error {
-	e := wire.NewError(wire.CodePrincipalUnknown, "principal_unknown", "no identity for "+r.RemoteAddr)
+	e := wire.Errf(wire.CodePrincipalUnknown, "principal_unknown", noIdentity, r.RemoteAddr)
 	if s.pair == nil {
 		return e
 	}
@@ -538,12 +543,13 @@ func (s *Server) principalUnknown(r *http.Request) *wire.Error {
 // unknownCaller is -32001 with no data: the caller proved nothing, so it is
 // told nothing.
 func unknownCaller(r *http.Request) *wire.Error {
-	return wire.NewError(wire.CodePrincipalUnknown, "principal_unknown", "no identity for "+r.RemoteAddr)
+	return wire.Errf(wire.CodePrincipalUnknown, "principal_unknown", noIdentity, r.RemoteAddr)
 }
 
-// pendingUnknown is -32001 with data.pending:true and the pairing id.
+// pendingUnknown is -32001 with data.pending:true and the pairing id, and
+// what the caller waits for: the owner's decision on this node.
 func pendingUnknown(id string) *wire.Error {
-	e := wire.NewError(wire.CodePrincipalUnknown, "principal_unknown", "the pairing request is pending")
+	e := wire.NewError(wire.CodePrincipalUnknown, "principal_unknown", "the pairing request is pending: the owner approves it on this node with `reeve pair approve`, then poll again with `reeve pair poll`")
 	e.Data.Pending, e.Data.PairingID = true, id
 	return e
 }

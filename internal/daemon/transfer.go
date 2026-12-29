@@ -73,7 +73,7 @@ func (s *Server) SweepTransfers() ([]string, error) {
 // paths of a pull.
 func (s *Server) handleTransferMethod(req *wire.Request, principal wire.Principal) (any, *wire.Error) {
 	if !principal.Owner && !slices.Contains(principal.Surfaces, policy.SurfaceTransfer) {
-		e := wire.Errf(wire.CodePolicyDenied, "surface.transfer", "%s is not a surface granted to %s", policy.SurfaceTransfer, principal.Subject)
+		e := wire.Errf(wire.CodePolicyDenied, "surface.transfer", "%s is not a surface granted to %s: pair with the surface granted: `reeve pair request --to <url> --surface %s`", policy.SurfaceTransfer, principal.Subject, policy.SurfaceTransfer)
 		e.Data.Rule = "surface.transfer"
 		return nil, e
 	}
@@ -950,7 +950,7 @@ func (s *Server) chunkTarget(r *http.Request) (string, int, *wire.Error) {
 func (s *Server) transferPrincipal(r *http.Request, id string) (*transfer.Record, *wire.Error) {
 	principal, ok, err := s.principal(r)
 	if err != nil || !ok {
-		return nil, wire.NewError(wire.CodePrincipalUnknown, "principal_unknown", "a principal is required")
+		return nil, wire.NewError(wire.CodePrincipalUnknown, "principal_unknown", "no identity for the caller: pair with this node first: `reeve pair request --to https://<host>:4747`, or call over the control endpoint as the owner")
 	}
 	if !principal.Owner && !slices.Contains(principal.Surfaces, policy.SurfaceTransfer) {
 		return nil, policyDenied("surface.transfer", "transfer is not a surface granted to "+principal.Subject)
@@ -967,14 +967,13 @@ func (s *Server) authorizeTransferRead(r *http.Request, id, subject string) (*tr
 	if sig := q.Get("sig"); sig != "" {
 		exp, err := strconv.ParseInt(q.Get("exp"), 10, 64)
 		if err != nil {
-			return nil, wire.NewError(wire.CodePolicyDenied, "url_signature", "bad signature: exp is not a unix time")
+			return nil, wire.NewError(wire.CodePolicyDenied, "url_signature", "bad signature: exp is not a unix time; use the url the daemon signed, unchanged")
 		}
 		if err := transfer.Verify(transfer.URLKey(s.opt.Key), id, subject, exp, sig, s.opt.Now()); err != nil {
-			reason := "url_signature"
 			if errors.Is(err, transfer.ErrURLExpired) {
-				reason = "url_expired"
+				return nil, wire.Errf(wire.CodePolicyDenied, "url_expired", "%v; read the artifact again: the url the daemon signed expires, and a fresh read signs a new one", err)
 			}
-			return nil, wire.NewError(wire.CodePolicyDenied, reason, err.Error())
+			return nil, wire.Errf(wire.CodePolicyDenied, "url_signature", "%v; use the url the daemon signed, unchanged", err)
 		}
 		rec, e := s.transfers().Get(id)
 		if e != nil {

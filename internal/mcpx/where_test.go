@@ -6,7 +6,9 @@ import (
 	"reflect"
 	"slices"
 	"testing"
+	"time"
 
+	"github.com/EdwardShen125/reeve/internal/identity"
 	"github.com/EdwardShen125/reeve/internal/mcpface"
 	"github.com/EdwardShen125/reeve/internal/wire"
 )
@@ -343,5 +345,113 @@ func TestATrackFailureNeverFailsTheCall(t *testing.T) {
 	}
 	if f.count("reeve.jobs.where") != 0 || f.count("reeve.jobs.events") != 0 {
 		t.Fatalf("the local daemon was asked where=%d events=%d, want 0 and 0: %v", f.count("reeve.jobs.where"), f.count("reeve.jobs.events"), f.methods())
+	}
+}
+
+// A local daemon that is down when where is asked is a transport failure,
+// not an answer: nothing is noted, so the job is not read locally for this
+// proxy's life, and once the daemon is back (its listener closed, and
+// listening again 300 ms later) the next read asks where again and
+// follows the node that runs the job. A daemon that answered (a where, or
+// an old daemon's method_not_found) is another matter, as above.
+func TestFollowAsksAgainAfterADialError(t *testing.T) {
+	remote := startRemoteDaemon(t, false)
+	f := startFakeDaemon(t, trackedHandler("j-b", peer.NodeID, controlTarget(t, remote.home)))
+	storeCredential(t, f.home, remote)
+	ctx := context.Background()
+
+	b := f.backend(t) // the restarted proxy: it never ran j-b
+	back := f.restart(t)
+	_, err := b.JobEvents(ctx, owner, "j-b", "", 50, 0)
+	var we *wire.Error
+	if !errors.As(err, &we) || we.Code != wire.CodeTargetUnavailable || we.Data.Reason != "daemon_unreachable" {
+		t.Fatalf("a daemon that is down is not daemon_unreachable: %v", err)
+	}
+	if f.count("reeve.jobs.where") != 0 {
+		t.Fatalf("the daemon was down, yet answered where: %v", f.methods())
+	}
+	if _, ok := b.remembered("j-b"); ok {
+		t.Fatal("the job was noted with the local client on a dial error: it would be read locally for this proxy's life")
+	}
+	select {
+	case <-back:
+	case <-time.After(5 * time.Second):
+		t.Fatal("the daemon did not listen again")
+	}
+	page, err := b.JobEvents(ctx, owner, "j-b", "", 50, 0)
+	if err != nil || page.State != wire.JobCompleted || page.Job == nil || page.Job.JobID != "j-b" || len(page.Events) != 1 {
+		t.Fatalf("job_events once the daemon is back: state=%q job=%+v events=%d err=%v", page.State, page.Job, len(page.Events), err)
+	}
+	if last := remote.last("reeve.jobs.events"); last.Method == "" || last.Params["jobId"] != "j-b" {
+		t.Fatalf("the node that runs the job was not asked its events: %v", remote.methods())
+	}
+	if f.count("reeve.jobs.where") != 1 || f.count("reeve.jobs.events") != 0 {
+		t.Fatalf("where=%d events=%d, want 1 and 0: %v", f.count("reeve.jobs.where"), f.count("reeve.jobs.events"), f.methods())
+	}
+	// Answered now, so remembered: a second read asks the daemon nothing.
+	if _, err = b.JobEvents(ctx, owner, "j-b", "1", 50, 0); err != nil {
+		t.Fatal(err)
+	}
+	if f.count("reeve.jobs.where") != 1 || f.count("reeve.fleet") != 1 || remote.count("reeve.jobs.events") != 2 {
+		t.Fatalf("where=%d fleet=%d remote events=%d, want 1, 1, 2: %v", f.count("reeve.jobs.where"), f.count("reeve.fleet"), remote.count("reeve.jobs.events"), f.methods())
+	}
+}
+
+// A node id is matched before a name: a card NAMED like another node's id
+// (ed19:0a0b) and listed before the node whose id that is must not shadow
+// it. With a credential for the real ed19:0a0b only, the lookup by that
+// string reaches that node; the decoy is still found by its own id, and
+// answers not_paired, as a node without a credential does.
+func TestClientMatchesANodeIDBeforeAName(t *testing.T) {
+	decoy := wire.Card{Schema: wire.CardSchema, NodeID: "ed19:cccc", Name: peer.NodeID, OS: "macos", Arch: "arm64"}
+	remote := startRemoteDaemon(t, false)
+	home := shortHome(t)
+	pairings, err := identity.ReadPairings(home)
+	if err != nil {
+		t.Fatal(err)
+	}
+	pairings[peer.NodeID] = identity.Pairing{URL: controlTarget(t, remote.home), Token: "t-b", Name: peer.Name, Surfaces: []string{"exec"}, PairedAt: time.Now().UTC()}
+	if err := identity.WritePairings(home, pairings); err != nil {
+		t.Fatal(err)
+	}
+	r := &PairingRemote{Home: home, Fleet: func(context.Context) ([]wire.Card, error) {
+		return []wire.Card{decoy, peer}, nil
+	}}
+	ctx := context.Background()
+
+	c, nodeID, err := r.Client(ctx, peer.NodeID)
+	if err != nil {
+		t.Fatalf("a node id that is another card's name: %v", err)
+	}
+	if nodeID != peer.NodeID || c.Target() != controlTarget(t, remote.home) {
+		t.Fatalf("the id matched the decoy: node=%s target=%s", nodeID, c.Target())
+	}
+	// The decoy by its own id: the same card, and no credential for it.
+	_, nodeID, err = r.Client(ctx, decoy.NodeID)
+	var we *wire.Error
+	if !errors.As(err, &we) || we.Data.Reason != "not_paired" || nodeID != "" {
+		t.Fatalf("the decoy by its id: node=%q err=%v", nodeID, err)
+	}
+	// The decoy's NAME is the real node's id, so by it the real node is
+	// the one reached: an id is matched before a name, whichever way the
+	// fleet lists them. The decoy is reached by its own id alone.
+	if _, nodeID, err = r.Client(ctx, decoy.Name); err != nil || nodeID != peer.NodeID {
+		t.Fatalf("a name that is another node's id: node=%q err=%v", nodeID, err)
+	}
+	// And the real node by its own name still reaches it.
+	if _, nodeID, err = r.Client(ctx, peer.Name); err != nil || nodeID != peer.NodeID {
+		t.Fatalf("the node by its name: node=%q err=%v", nodeID, err)
+	}
+	// describe looks a target up in the fleet the same way: the card
+	// whose id it is, not the one named like it.
+	f := startFakeDaemon(t, func(method string, _ map[string]any) (any, *wire.Error) {
+		if method == "reeve.fleet" {
+			return []wire.Card{decoy, peer}, nil
+		}
+		return nil, wire.Errf(wire.CodeMethodNotFound, "method_not_found", "method %q", method)
+	})
+	card, err := f.backend(t).Describe(ctx, owner, peer.NodeID, false)
+	if err != nil || card.NodeID != peer.NodeID || card.Name != peer.Name {
+		t.Fatalf("describe by an id another card is named like: %+v %v", card, err)
 	}
 }

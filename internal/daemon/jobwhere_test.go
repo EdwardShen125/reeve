@@ -124,13 +124,15 @@ func TestJobsWhereSaysLocalForAJobTheDaemonRuns(t *testing.T) {
 }
 
 // A job the daemon itself runs is never recorded as remote: track answers
-// -32602 naming the job, and the store keeps no record of it.
+// -32602 naming the job, with the way out (every refusal names one: a
+// job that runs here is read here, not tracked for another node), and the
+// store keeps no record of it.
 func TestJobsTrackRefusesAJobThatRunsHere(t *testing.T) {
 	ts := newExecServer(t, onRisk(), &fakeRunner{result: exec.Result{ExitCode: 0}}, time.Minute)
 	localJob(t, ts, "j-here")
 	_, resp := rpc(t, ts.ctl, "", methodJobsTrack, map[string]any{"jobId": "j-here", "nodeId": "ed19:0b77ccdd"}, nil)
 	e := wantError(t, resp, nil)
-	if e.Code != wire.CodeInvalidParams || e.Data.Reason != "invalid_params" || e.Message != `job "j-here" runs here` {
+	if e.Code != wire.CodeInvalidParams || e.Data.Reason != "invalid_params" || e.Message != `job "j-here" runs here: nothing to track; read it from this daemon (`+"`reeve jobs`"+`, or `+"`reeve job j-here`"+`)` {
 		t.Fatalf("track of a local job: %+v", e)
 	}
 	if r, ok, _ := ts.s.opt.Jobs.RemoteJob("j-here"); ok {

@@ -22,6 +22,7 @@ import (
 	"errors"
 	"log/slog"
 	"strconv"
+	"strings"
 	"sync"
 	"time"
 
@@ -81,14 +82,9 @@ func (r *PairingRemote) Client(ctx context.Context, target string) (*rpcclient.C
 		return nil, "", err
 	}
 	var card wire.Card
-	for _, c := range cards {
-		if c.Name == target || c.NodeID == target {
-			card = c
-			break
-		}
-	}
+	card, _ = cardNamed(cards, target)
 	if card.NodeID == "" {
-		return nil, "", wire.Errf(wire.CodeTargetUnavailable, "target_unavailable", "unknown target %q", target)
+		return nil, "", wire.Errf(wire.CodeTargetUnavailable, "target_unavailable", "unknown target %q: `reeve list` names the nodes the local daemon's fleet lists, by name or node id", target)
 	}
 	pairings, err := identity.ReadPairings(r.Home)
 	if err != nil {
@@ -247,21 +243,27 @@ func (b *Backend) track(ctx context.Context, jobID, nodeID, target string) {
 }
 
 // clientFor is the client to ask about jobID: the one remembered (a
-// submit this proxy made, or an earlier ask), else the local daemon's
-// answer to reeve.jobs.where (followed), else the local daemon's own, as
-// before the daemon kept a record. Whatever is answered is remembered,
-// so the daemon is asked where a job is once per proxy life; no job id
-// is the caller's own list, the local daemon's without asking.
+// submit this proxy made, or an earlier ask the daemon answered), else the
+// local daemon's answer to reeve.jobs.where (followed), else the local
+// daemon's own, as before the daemon kept a record. What the daemon
+// answered is remembered, so it is asked where a job is once per proxy
+// life; a daemon that did not answer (down for a moment) is asked again
+// next time, since its silence says nothing of where the job is. No job
+// id is the caller's own list, the local daemon's without asking.
 func (b *Backend) clientFor(ctx context.Context, jobID string) *rpcclient.Client {
 	if c, ok := b.remembered(jobID); ok {
 		return c
 	}
 	c := b.client
 	if jobID != "" {
-		if rc := b.followed(ctx, jobID); rc != nil {
-			c = rc
+		rc, answered := b.followed(ctx, jobID)
+		if answered {
+			if rc != nil {
+				c = rc
+			}
+			b.note(jobID, c)
 		}
-		b.note(jobID, c)
+		return c
 	}
 	return c
 }
@@ -275,14 +277,18 @@ func (b *Backend) remembered(jobID string) (*rpcclient.Client, bool) {
 }
 
 // followed is the client of the node the local daemon says runs jobID
-// (reeve.jobs.where): nil when the daemon runs it itself, knows nothing,
-// is not asked (an old daemon answers method_not_found), refuses, or the
-// node cannot be reached; each is one warning, and the local daemon is
-// asked about the job next and answers for itself, with its own unknown
-// job when it knows nothing. The node is reached by its id, so the
-// address comes from the fleet and the pairings file, never from the
-// target the daemon tracked, which is for humans and the CLI.
-func (b *Backend) followed(ctx context.Context, jobID string) *rpcclient.Client {
+// (reeve.jobs.where), and whether the daemon answered at all. The client
+// is nil when the daemon runs it itself, knows nothing, is not asked (an
+// old daemon answers method_not_found), refuses, or the node cannot be
+// reached; each is one warning, and the local daemon is asked about the
+// job next and answers for itself, with its own unknown job when it knows
+// nothing. answered is false only when nothing answered — the daemon is
+// down for a moment, or what came back is not a daemon's answer — which
+// says nothing of where the job is, so clientFor notes nothing and asks
+// again next time. The node is reached by its id, so the address comes
+// from the fleet and the pairings file, never from the target the daemon
+// tracked, which is for humans and the CLI.
+func (b *Backend) followed(ctx context.Context, jobID string) (*rpcclient.Client, bool) {
 	var w struct {
 		Local  bool   `json:"local"`
 		NodeID string `json:"nodeId"`
@@ -291,18 +297,23 @@ func (b *Backend) followed(ctx context.Context, jobID string) *rpcclient.Client 
 	if err := b.client.Call(ctx, "reeve.jobs.where", struct {
 		JobID string `json:"jobId"`
 	}{jobID}, &w); err != nil {
+		var we *wire.Error
+		if !errors.As(err, &we) {
+			b.log.Warn("jobs.where", "job", jobID, "err", err.Error())
+			return nil, false
+		}
 		b.log.Warn("jobs.where", "job", jobID, "err", err.Error())
-		return nil
+		return nil, true
 	}
 	if w.Local || w.NodeID == "" {
-		return nil
+		return nil, true
 	}
 	c, _, err := b.remote.Client(ctx, w.NodeID)
 	if err != nil {
 		b.log.Warn("jobs.where", "job", jobID, "node", w.NodeID, "err", err.Error())
-		return nil
+		return nil, true
 	}
-	return c
+	return c, true
 }
 
 // fleet is the cards the local daemon caches (reeve.fleet).
@@ -352,20 +363,34 @@ func (b *Backend) Describe(ctx context.Context, _ wire.Principal, target string,
 		}{1}, &fleet); err != nil {
 			return wire.Card{}, err
 		}
-		for _, card := range fleet {
-			if card.Name == target || card.NodeID == target {
-				c = card
-				break
-			}
-		}
+		c, _ = cardNamed(fleet, target)
 		if c.Name == "" && c.NodeID == "" {
-			return wire.Card{}, wire.Errf(wire.CodeTargetUnavailable, "target_unavailable", "unknown target %q", target)
+			return wire.Card{}, wire.Errf(wire.CodeTargetUnavailable, "target_unavailable", "unknown target %q: `reeve list` names the nodes the local daemon's fleet lists, by name or node id", target)
 		}
 	}
 	if c.Stale && !includeStale {
 		return wire.Card{}, wire.Errf(wire.CodeStaleCard, "stale_card", "the card for %q expired at %s; call again with includeStale", c.Name, c.ExpiresAt.Format(time.RFC3339))
 	}
 	return c, nil
+}
+
+// cardNamed is the card target names among cards, and whether there is
+// one: a node id first, over the whole list, and only when no node has
+// that id a name. A node NAMED like another node's id (a name is the
+// owner's to choose) must not shadow that node, whichever the fleet lists
+// first.
+func cardNamed(cards []wire.Card, target string) (wire.Card, bool) {
+	for _, c := range cards {
+		if c.NodeID == target {
+			return c, true
+		}
+	}
+	for _, c := range cards {
+		if c.Name == target {
+			return c, true
+		}
+	}
+	return wire.Card{}, false
 }
 
 // Place is reeve.place on the local daemon (PROTOCOL section 7): one round
@@ -556,10 +581,12 @@ func (b *Backend) Approve(ctx context.Context, _ wire.Principal, jobID, requestI
 
 // remoteApproveHint is a remote approval refusal with the one sentence that
 // says where the decision has to be made; the code and the reason stay the
-// daemon's.
+// daemon's. A daemon whose message already names the way out (one that
+// ships the advice in its refusals) is answered as it is; the sentence is
+// for an older daemon's bare refusal.
 func remoteApproveHint(err error) error {
 	var we *wire.Error
-	if !errors.As(err, &we) || we.Data == nil {
+	if !errors.As(err, &we) || we.Data == nil || strings.Contains(we.Message, "`reeve approve`") {
 		return err
 	}
 	return wire.Errf(we.Code, we.Data.Reason, "%s; approve on the target with `reeve approve`, or pair with --owner", we.Message)

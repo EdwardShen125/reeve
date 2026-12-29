@@ -6,6 +6,7 @@ import (
 	"errors"
 	"io"
 	"log/slog"
+	"net"
 	"net/http"
 	"os"
 	"path/filepath"
@@ -31,11 +32,15 @@ type call struct {
 
 // fakeDaemon answers the reeve.* RPC over a control endpoint the way the
 // daemon would, from a handler the test writes. Every call is recorded.
+// ln and srv are its listener and server, so a test can take it down and
+// bring it back on the same socket (restart).
 type fakeDaemon struct {
 	mu     sync.Mutex
 	calls  []call
 	handle func(method string, params map[string]any) (any, *wire.Error)
 	home   string
+	ln     net.Listener
+	srv    *http.Server
 }
 
 // shortHome is a data root with a short path (the unix socket cap) on
@@ -61,11 +66,37 @@ func startFakeDaemon(t *testing.T, handle func(method string, params map[string]
 	if err != nil {
 		t.Fatal(err)
 	}
-	f := &fakeDaemon{handle: handle, home: home}
-	srv := &http.Server{Handler: f}
-	go func() { _ = srv.Serve(ln) }()
-	t.Cleanup(func() { _ = srv.Close() })
+	f := &fakeDaemon{handle: handle, home: home, ln: ln}
+	f.srv = &http.Server{Handler: f}
+	go func() { _ = f.srv.Serve(ln) }()
+	t.Cleanup(func() { _ = f.srv.Close() })
 	return f
+}
+
+// restart takes the daemon down now and brings it back on the same
+// socket 300 ms later (the deterministic-restart rule), closing back once
+// it listens again. The close is the listener's and the server's, so a
+// call in flight fails at the transport and nothing is answered meanwhile.
+func (f *fakeDaemon) restart(t *testing.T) <-chan struct{} {
+	t.Helper()
+	back := make(chan struct{})
+	go func() {
+		defer close(back)
+		_ = f.srv.Close()
+		time.Sleep(300 * time.Millisecond)
+		ln, err := control.Listen(f.home)
+		if err != nil {
+			t.Error(err)
+			return
+		}
+		srv := &http.Server{Handler: f}
+		f.mu.Lock()
+		f.ln, f.srv = ln, srv
+		f.mu.Unlock()
+		t.Cleanup(func() { _ = srv.Close() })
+		go func() { _ = srv.Serve(ln) }()
+	}()
+	return back
 }
 
 func (f *fakeDaemon) ServeHTTP(w http.ResponseWriter, r *http.Request) {

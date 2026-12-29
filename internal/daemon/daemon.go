@@ -553,7 +553,7 @@ func (s *Server) handleRPC(w http.ResponseWriter, r *http.Request) {
 			default:
 				c, ok := s.peer(p.Target)
 				if !ok {
-					rpcErr = wire.Errf(wire.CodeTargetUnavailable, "target_unavailable", "unknown target %q", p.Target)
+					rpcErr = wire.Errf(wire.CodeTargetUnavailable, "target_unavailable", "unknown target %q: `reeve list` names the nodes this daemon knows, by name or node id", p.Target)
 				} else {
 					result = peerView(principal, c)
 				}
@@ -618,7 +618,7 @@ func (s *Server) handleRPC(w http.ResponseWriter, r *http.Request) {
 			// resolved principal; they answer method_not_found
 			// themselves without a store.
 			result, rpcErr = s.handleLeaseMethod(req, principal)
-		} else if req.Method == "reeve.jobs.track" || req.Method == "reeve.jobs.where" {
+		} else if req.Method == methodJobsTrack || req.Method == methodJobsWhere {
 			// The owner's job-to-node record (PROTOCOL section 7): a proxy
 			// that restarted follows a job by its id. Owner only, never
 			// advertised; it answers method_not_found itself without a store.

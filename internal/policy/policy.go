@@ -128,12 +128,13 @@ func deny(rule, format string, args ...any) Decision {
 }
 
 // Err is the protocol's policy_denied error for this decision, or nil when
-// the plan is allowed.
+// the plan is allowed. The message is Denial: the rule, the detail and the
+// way out, which is what a model reads where the data is not at hand.
 func (d Decision) Err(planID string) error {
 	if d.Allowed {
 		return nil
 	}
-	e := wire.NewError(wire.CodePolicyDenied, "policy_denied", "policy denied: "+d.Rule)
+	e := wire.NewError(wire.CodePolicyDenied, "policy_denied", Denial(d.Rule, d.Detail))
 	e.Data.Rule, e.Data.Detail, e.Data.PlanID = d.Rule, d.Detail, planID
 	return e
 }

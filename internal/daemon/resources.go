@@ -108,7 +108,7 @@ func (s *Server) resourceJob(jobID string) (wire.Job, *wire.Error) {
 		return wire.Job{}, s.internal(err)
 	}
 	if !ok {
-		return wire.Job{}, wire.Errf(wire.CodeInvalidParams, "jobId", "job %q: %v", jobID, jobs.ErrNotFound)
+		return wire.Job{}, wire.Errf(wire.CodeInvalidParams, "jobId", "job %q: %v; `reeve jobs` lists the jobs this daemon runs", jobID, jobs.ErrNotFound)
 	}
 	return j, nil
 }
@@ -278,11 +278,10 @@ func validArtifactName(name string) bool {
 }
 
 // sensitiveRefusal is what the store answers for a sensitive path: the
-// rule from its deny list, naming the path.
+// rule from its deny list, naming the path, and the way out from the
+// advice table, as every policy_denied carries.
 func sensitiveRefusal(p, rule string) *wire.Error {
-	e := wire.Errf(wire.CodePolicyDenied, "policy_denied", "%s matches the sensitive deny list (%s); exclude it or allow it in policy.transfer.sensitiveExtra", p, rule)
-	e.Data.Rule, e.Data.Detail = "transfer.sensitive", e.Message
-	return e
+	return policyDenied("transfer.sensitive", fmt.Sprintf("%s matches the sensitive deny list (%s)", p, rule))
 }
 
 // readArtifactPage reads the page of the file at real that starts at
