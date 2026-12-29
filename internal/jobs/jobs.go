@@ -104,7 +104,8 @@ func openStore(home, keep string, lockWait time.Duration) (*Store, error) {
 		return nil, fmt.Errorf("jobs: %w", err)
 	}
 	err = db.Update(func(tx *bolt.Tx) error {
-		for _, b := range [][]byte{bucketPlans, bucketJobs, bucketEvents, bucketApprovals} {
+		// remote.go's bucket is made here too, for the reason it gives.
+		for _, b := range [][]byte{bucketPlans, bucketJobs, bucketEvents, bucketApprovals, bucketRemoteJobs} {
 			if _, err := tx.CreateBucketIfNotExists(b); err != nil {
 				return err
 			}

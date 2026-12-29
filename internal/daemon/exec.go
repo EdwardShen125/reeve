@@ -128,8 +128,10 @@ func ownersOnly(method string) bool {
 }
 
 // surfaceForMethod is the surface a method needs from a paired principal:
-// exec for exec.*, delegate for reeve.delegate, none for the rest (jobs.*
-// are readable by every paired principal).
+// exec for exec.*, delegate for reeve.delegate, none for the rest (jobs.get,
+// jobs.list, jobs.cancel and jobs.events are readable by every paired
+// principal; jobs.track and jobs.where are the owner's, gated inside
+// handleJobWhere before either reads the store).
 func surfaceForMethod(method string) string {
 	switch {
 	case strings.HasPrefix(method, "reeve.exec."):
