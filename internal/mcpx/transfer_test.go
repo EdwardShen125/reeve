@@ -264,7 +264,7 @@ func TestFetchRunsOnTheTarget(t *testing.T) {
 		t.Fatalf("calls %v, want %v", f.methods(), want)
 	}
 	// The job is remembered with its node: events follow it there.
-	if c := b.clientFor("j-f"); c != b.client {
+	if c := b.clientFor(ctx, "j-f"); c != b.client {
 		t.Fatalf("a local fetch job was remembered as remote")
 	}
 	// A job the policy pauses answers the request, once it is paused.
@@ -371,13 +371,13 @@ func TestFetchOnAnotherNodeRunsThere(t *testing.T) {
 	if err != nil || res.Job == nil || res.Job.JobID != "j-r" {
 		t.Fatalf("remote fetch: %+v %v", res, err)
 	}
-	if strings.Join(f.methods(), ",") != "reeve.describe,reeve.fleet" {
-		t.Fatalf("the local daemon was asked for more than the lookup: %v", f.methods())
+	if strings.Join(f.methods(), ",") != "reeve.describe,reeve.fleet,reeve.jobs.track" {
+		t.Fatalf("the local daemon was asked for more than the lookup and the track: %v", f.methods())
 	}
 	if last := remote.last("reeve.transfer.fetch"); last.Method == "" || last.Params["url"] != "https://example.com/x" {
 		t.Fatalf("the remote daemon was not asked to fetch: %v", remote.methods())
 	}
-	if c := b.clientFor("j-r"); c == b.client {
+	if c := b.clientFor(context.Background(), "j-r"); c == b.client {
 		t.Fatal("the remote job was not remembered with its node")
 	}
 	// An unreachable remote is named by its target: a socket that is not

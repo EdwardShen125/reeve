@@ -22,7 +22,7 @@ func (b *Backend) Artifacts(ctx context.Context, _ wire.Principal, jobID string)
 	var r struct {
 		Jobs []mcpface.JobArtifacts `json:"jobs"`
 	}
-	if err := b.callOn(ctx, b.clientFor(jobID), "reeve.resources.list", struct {
+	if err := b.callOn(ctx, b.clientFor(ctx, jobID), "reeve.resources.list", struct {
 		JobID string `json:"jobId,omitempty"`
 	}{jobID}, &r); err != nil {
 		return nil, err
@@ -44,7 +44,7 @@ func (b *Backend) ArtifactPage(ctx context.Context, _ wire.Principal, jobID, nam
 	var page mcpface.ArtifactPage
 	// No URL is asked for: the proxy answers none, and the node copies
 	// nothing for a running job's large artifact.
-	if err := b.callOn(ctx, b.clientFor(jobID), "reeve.resources.read", struct {
+	if err := b.callOn(ctx, b.clientFor(ctx, jobID), "reeve.resources.read", struct {
 		JobID  string `json:"jobId"`
 		Name   string `json:"name"`
 		Offset int64  `json:"offset"`
@@ -98,7 +98,7 @@ func (b *Backend) FileTemplates() []string {
 // dropped as ArtifactPage drops it, and a daemon page off the contract
 // is an internal_error rather than a half answer.
 func (b *Backend) FilePage(ctx context.Context, _ wire.Principal, target, path string, offset int64) (mcpface.FilePage, error) {
-	c, err := b.transferTarget(ctx, target)
+	c, _, err := b.transferTarget(ctx, target)
 	if err != nil {
 		return mcpface.FilePage{}, err
 	}

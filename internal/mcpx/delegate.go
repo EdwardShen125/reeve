@@ -39,7 +39,7 @@ var bundleTempRoot string
 // there, and sent as spelled. A bundleTx or baseCommit a client sends
 // never reaches the daemon: only reeve's own push can name a bundle.
 func (b *Backend) Delegate(ctx context.Context, _ wire.Principal, req mcpface.DelegateRequest) (wire.Job, error) {
-	c, err := b.transferTarget(ctx, req.Target)
+	c, nodeID, err := b.transferTarget(ctx, req.Target)
 	if err != nil {
 		return wire.Job{}, err
 	}
@@ -68,7 +68,7 @@ func (b *Backend) Delegate(ctx context.Context, _ wire.Principal, req mcpface.De
 	}{target, req.Task, req.Agent, req.Profile, req.Repo, req.Sync, req.SessionID, req.TimeoutSec, bundleTx, base}, &job); err != nil {
 		return wire.Job{}, err
 	}
-	b.remember(job.JobID, c)
+	b.remember(ctx, job.JobID, c, nodeID)
 	return job, nil
 }
 

@@ -89,7 +89,7 @@ func TestDelegateSendsTheNonEmptyParamsToTheLocalDaemon(t *testing.T) {
 	if want := []string{"reeve.describe", "reeve.delegate"}; !slices.Equal(f.methods(), want) {
 		t.Fatalf("calls %v, want %v", f.methods(), want)
 	}
-	if c := b.clientFor("j-d"); c != b.client {
+	if c := b.clientFor(ctx, "j-d"); c != b.client {
 		t.Fatal("a local delegate job was remembered as remote")
 	}
 	// An empty target is this node without asking, and only the non-empty
@@ -165,19 +165,19 @@ func TestDelegateOnAnotherNodeRunsThereAndIsRemembered(t *testing.T) {
 		t.Fatalf("lookups: local %v, remote %v", f.methods(), remote.methods())
 	}
 	// With one, the job runs there; this node's card is read once, so the
-	// second lookup is the fleet alone.
+	// second lookup is the fleet alone; the local daemon is told the job.
 	storeCredential(t, f.home, remote)
 	got, err := b.Delegate(ctx, owner, req)
 	if err != nil || got.JobID != "j-r" || got.Op != wire.OpDelegate || got.Phase != "syncing" {
 		t.Fatalf("remote delegate: %+v %v", got, err)
 	}
-	if strings.Join(f.methods(), ",") != "reeve.describe,reeve.fleet,reeve.fleet" {
+	if strings.Join(f.methods(), ",") != "reeve.describe,reeve.fleet,reeve.fleet,reeve.jobs.track" {
 		t.Fatalf("the local daemon was asked for more than the lookups: %v", f.methods())
 	}
 	if want := []string{"reeve.delegate"}; !slices.Equal(remote.methods(), want) {
 		t.Fatalf("the remote daemon was asked %v, want %v", remote.methods(), want)
 	}
-	if c := b.clientFor("j-r"); c == b.client {
+	if c := b.clientFor(ctx, "j-r"); c == b.client {
 		t.Fatal("the remote job was not remembered with its node")
 	}
 	// An unknown target is the lookup's refusal, as for exec.
@@ -456,8 +456,8 @@ func TestDelegateWithHEADPushesTheBundleToTheRemoteNode(t *testing.T) {
 	if err != nil || got.JobID != "j-r" || got.Phase != "syncing" {
 		t.Fatalf("remote delegate: %+v %v", got, err)
 	}
-	if m := f.methods(); strings.Join(m, ",") != "reeve.describe,reeve.fleet" {
-		t.Fatalf("the local daemon was asked for more than the lookups: %v", m)
+	if m := f.methods(); strings.Join(m, ",") != "reeve.describe,reeve.fleet,reeve.jobs.track" {
+		t.Fatalf("the local daemon was asked for more than the lookup and the track: %v", m)
 	}
 	if want := append(slices.Clone(pushMethods), "reeve.delegate"); !slices.Equal(remote.methods(), want) {
 		t.Fatalf("the remote daemon was asked %v, want %v", remote.methods(), want)
@@ -465,7 +465,7 @@ func TestDelegateWithHEADPushesTheBundleToTheRemoteNode(t *testing.T) {
 	if len(manifests) != 1 {
 		t.Fatalf("manifests %v", manifests)
 	}
-	if c := b.clientFor("j-r"); c == b.client {
+	if c := b.clientFor(context.Background(), "j-r"); c == b.client {
 		t.Fatal("the remote job was not remembered with its node")
 	}
 	assertEmpty(t, root, "after the job")

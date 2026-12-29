@@ -29,7 +29,7 @@ func localTarget(b *Backend, c *rpcclient.Client, target string) string {
 // of the node the target names, resolved as Exec resolves it. The
 // findings come back as the daemon lists them; the proxy adds nothing.
 func (b *Backend) Doctor(ctx context.Context, _ wire.Principal, target string) ([]mcpface.Finding, error) {
-	c, err := b.transferTarget(ctx, target)
+	c, _, err := b.transferTarget(ctx, target)
 	if err != nil {
 		return nil, err
 	}
@@ -49,7 +49,7 @@ func (b *Backend) Doctor(ctx context.Context, _ wire.Principal, target string) (
 // comes back: running it is RunPlan's, with the plan's id, so the daemon's
 // installer and its approval kinds are what run and what the human sees.
 func (b *Backend) SetupPrepare(ctx context.Context, _ wire.Principal, target, agent string) (*wire.Plan, error) {
-	c, err := b.transferTarget(ctx, target)
+	c, _, err := b.transferTarget(ctx, target)
 	if err != nil {
 		return nil, err
 	}
@@ -69,22 +69,23 @@ func (b *Backend) SetupPrepare(ctx context.Context, _ wire.Principal, target, ag
 // approval, else once the job is auth-required with the request nobody
 // has decided, or terminal if the policy recheck at run ended it.
 func (b *Backend) RunPlan(ctx context.Context, _ wire.Principal, target string, plan wire.Plan) (mcpface.ExecResult, error) {
-	c, err := b.transferTarget(ctx, target)
+	c, nodeID, err := b.transferTarget(ctx, target)
 	if err != nil {
 		return mcpface.ExecResult{}, err
 	}
-	return b.runPlan(ctx, c, plan)
+	return b.runPlan(ctx, c, nodeID, plan)
 }
 
 // AgentLogin is reeve.agent.login: the vendor's login started as a
 // detached job on the node the target names, remembered with its node so
-// job_events follows it there. The job is awaited as a plan that needs
+// job_events follows it there, and told to the local daemon as every
+// job on another node is. The job is awaited as a plan that needs
 // approval is: Codex's login pauses in auth-required once its URL and
 // code are out, and the face reads them off the events of the job as it
 // is answered here; Claude Code's login fails at once and comes back
 // terminal.
 func (b *Backend) AgentLogin(ctx context.Context, _ wire.Principal, target, agent string) (*wire.Job, error) {
-	c, err := b.transferTarget(ctx, target)
+	c, nodeID, err := b.transferTarget(ctx, target)
 	if err != nil {
 		return nil, err
 	}
@@ -95,7 +96,7 @@ func (b *Backend) AgentLogin(ctx context.Context, _ wire.Principal, target, agen
 	}{localTarget(b, c, target), agent}, &job); err != nil {
 		return nil, err
 	}
-	b.remember(job.JobID, c)
+	b.remember(ctx, job.JobID, c, nodeID)
 	switch job.State {
 	case wire.JobSubmitted, wire.JobWorking:
 		job = b.awaitPause(ctx, job.JobID, job)

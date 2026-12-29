@@ -22,23 +22,24 @@ import (
 var _ mcpface.TransferBackend = (*Backend)(nil)
 
 // transferTarget is the client of the node a transfer tool's target
-// names, resolved as Exec resolves it: this node for an empty target or
-// one naming it, another node through Remote, where for its daemon the
-// transfer is local.
-func (b *Backend) transferTarget(ctx context.Context, target string) (*rpcclient.Client, error) {
+// names and that node's id (empty for this node), resolved as Exec
+// resolves it: this node for an empty target or one naming it, another
+// node through Remote, where for its daemon the transfer is local. A
+// submit remembers the job with the id, which is what the local daemon
+// is told.
+func (b *Backend) transferTarget(ctx context.Context, target string) (*rpcclient.Client, string, error) {
 	c := b.client
 	if target == "" {
-		return c, nil
+		return c, "", nil
 	}
 	self, err := b.node(ctx)
 	if err != nil {
-		return nil, err
+		return nil, "", err
 	}
 	if isNode(self, target) {
-		return c, nil
+		return c, "", nil
 	}
-	c, _, err = b.remote.Client(ctx, target)
-	return c, err
+	return b.remote.Client(ctx, target)
 }
 
 // daemonError is callOn's error mapping for the calls a transferclient
@@ -65,7 +66,7 @@ func (b *Backend) daemonError(c *rpcclient.Client, err error) *wire.Error {
 // Push is the push tool: the tree at req.Src to the node the target
 // names, in one or two steps as the answer's needsConfirm says.
 func (b *Backend) Push(ctx context.Context, _ wire.Principal, req mcpface.PushRequest) (mcpface.PushResult, error) {
-	c, err := b.transferTarget(ctx, req.Target)
+	c, _, err := b.transferTarget(ctx, req.Target)
 	if err != nil {
 		return mcpface.PushResult{}, err
 	}
@@ -93,7 +94,7 @@ func (b *Backend) Pull(ctx context.Context, _ wire.Principal, req mcpface.PullRe
 	if req.TxID != "" {
 		return b.pullState(ctx, req.TxID, wait)
 	}
-	c, err := b.transferTarget(ctx, req.Target)
+	c, _, err := b.transferTarget(ctx, req.Target)
 	if err != nil {
 		return mcpface.PullResult{}, err
 	}
@@ -172,7 +173,7 @@ func (b *Backend) Fetch(ctx context.Context, _ wire.Principal, req mcpface.Fetch
 	if raw, err := hex.DecodeString(sum); err != nil || len(raw) != 32 {
 		return mcpface.ExecResult{}, wire.Errf(wire.CodeInvalidParams, "sha256", "%q is not a sha256 (sha256:<hex> or 64 hex digits)", req.SHA256)
 	}
-	c, err := b.transferTarget(ctx, req.Target)
+	c, nodeID, err := b.transferTarget(ctx, req.Target)
 	if err != nil {
 		return mcpface.ExecResult{}, err
 	}
@@ -184,7 +185,7 @@ func (b *Backend) Fetch(ctx context.Context, _ wire.Principal, req mcpface.Fetch
 	}{req.URL, req.Dest, req.SHA256}, &job); err != nil {
 		return mcpface.ExecResult{}, err
 	}
-	b.remember(job.JobID, c)
+	b.remember(ctx, job.JobID, c, nodeID)
 	// A job already paused has its request looked up at once; one still
 	// submitted may be about to pause, so it is awaited as Exec awaits a
 	// plan that needs approval, and the job as last read is the answer.

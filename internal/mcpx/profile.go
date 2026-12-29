@@ -24,7 +24,7 @@ var (
 // daemon checks the same rule when it stores the profile. The card is
 // the target's as it is afterwards.
 func (b *Backend) ProfileSet(ctx context.Context, _ wire.Principal, target, name string, spec json.RawMessage) (*wire.Card, error) {
-	c, err := b.transferTarget(ctx, target)
+	c, _, err := b.transferTarget(ctx, target)
 	if err != nil {
 		return nil, err
 	}
@@ -45,10 +45,11 @@ func (b *Backend) ProfileSet(ctx context.Context, _ wire.Principal, target, name
 // AgentConfigure is reeve.agent.configure: the node the target names
 // switches its default profile, verifying first unless verify is false.
 // The Job comes back as the daemon answered it and is remembered with
-// its node, so job_events follows it there. Nothing of the job is
-// waited for here: the end state is the orchestrator's to read.
+// its node, so job_events follows it there, and the local daemon is told,
+// as for every job on another node. Nothing of the job is waited for
+// here: the end state is the orchestrator's to read.
 func (b *Backend) AgentConfigure(ctx context.Context, _ wire.Principal, target, profile string, verify bool) (*wire.Job, error) {
-	c, err := b.transferTarget(ctx, target)
+	c, nodeID, err := b.transferTarget(ctx, target)
 	if err != nil {
 		return nil, err
 	}
@@ -63,7 +64,7 @@ func (b *Backend) AgentConfigure(ctx context.Context, _ wire.Principal, target, 
 	}{target, profile, verify}, &job); err != nil {
 		return nil, err
 	}
-	b.remember(job.JobID, c)
+	b.remember(ctx, job.JobID, c, nodeID)
 	return &job, nil
 }
 

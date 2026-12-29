@@ -231,7 +231,10 @@ func TestArtifactPagesThroughTheProxy(t *testing.T) {
 	if p := f.last("reeve.resources.read").Params; !reflect.DeepEqual(p, map[string]any{"jobId": "j-1", "name": "out/blob.bin", "offset": float64(1048576), "url": false}) {
 		t.Fatalf("the MiB read params %v", p)
 	}
-	if want := []string{"reeve.resources.read", "reeve.resources.read", "reeve.resources.read", "reeve.resources.read"}; !slices.Equal(f.methods(), want) {
+	// The job is looked up where it runs once before the first page (the
+	// fake has no reeve.jobs.where, as an old daemon: the job stays the
+	// local daemon's), then paged four times without being asked again.
+	if want := []string{"reeve.jobs.where", "reeve.resources.read", "reeve.resources.read", "reeve.resources.read", "reeve.resources.read"}; !slices.Equal(f.methods(), want) {
 		t.Fatalf("calls %v, want %v", f.methods(), want)
 	}
 }
@@ -373,7 +376,8 @@ func TestArtifactsOfAJobOnAnotherNodeAreAskedThere(t *testing.T) {
 	if want := []string{"reeve.exec.prepare", "reeve.exec.run", "reeve.resources.read", "reeve.resources.list"}; !slices.Equal(remote.methods(), want) {
 		t.Fatalf("the remote node was asked %v, want %v", remote.methods(), want)
 	}
-	// The caller's jobs are the local daemon's, asked without a jobId.
+	// The caller's jobs are the local daemon's, asked without a jobId;
+	// the local daemon saw the lookup, the track of j-b and that.
 	f.handle = func(method string, params map[string]any) (any, *wire.Error) {
 		if method == "reeve.resources.list" {
 			if len(params) != 0 {
@@ -386,7 +390,7 @@ func TestArtifactsOfAJobOnAnotherNodeAreAskedThere(t *testing.T) {
 	if res, err = cs.ReadResource(ctx, &mcp.ReadResourceParams{URI: mcpface.ResourceJobsURI}); err != nil || !strings.Contains(res.Contents[0].Text, `"jobs": []`) {
 		t.Fatalf("reeve://jobs: %v %+v", err, res)
 	}
-	if want := "reeve.describe,reeve.fleet,reeve.resources.list"; strings.Join(f.methods(), ",") != want {
+	if want := "reeve.describe,reeve.fleet,reeve.jobs.track,reeve.resources.list"; strings.Join(f.methods(), ",") != want {
 		t.Fatalf("the local daemon was asked %v, want %s", f.methods(), want)
 	}
 	// A node nothing serves: the job is remembered with the client of
@@ -404,7 +408,7 @@ func TestArtifactsOfAJobOnAnotherNodeAreAskedThere(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	b.remember("j-b", c)
+	b.remember(ctx, "j-b", c, peer.NodeID)
 	var we *wire.Error
 	_, err = b.ArtifactPage(ctx, owner, "j-b", "out/a.txt", 0)
 	if !errors.As(err, &we) || we.Code != wire.CodeTargetUnavailable || we.Data.Reason != "daemon_unreachable" || !strings.Contains(err.Error(), needle) || !strings.Contains(err.Error(), "reeve serve") {

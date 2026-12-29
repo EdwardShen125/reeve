@@ -166,7 +166,7 @@ func TestUpgradeAndRollbackOnThisNode(t *testing.T) {
 	if got := f.last("reeve.upgrade.run").Params; !reflect.DeepEqual(got, map[string]any{"planId": "p-upg"}) {
 		t.Fatalf("run params %v", got)
 	}
-	if c := b.clientFor("j-upg"); c != b.client {
+	if c := b.clientFor(ctx, "j-upg"); c != b.client {
 		t.Fatal("a local job was remembered as remote")
 	}
 	// The pause is always awaited for an upgrade plan: the daemon's plan

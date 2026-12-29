@@ -18,14 +18,18 @@ import (
 	"github.com/EdwardShen125/reeve/internal/wire"
 )
 
-// fleetHandler is the local daemon of these tests: it is testbox, and its
-// fleet lists mac-studio; everything else is method_not_found.
+// fleetHandler is the local daemon of these tests: it is testbox, its
+// fleet lists mac-studio, and it takes the track of a job submitted to
+// another node ({}), as a daemon that ships reeve.jobs.track does;
+// everything else is method_not_found.
 func fleetHandler(method string, _ map[string]any) (any, *wire.Error) {
 	switch method {
 	case "reeve.describe":
 		return thisNode, nil
 	case "reeve.fleet":
 		return []wire.Card{thisNode, peer}, nil
+	case "reeve.jobs.track":
+		return map[string]any{}, nil
 	}
 	return nil, wire.Errf(wire.CodeMethodNotFound, "method_not_found", "method %q", method)
 }
@@ -151,10 +155,11 @@ func TestExecOnAnotherNodeRunsThereAndEventsAndApprovalsFollow(t *testing.T) {
 	if res.Approval == nil || res.Approval.RequestID != "r-1" {
 		t.Fatalf("the paused job carries no request: %+v", res)
 	}
-	// The local daemon answered the lookup and nothing else; the remote
-	// ran prepare, run, the pause reads and the approvals list.
-	if m := f.methods(); strings.Join(m, ",") != "reeve.describe,reeve.fleet" {
-		t.Fatalf("the local daemon was asked for more than the lookup: %v", m)
+	// The local daemon answered the lookup and the track, and nothing
+	// else; the remote ran prepare, run, the pause reads and the
+	// approvals list.
+	if m := f.methods(); strings.Join(m, ",") != "reeve.describe,reeve.fleet,reeve.jobs.track" {
+		t.Fatalf("the local daemon was asked for more than the lookup and the track: %v", m)
 	}
 	for _, want := range []string{"reeve.exec.prepare", "reeve.exec.run", "reeve.jobs.get", "reeve.approvals.list"} {
 		if last := remote.last(want); last.Method == "" {

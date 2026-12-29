@@ -10,9 +10,10 @@
 // identity/pairings.json is presented (the token, a signature under the
 // local node key, and the server's node id as the TLS pin), and prepare
 // and run happen there. The job is remembered with the node that runs it,
-// so job_events and approve follow it; an approval is the owner's surface
-// on the target, so it works only when that node paired this one as an
-// owner.
+// so job_events and approve follow it, and the local daemon is told
+// (reeve.jobs.track), so a proxy that restarted finds it again by its id
+// (reeve.jobs.where); an approval is the owner's surface on the target,
+// so it works only when that node paired this one as an owner.
 package mcpx
 
 import (
@@ -122,9 +123,11 @@ type Backend struct {
 	// remote reaches the nodes the caller names as targets.
 	remote Remote
 
-	// nodes remembers, per job id, the client of the node that runs it
-	// (the local client for a local job), so job_events and approve
-	// follow a remote job there.
+	// nodes remembers, per job id, the client to ask about it: the node
+	// that runs it (the local client for a local job), from a submit this
+	// proxy made or from the local daemon's reeve.jobs.where, so
+	// job_events, approve and the artifacts follow a remote job there and
+	// the daemon is asked where a job is once per proxy life.
 	mu    sync.Mutex
 	nodes map[string]*rpcclient.Client
 
@@ -195,12 +198,26 @@ func (b *Backend) mapErr(c *rpcclient.Client, method string, err error) error {
 	return wire.NewError(wire.CodeInternalError, "internal_error", "the call to the daemon failed")
 }
 
-// remember records that jobID runs at c; clientFor is the client to ask
-// about jobID: the one remembered, else the local daemon's.
-func (b *Backend) remember(jobID string, c *rpcclient.Client) {
-	if jobID == "" || c == b.client {
+// remember records that jobID runs at c, the node nodeID names when it is
+// another node ("" for this one), so clientFor answers it without asking
+// the daemon. For another node the local daemon is told too (track), and
+// the memory is kept whatever the daemon answered: a proxy that restarts
+// loses the memory and asks the daemon, which is what the track is for.
+func (b *Backend) remember(ctx context.Context, jobID string, c *rpcclient.Client, nodeID string) {
+	if jobID == "" {
 		return
 	}
+	b.note(jobID, c)
+	if c == b.client {
+		return
+	}
+	b.track(ctx, jobID, nodeID, c.Target())
+}
+
+// note keeps c as the client to ask about jobID, whatever client it is:
+// the local one too, for a job this proxy submitted here or a daemon that
+// answered local, so the daemon is not asked about that job again.
+func (b *Backend) note(jobID string, c *rpcclient.Client) {
 	b.mu.Lock()
 	defer b.mu.Unlock()
 	if b.nodes == nil {
@@ -209,13 +226,83 @@ func (b *Backend) remember(jobID string, c *rpcclient.Client) {
 	b.nodes[jobID] = c
 }
 
-func (b *Backend) clientFor(jobID string) *rpcclient.Client {
-	b.mu.Lock()
-	defer b.mu.Unlock()
-	if c, ok := b.nodes[jobID]; ok {
+// track is reeve.jobs.track on the local daemon: the job, the id of the
+// node that runs it and the address it was reached at, so a proxy that
+// restarted finds the job through reeve.jobs.where and the CLI can list
+// it. Best effort, and before the submit answers: one round trip over
+// the control socket, in the call's own context, never a goroutine that
+// could outlive it. An old daemon answers method_not_found, one that
+// refuses answers its reason, one that is down a dial error; each is one
+// warning with the job and the cause, and none fails or holds back the
+// submit it follows, whose job this proxy still remembers itself.
+func (b *Backend) track(ctx context.Context, jobID, nodeID, target string) {
+	var ack struct{}
+	if err := b.client.Call(ctx, "reeve.jobs.track", struct {
+		JobID  string `json:"jobId"`
+		NodeID string `json:"nodeId"`
+		Target string `json:"target"`
+	}{jobID, nodeID, target}, &ack); err != nil {
+		b.log.Warn("jobs.track", "job", jobID, "node", nodeID, "err", err.Error())
+	}
+}
+
+// clientFor is the client to ask about jobID: the one remembered (a
+// submit this proxy made, or an earlier ask), else the local daemon's
+// answer to reeve.jobs.where (followed), else the local daemon's own, as
+// before the daemon kept a record. Whatever is answered is remembered,
+// so the daemon is asked where a job is once per proxy life; no job id
+// is the caller's own list, the local daemon's without asking.
+func (b *Backend) clientFor(ctx context.Context, jobID string) *rpcclient.Client {
+	if c, ok := b.remembered(jobID); ok {
 		return c
 	}
-	return b.client
+	c := b.client
+	if jobID != "" {
+		if rc := b.followed(ctx, jobID); rc != nil {
+			c = rc
+		}
+		b.note(jobID, c)
+	}
+	return c
+}
+
+// remembered is the client noted for jobID, if any.
+func (b *Backend) remembered(jobID string) (*rpcclient.Client, bool) {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	c, ok := b.nodes[jobID]
+	return c, ok
+}
+
+// followed is the client of the node the local daemon says runs jobID
+// (reeve.jobs.where): nil when the daemon runs it itself, knows nothing,
+// is not asked (an old daemon answers method_not_found), refuses, or the
+// node cannot be reached; each is one warning, and the local daemon is
+// asked about the job next and answers for itself, with its own unknown
+// job when it knows nothing. The node is reached by its id, so the
+// address comes from the fleet and the pairings file, never from the
+// target the daemon tracked, which is for humans and the CLI.
+func (b *Backend) followed(ctx context.Context, jobID string) *rpcclient.Client {
+	var w struct {
+		Local  bool   `json:"local"`
+		NodeID string `json:"nodeId"`
+		Target string `json:"target"`
+	}
+	if err := b.client.Call(ctx, "reeve.jobs.where", struct {
+		JobID string `json:"jobId"`
+	}{jobID}, &w); err != nil {
+		b.log.Warn("jobs.where", "job", jobID, "err", err.Error())
+		return nil
+	}
+	if w.Local || w.NodeID == "" {
+		return nil
+	}
+	c, _, err := b.remote.Client(ctx, w.NodeID)
+	if err != nil {
+		b.log.Warn("jobs.where", "job", jobID, "node", w.NodeID, "err", err.Error())
+		return nil
+	}
+	return c
 }
 
 // fleet is the cards the local daemon caches (reeve.fleet).
@@ -301,7 +388,7 @@ func (b *Backend) Place(ctx context.Context, _ wire.Principal, filter wire.Filte
 // as run returned it. A plan that needs a human answers once the job is
 // auth-required, with the request nobody has decided.
 func (b *Backend) Exec(ctx context.Context, _ wire.Principal, r mcpface.ExecRequest) (mcpface.ExecResult, error) {
-	c, err := b.transferTarget(ctx, r.Target)
+	c, nodeID, err := b.transferTarget(ctx, r.Target)
 	if err != nil {
 		return mcpface.ExecResult{}, err
 	}
@@ -322,24 +409,25 @@ func (b *Backend) Exec(ctx context.Context, _ wire.Principal, r mcpface.ExecRequ
 	}{target, r.Cmd, r.Cwd, r.Env, r.TimeoutSec, r.Egress, r.Shell}, &plan); err != nil {
 		return mcpface.ExecResult{}, err
 	}
-	return b.runPlan(ctx, c, plan)
+	return b.runPlan(ctx, c, nodeID, plan)
 }
 
-// runPlan is reeve.exec.run of plan on the daemon c reaches, answered as
-// Exec answers: the job as run returned it when the plan needs no
-// approval, else once the job is auth-required, with the request nobody
-// has decided. The job runs where it was prepared: events and approvals
-// follow it there. Only a paused job can hold a request nobody answered;
-// one that went terminal on the way (the policy recheck at run) has none
-// to show.
-func (b *Backend) runPlan(ctx context.Context, c *rpcclient.Client, plan wire.Plan) (mcpface.ExecResult, error) {
+// runPlan is reeve.exec.run of plan on the daemon c reaches (the node
+// nodeID names), answered as Exec answers: the job as run returned it
+// when the plan needs no approval, else once the job is auth-required,
+// with the request nobody has decided. The job runs where it was
+// prepared: events and approvals follow it there, and the local daemon
+// is told where that is. Only a paused job can hold a request nobody
+// answered; one that went terminal on the way (the policy recheck at
+// run) has none to show.
+func (b *Backend) runPlan(ctx context.Context, c *rpcclient.Client, nodeID string, plan wire.Plan) (mcpface.ExecResult, error) {
 	var job wire.Job
 	if err := b.callOn(ctx, c, "reeve.exec.run", struct {
 		PlanID string `json:"planId"`
 	}{plan.PlanID}, &job); err != nil {
 		return mcpface.ExecResult{}, err
 	}
-	b.remember(job.JobID, c)
+	b.remember(ctx, job.JobID, c, nodeID)
 	if !plan.NeedsApproval {
 		return mcpface.ExecResult{Job: &job}, nil
 	}
@@ -361,7 +449,7 @@ func (b *Backend) runPlan(ctx context.Context, c *rpcclient.Client, plan wire.Pl
 func (b *Backend) awaitPause(ctx context.Context, jobID string, last wire.Job) wire.Job {
 	start := time.Now()
 	deadline := start.Add(PauseGrace)
-	c := b.clientFor(jobID)
+	c := b.clientFor(ctx, jobID)
 	for {
 		var j wire.Job
 		if err := b.callOn(ctx, c, "reeve.jobs.get", struct {
@@ -389,7 +477,7 @@ func (b *Backend) pendingRequest(ctx context.Context, jobID string) *wire.Approv
 		Request wire.ApprovalRequest `json:"request"`
 		Decided bool                 `json:"decided"`
 	}
-	if err := b.callOn(ctx, b.clientFor(jobID), "reeve.approvals.list", struct {
+	if err := b.callOn(ctx, b.clientFor(ctx, jobID), "reeve.approvals.list", struct {
 		JobID string `json:"jobId"`
 	}{jobID}, &list); err != nil {
 		b.log.Warn("approvals.list", "job", jobID, "err", err.Error())
@@ -423,7 +511,7 @@ func (b *Backend) JobEvents(ctx context.Context, _ wire.Principal, jobID, cursor
 		NextCursor uint64       `json:"nextCursor"`
 		State      string       `json:"state"`
 	}
-	c := b.clientFor(jobID)
+	c := b.clientFor(ctx, jobID)
 	if err := b.callOn(ctx, c, "reeve.jobs.events", struct {
 		JobID  string `json:"jobId"`
 		Cursor uint64 `json:"cursor"`
@@ -451,7 +539,7 @@ func (b *Backend) JobEvents(ctx context.Context, _ wire.Principal, jobID, cursor
 // another node it works only when that node paired this one as an owner,
 // and the daemon's refusal then comes with the way out.
 func (b *Backend) Approve(ctx context.Context, _ wire.Principal, jobID, requestID string, outcome wire.ApprovalOutcome) (wire.Job, error) {
-	c := b.clientFor(jobID)
+	c := b.clientFor(ctx, jobID)
 	var j wire.Job
 	if err := b.callOn(ctx, c, "reeve.approvals.decide", struct {
 		JobID     string               `json:"jobId"`

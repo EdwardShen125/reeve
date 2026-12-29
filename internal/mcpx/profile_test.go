@@ -152,17 +152,17 @@ func TestProfileToolsOnAnotherNodeRunThere(t *testing.T) {
 	if want := []string{"reeve.profile.set", "reeve.agent.configure"}; !slices.Equal(remote.methods(), want) {
 		t.Fatalf("the remote daemon was asked %v, want %v", remote.methods(), want)
 	}
-	// Lookups only: describe once, then the fleet for each of the three
-	// lookups (without a credential, with one, and the unknown target).
-	if strings.Join(f.methods(), ",") != "reeve.describe,reeve.fleet,reeve.fleet,reeve.fleet" {
-		t.Fatalf("the local daemon was asked for more than the lookups: %v", f.methods())
-	}
-	if c := b.clientFor("j-r"); c == b.client {
-		t.Fatal("the remote configure job was not remembered with its node")
-	}
-	_, err = b.AgentConfigure(ctx, wire.Principal{}, "nowhere", "gateway", true)
-	if !errors.As(err, &we) || we.Code != wire.CodeTargetUnavailable || we.Data.Reason != "target_unavailable" {
+	// Lookups, and the track of the job: describe once, then the fleet for
+	// each of the three lookups (without a credential, with one, and the
+	// unknown target), the track after the configure.
+	if _, err := b.AgentConfigure(ctx, wire.Principal{}, "nowhere", "gateway", true); !errors.As(err, &we) || we.Code != wire.CodeTargetUnavailable || we.Data.Reason != "target_unavailable" {
 		t.Fatalf("unknown target: %v", err)
+	}
+	if strings.Join(f.methods(), ",") != "reeve.describe,reeve.fleet,reeve.fleet,reeve.fleet,reeve.jobs.track,reeve.fleet" {
+		t.Fatalf("the local daemon was asked for more than the lookups and the track: %v", f.methods())
+	}
+	if c := b.clientFor(ctx, "j-r"); c == b.client {
+		t.Fatal("the remote configure job was not remembered with its node")
 	}
 }
 
@@ -184,7 +184,7 @@ func TestAgentConfigureSendsVerifyAndAnswersTheJob(t *testing.T) {
 	if err != nil || job == nil || job.JobID != "j-cfg" || job.Phase != "finalizing" {
 		t.Fatalf("configure: %+v %v", job, err)
 	}
-	if c := b.clientFor("j-cfg"); c != b.client {
+	if c := b.clientFor(context.Background(), "j-cfg"); c != b.client {
 		t.Fatal("a local configure job was remembered as remote")
 	}
 	if want := []string{"reeve.agent.configure"}; !slices.Equal(f.methods(), want) {

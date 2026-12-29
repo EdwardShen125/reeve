@@ -88,7 +88,7 @@ func TestDoctorSetupAndLoginOnThisNode(t *testing.T) {
 	if err != nil || res.Job == nil || res.Job.JobID != "j-inst" || res.Job.State != wire.JobAuthRequired || res.Approval == nil || res.Approval.RequestID != "q-inst" || res.Approval.Kind != "install" {
 		t.Fatalf("run plan: %+v %v", res, err)
 	}
-	if c := b.clientFor("j-inst"); c != b.client {
+	if c := b.clientFor(ctx, "j-inst"); c != b.client {
 		t.Fatal("a local job was remembered as remote")
 	}
 	// A plan that needs no approval is not awaited.
@@ -200,14 +200,15 @@ func TestDoctorSetupAndLoginOnAnotherNodeRunThere(t *testing.T) {
 		t.Fatalf("the remote daemon was asked %v, want %v", remote.methods(), want)
 	}
 	for _, id := range []string{"j-r", "j-l"} {
-		if c := b.clientFor(id); c == b.client {
+		if c := b.clientFor(ctx, id); c == b.client {
 			t.Errorf("job %s was not remembered with its node", id)
 		}
 	}
-	// Lookups only: describe once, then the fleet for each of the five
-	// calls (the first without a credential).
-	if strings.Join(f.methods(), ",") != "reeve.describe,"+strings.TrimSuffix(strings.Repeat("reeve.fleet,", 5), ",") {
-		t.Fatalf("the local daemon was asked for more than the lookups: %v", f.methods())
+	// Lookups, and the track of each job: describe once, then the fleet
+	// for each of the five calls (the first without a credential), and
+	// the track after each of the two that started a job there.
+	if want := []string{"reeve.describe", "reeve.fleet", "reeve.fleet", "reeve.fleet", "reeve.fleet", "reeve.jobs.track", "reeve.fleet", "reeve.jobs.track"}; !slices.Equal(f.methods(), want) {
+		t.Fatalf("the local daemon was asked %v, want %v", f.methods(), want)
 	}
 	if _, err = b.Doctor(ctx, owner, "nowhere"); !errors.As(err, &we) || we.Data.Reason != "target_unavailable" {
 		t.Fatalf("unknown target: %v", err)
