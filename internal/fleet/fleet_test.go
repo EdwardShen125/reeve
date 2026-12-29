@@ -541,6 +541,45 @@ func TestAFullCardSignedByAnotherKeyIsTrimmed(t *testing.T) {
 	}
 }
 
+// A paired node that is DOWN is one outage, not two: both fetches fail, only
+// the peer's own outage is logged, and its return is not announced as a
+// recovered full card, since no full-card outage was noted.
+func TestADownPairedNodeIsOneOutage(t *testing.T) {
+	p := newPairedFixture(t)
+	full := p.answers(p.full, p.pub)
+	f := New(p.options(full))
+	// The pairing's address now points at a closed port: the node is down.
+	dead := "127.0.0.1:1"
+	f.opt.Paired = func() map[string]string { return map[string]string{dead: p.nodeID} }
+	f.opt.PairedFetch = func(context.Context, string, string) (wire.Card, ed25519.PublicKey, error) {
+		return wire.Card{}, nil, errors.New("dial tcp 127.0.0.1:1: connection refused")
+	}
+	for range 3 {
+		if err := f.Refresh(context.Background()); err != nil {
+			t.Fatalf("Refresh: a discovered peer's failure is not returned: %v", err)
+		}
+	}
+	if n := strings.Count(p.buf.String(), "level=WARN"); n != 1 {
+		t.Fatalf("warnings = %d, want the one peer outage for a node that is down:\n%s", n, p.buf)
+	}
+	if strings.Contains(p.buf.String(), "full card") {
+		t.Fatalf("a down node was logged as a full-card outage:\n%s", p.buf)
+	}
+	// The node is back and answers its full card: no outage of the full
+	// card to announce, since none was noted.
+	f.opt.Paired = func() map[string]string { return map[string]string{p.addr: p.nodeID} }
+	f.opt.PairedFetch = full
+	if err := f.Refresh(context.Background()); err != nil {
+		t.Fatalf("Refresh: %v", err)
+	}
+	if cards := f.Cards(); len(cards) != 1 || cards[0].Trimmed {
+		t.Fatalf("the recovered node's card is not the full one: %+v", cards)
+	}
+	if strings.Contains(p.buf.String(), "full card again") {
+		t.Fatalf("a recovery was announced for an outage never noted:\n%s", p.buf)
+	}
+}
+
 // Any failure of the full fetch falls back to the trimmed one, noted once
 // per outage; a full card again ends the outage, so the next failure warns
 // once more.

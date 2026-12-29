@@ -530,19 +530,27 @@ func (f *Fleet) fetchPinned(ctx context.Context, addr, nodeID string) (wire.Card
 // fetchPaired is a paired node's card, full when it can be had: PairedFetch
 // asks with the pairing credential and the answer is accepted against the
 // key the TLS leaf presented, so a paired node's list line carries its arch,
-// shell, agents and presence instead of the trimmed projection. Any failure
+// shell, agents and presence instead of the trimmed projection. A failure
 // of that — no fetcher, a node that refused the credential, answered an
 // unsigned card or another node's — falls back to the trimmed fetch every
-// node answers, noted once per outage.
+// node answers, noted once per outage. A node that is down fails both: that
+// is the peer's own outage, logged once by the caller, and no full-card
+// outage is noted for it, so its return is not announced as a recovered
+// full card either.
 func (f *Fleet) fetchPaired(ctx context.Context, addr, pin string) (wire.Card, error) {
-	if f.opt.PairedFetch != nil {
-		accepted, err := f.pairedFull(ctx, addr, pin)
-		if err == nil {
-			return accepted, nil
-		}
-		f.notePairedFullFailure(addr, err)
+	if f.opt.PairedFetch == nil {
+		return f.fetchPinned(ctx, addr, pin)
 	}
-	return f.fetchPinned(ctx, addr, pin)
+	accepted, fullErr := f.pairedFull(ctx, addr, pin)
+	if fullErr == nil {
+		return accepted, nil
+	}
+	trimmed, err := f.fetchPinned(ctx, addr, pin)
+	if err != nil {
+		return wire.Card{}, err
+	}
+	f.notePairedFullFailure(addr, fullErr)
+	return trimmed, nil
 }
 
 // pairedFull is PairedFetch's answer accepted: the card must name the node
