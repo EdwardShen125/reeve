@@ -222,7 +222,7 @@ reeve serve --listen 0.0.0.0:4747        # beyond loopback: TLS, and announced o
 ```
 
 ```
-reeve 0.16.0  node ed19:1a2b3c4d5e6f (mac-studio)  listening on 0.0.0.0:4747  transport tls  fingerprint …
+reeve 0.17.0  node ed19:1a2b3c4d5e6f (mac-studio)  listening on 0.0.0.0:4747  transport tls  fingerprint …
 pair: reeve pair join https://192.168.1.20:4747#ed19:1a2b3c4d5e6f
 ```
 

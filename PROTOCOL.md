@@ -2,7 +2,7 @@
 
 Status: normative for the wire. [DESIGN.md](DESIGN.md) owns the requirements; this document owns the bytes. Where the two disagree, DESIGN.md wins and this file gets fixed.
 
-Protocol version: `1`, revision 14.
+Protocol version: `1`, revision 16.
 
 Revision 16 changes: the proxy records where a remote job runs — `reeve.jobs.track` writes the job's node to the local daemon's store after a remote submit, owner only and never advertised — and `reeve.jobs.where` reads it back by `jobId` (section 7). A proxy that restarted follows a remote job by its id alone, and so does the CLI: `reeve job <id>` and `reeve approve <id> <reqId>` ask `reeve.jobs.where` when the local daemon answers unknown job, and read the job, its events and the decision on the node it names. A paired node's card in the fleet is its full one, fetched with the pairing credential (section 10), so `reeve list` and `place` see its arch, agents and presence.
 
