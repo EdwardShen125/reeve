@@ -1,12 +1,6 @@
 package main
 
 import (
-	"crypto/ed25519"
-	"encoding/base64"
-	"os"
-	"path/filepath"
-	"strings"
-
 	"github.com/spf13/cobra"
 
 	"github.com/EdwardShen125/reeve/internal/identity"
@@ -84,19 +78,13 @@ func homePairedColumn(home string) pairedColumn {
 }
 
 // localNodeID is the node id of the key under home, or "" when there is
-// none: the file is identity's (base64 RawURL of the ed25519 private key,
-// as identity.parseKey reads it), read here rather than through
-// identity.EnsureNodeKey, which would create one. A damaged key is "": the
-// daemon refuses to start on it, and list reads past it.
+// none or it cannot be read: identity.ReadNodeKey reads the file and
+// creates nothing (EnsureNodeKey would). A damaged key is "": the daemon
+// refuses to start on it, and list reads past it.
 func localNodeID(home string) string {
-	// #nosec G304 -- the path is the user's own reeve data root / node key location.
-	raw, err := os.ReadFile(filepath.Join(home, "identity", "node.key"))
-	if err != nil {
+	key, ok, err := identity.ReadNodeKey(home)
+	if !ok || err != nil {
 		return ""
 	}
-	b, err := base64.RawURLEncoding.DecodeString(strings.TrimSpace(string(raw)))
-	if err != nil || len(b) != ed25519.PrivateKeySize {
-		return ""
-	}
-	return identity.NodeID(ed25519.PrivateKey(b).Public())
+	return identity.NodeID(key.Public())
 }

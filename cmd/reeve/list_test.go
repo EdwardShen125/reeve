@@ -19,6 +19,11 @@ func TestHomePairedColumn(t *testing.T) {
 	if got := homePairedColumn(root)(stranger); got != "-" {
 		t.Fatalf("a home with no key and no pairings: %q", got)
 	}
+	// The read is identity.ReadNodeKey's, which creates nothing: not
+	// the key, not the directory.
+	if _, err := os.Stat(filepath.Join(root, "identity")); !os.IsNotExist(err) {
+		t.Fatalf("the column read left an identity directory under a home that had none: %v", err)
+	}
 	key, err := identity.EnsureNodeKey(root) // the test may create one; list never does
 	if err != nil {
 		t.Fatal(err)

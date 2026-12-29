@@ -97,6 +97,23 @@ func EnsureNodeKey(home string) (ed25519.PrivateKey, error) {
 	return readPublishedKey(path)
 }
 
+// ReadNodeKey is the key EnsureNodeKey would answer, read only: the key at
+// <home>/identity/node.key with ok, and nothing created — a home with no
+// key comes back ok false, without so much as the directory (the one-shot
+// verbs that only want to know this machine's node id use it, where
+// EnsureNodeKey would make a new identity as a side effect). A damaged file
+// is the error EnsureNodeKey refuses it with, never a silent "none".
+func ReadNodeKey(home string) (ed25519.PrivateKey, bool, error) {
+	key, err := readNodeKey(filepath.Join(home, "identity", "node.key"))
+	if errors.Is(err, fs.ErrNotExist) {
+		return nil, false, nil
+	}
+	if err != nil {
+		return nil, false, err
+	}
+	return key, true, nil
+}
+
 // readPublishedKey is the key at path after this process published one. On
 // the O_EXCL fallback the winner's copy is not atomic, so a starter that
 // lost the race may read the file while the winner is still writing it and

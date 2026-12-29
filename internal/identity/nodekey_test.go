@@ -3,10 +3,12 @@ package identity
 import (
 	"crypto/ed25519"
 	"errors"
+	"io/fs"
 	"os"
 	"path/filepath"
 	"runtime"
 	"strconv"
+	"strings"
 	"sync"
 	"testing"
 )
@@ -122,6 +124,56 @@ func mustRead(t *testing.T, path string) []byte {
 		t.Fatal(err)
 	}
 	return raw
+}
+
+// ReadNodeKey is the key EnsureNodeKey answers, read only: the key on
+// disk comes back with ok; a home with no key is ok false and stays that
+// way — nothing is created, not even the directory; a damaged key is the
+// error EnsureNodeKey refuses it with, never a silent "none".
+func TestReadNodeKeyReadsEnsuresFileCreatesNothingAndRefusesADamagedKey(t *testing.T) {
+	home := t.TempDir()
+	keyPath := filepath.Join(home, "identity", "node.key")
+	key, ok, err := ReadNodeKey(home)
+	if err != nil || ok || key != nil {
+		t.Fatalf("a home with no key: ok=%v err=%v key=%v", ok, err, key)
+	}
+	if _, err := os.Stat(filepath.Dir(keyPath)); !errors.Is(err, fs.ErrNotExist) {
+		t.Fatalf("ReadNodeKey left an identity directory under a home that had none: %v", err)
+	}
+	created, err := EnsureNodeKey(home)
+	if err != nil {
+		t.Fatal(err)
+	}
+	key, ok, err = ReadNodeKey(home)
+	if err != nil || !ok || !key.Equal(created) {
+		t.Fatalf("after EnsureNodeKey: ok=%v err=%v key=%x, want %x", ok, err, key, created)
+	}
+	if NodeID(key.Public()) != NodeID(created.Public()) {
+		t.Fatalf("the node id of the key read is %q, want %q", NodeID(key.Public()), NodeID(created.Public()))
+	}
+	// A damaged key is an error naming the file and the way out.
+	if err := os.WriteFile(keyPath, []byte("not a key"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	key, ok, err = ReadNodeKey(home)
+	if err == nil || ok || key != nil {
+		t.Fatalf("a damaged key: ok=%v err=%v key=%v, want an error", ok, err, key)
+	}
+	for _, want := range []string{keyPath, "move it aside"} {
+		if !strings.Contains(err.Error(), want) {
+			t.Errorf("the error of a damaged key lacks %q: %v", want, err)
+		}
+	}
+	if _, err := EnsureNodeKey(home); err == nil {
+		t.Fatal("EnsureNodeKey regenerated over the damaged key it must refuse")
+	}
+	// An empty file is damaged too, not absent.
+	if err := os.WriteFile(keyPath, nil, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if _, ok, err := ReadNodeKey(home); err == nil || ok {
+		t.Fatalf("an empty key file: ok=%v err=%v, want an error", ok, err)
+	}
 }
 
 // The identity directory is the key's first line of defence: 0700 on every

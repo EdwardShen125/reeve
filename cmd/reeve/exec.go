@@ -256,22 +256,91 @@ func newJobsCmd() *cobra.Command {
 	return cmd
 }
 
-// `reeve job <id> [--events]` prints a job record, and its events as JSON
-// lines when asked; --target reads the job on a paired node's daemon.
+// whereAnswer is reeve.jobs.where's answer (PROTOCOL section 7): the
+// owner's record of which node runs a job this machine's proxy started
+// elsewhere.
+type whereAnswer struct {
+	Local  bool   `json:"local"`
+	NodeID string `json:"nodeId"`
+	Target string `json:"target"`
+}
+
+// unknownJob is whether err is a daemon's answer for a job that is not in
+// its store: -32602, `unknown job "<id>"`, the text reeve.jobs.get,
+// reeve.jobs.events and reeve.approvals.decide share (internal/daemon/
+// exec.go). Any other -32602 — a malformed id, a job that runs here — is
+// not a reason to look elsewhere.
+func unknownJob(err error) bool {
+	var we *wire.Error
+	return errors.As(err, &we) && we.Code == wire.CodeInvalidParams && strings.HasPrefix(we.Message, "unknown job ")
+}
+
+// callFollowing is the call a job verb makes for jobID — reeve.jobs.get,
+// or reeve.approvals.decide — on the daemon clientForNode chose, and the
+// client that made it with the data root explain needs. With --target
+// that is the paired node's, and the call is simply made. Without it, a
+// daemon that answers unknown job may be one whose proxy started the job
+// on another node: followJob asks it where the job runs and, when it
+// names a node, the call is made there instead.
+func callFollowing(cmd *cobra.Command, target string, c *rpcclient.Client, root, jobID, method string, params, out any) (*rpcclient.Client, string, error) {
+	err := c.Call(cmd.Context(), method, params, out)
+	if target != "" || !unknownJob(err) {
+		return c, root, err
+	}
+	if c, root, err = followJob(cmd, c, root, jobID, err); err != nil {
+		return c, root, err
+	}
+	return c, root, c.Call(cmd.Context(), method, params, out)
+}
+
+// followJob follows a job the local daemon just answered unknown job for:
+// it asks the same daemon reeve.jobs.where (PROTOCOL section 7) and, when
+// another node runs the job, returns that node's client — by its node id
+// through the pairings file (pairedClient), never by the tracked address,
+// which is for humans to read — after one line to stderr naming the node
+// and that address. The job stays the local daemon's, with its own
+// unknown-job answer as the verb's error, when where names nobody (no
+// proxy recorded it), the daemon is old (-32601 method_not_found) or
+// where cannot be asked; a node this machine holds no pairing for is
+// pairedClient's own message, which names `reeve pair request`. The data
+// root is "" for the node's client: a paired client's errors explain for
+// themselves, as with --target.
+func followJob(cmd *cobra.Command, c *rpcclient.Client, root, jobID string, unknown error) (*rpcclient.Client, string, error) {
+	var w whereAnswer
+	if err := c.Call(cmd.Context(), "reeve.jobs.where", map[string]any{"jobId": jobID}, &w); err != nil || w.Local || w.NodeID == "" {
+		return c, root, unknown
+	}
+	remote, err := pairedClient(w.NodeID, root)
+	if err != nil {
+		return c, root, err
+	}
+	fmt.Fprintf(cmd.ErrOrStderr(), "job %s runs on %s (%s); following it there\n", jobID, w.NodeID, w.Target)
+	return remote, "", nil
+}
+
+// `reeve job <jobId> [--events]` prints a job record, and its events as JSON
+// lines when asked; --target reads the job on a paired node's daemon, and
+// without it a job the local daemon does not know is followed to the node
+// its record names (callFollowing), events included.
 func newJobCmd() *cobra.Command {
 	var home, target string
 	var withEvents bool
 	cmd := &cobra.Command{
 		Use:   "job <jobId>",
 		Short: "Print a job record; --events prints its events",
-		Args:  cobra.ExactArgs(1),
+		Long: "Print a job record; --events prints its events, one JSON line each.\n" +
+			"Without --target, a job this machine's daemon does not know is followed to the node its\n" +
+			"record names (the proxy's reeve.jobs.where), by that node's id through the pairings file;\n" +
+			"the line saying so goes to stderr, before the record.",
+		Args: cobra.ExactArgs(1),
 		RunE: func(cmd *cobra.Command, args []string) error {
 			c, root, err := clientForNode(target, home)
 			if err != nil {
 				return err
 			}
 			var j wire.Job
-			if err := c.Call(cmd.Context(), "reeve.jobs.get", map[string]any{"jobId": args[0]}, &j); err != nil {
+			c, root, err = callFollowing(cmd, target, c, root, args[0], "reeve.jobs.get", map[string]any{"jobId": args[0]}, &j)
+			if err != nil {
 				return explain(err, root)
 			}
 			out := cmd.OutOrStdout()
@@ -347,13 +416,19 @@ func newApprovalsCmd() *cobra.Command {
 
 // `reeve approve <jobId> <requestId> --option <optionId>` answers a
 // request with one of the options it offered; `--option cancel` cancels;
-// --target decides on a paired node's daemon.
+// --target decides on a paired node's daemon, and without it a job the
+// local daemon does not know is followed to the node its record names
+// (callFollowing): the decision is made where the job runs.
 func newApproveCmd() *cobra.Command {
 	var home, option, target string
 	cmd := &cobra.Command{
 		Use:   "approve <jobId> <requestId>",
 		Short: "Answer an approval request with one of its offered options",
-		Args:  cobra.ExactArgs(2),
+		Long: "Answer an approval request with one of its offered options (see `reeve approvals`), or cancel it.\n" +
+			"The decision is made where the job runs: without --target, a job this machine's daemon does\n" +
+			"not know is followed to the node its record names (the proxy's reeve.jobs.where), by that\n" +
+			"node's id through the pairings file; the line saying so goes to stderr.",
+		Args: cobra.ExactArgs(2),
 		RunE: func(cmd *cobra.Command, args []string) error {
 			if option == "" {
 				return errors.New("give --option, one of the offered optionIds (see `reeve approvals`), or cancel")
@@ -367,7 +442,7 @@ func newApproveCmd() *cobra.Command {
 				o = wire.ApprovalOutcome{Outcome: wire.ApprovalCancelled}
 			}
 			var j wire.Job
-			if err := c.Call(cmd.Context(), "reeve.approvals.decide", map[string]any{"jobId": args[0], "requestId": args[1], "outcome": o}, &j); err != nil {
+			if _, root, err = callFollowing(cmd, target, c, root, args[0], "reeve.approvals.decide", map[string]any{"jobId": args[0], "requestId": args[1], "outcome": o}, &j); err != nil {
 				return explain(err, root)
 			}
 			// The job moves on its own time; what the human needs to know

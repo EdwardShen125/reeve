@@ -96,6 +96,19 @@ func (f *fakeRPCDaemon) last(method string) map[string]any {
 	return nil
 }
 
+// all is the params of every call of method, in the order they came.
+func (f *fakeRPCDaemon) all(method string) []map[string]any {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	var out []map[string]any
+	for _, c := range f.calls {
+		if c.Method == method {
+			out = append(out, c.Params)
+		}
+	}
+	return out
+}
+
 // gatewaySpec is the profile's sections as the wire carries them, from a
 // JSON file or a YAML one.
 var gatewaySpec = map[string]any{
