@@ -81,6 +81,7 @@ func TestListHome(t *testing.T) {
 	}
 	t.Setenv("REEVE_HOME", "")
 	t.Setenv("HOME", "")
+	t.Setenv("USERPROFILE", "") // Windows resolves the home from here, not from HOME
 	if got := listHome("", ""); got != "" {
 		t.Fatalf("nothing to resolve: %q, want \"\"", got)
 	}
