@@ -4,8 +4,10 @@ import (
 	"context"
 	"crypto/ed25519"
 	"crypto/tls"
+	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"log/slog"
 	"maps"
 	"net"
@@ -28,8 +30,10 @@ import (
 	"github.com/EdwardShen125/reeve/internal/identity"
 	"github.com/EdwardShen125/reeve/internal/jobs"
 	"github.com/EdwardShen125/reeve/internal/policy"
+	"github.com/EdwardShen125/reeve/internal/rpcclient"
 	"github.com/EdwardShen125/reeve/internal/secrets"
 	"github.com/EdwardShen125/reeve/internal/service"
+	"github.com/EdwardShen125/reeve/internal/wire"
 )
 
 // methods are the RPC methods this daemon answers besides the job methods
@@ -123,7 +127,8 @@ func newServeCmd() *cobra.Command {
 				return err
 			}
 			peers := fleet.New(fleet.Options{
-				Peers: cfg.Discovery.Static, Paired: pairedPeers(root), Self: identity.NodeID(key.Public()), SelfName: cfg.Node.Name, Log: log,
+				Peers: cfg.Discovery.Static, Paired: pairedPeers(root), PairedFetch: pairedFetch(root, key),
+				Self: identity.NodeID(key.Public()), SelfName: cfg.Node.Name, Log: log,
 			})
 			// The resolver chain for the network listener (DESIGN FR6): the
 			// control endpoint is the owner's and never goes through it; the
@@ -332,6 +337,65 @@ func pairedPeers(root string) func() map[string]string {
 			out[p.URL] = id
 		}
 		return out
+	}
+}
+
+// pairedFetch is the fleet's PairedFetch: a paired node's full card — the
+// card its daemon answers to this machine's credential, where the anonymous
+// fetch gets the trimmed projection — and the key the TLS leaf presented,
+// for the fleet to verify the card's signature against. The pairings file
+// is read per call, so a pairing that just landed is fetched with its
+// token; rpcclient pins the leaf to the pairing's node id, signs the
+// request with this node's key and carries the token. A plaintext pairing
+// (no leaf to back a card), a node with no pairing, an answer that is not
+// 200, not a card or without TLS state, is an error naming it, and the
+// fleet fetches the trimmed card instead.
+func pairedFetch(root string, key ed25519.PrivateKey) func(ctx context.Context, addr, nodeID string) (wire.Card, ed25519.PublicKey, error) {
+	return func(ctx context.Context, _, nodeID string) (wire.Card, ed25519.PublicKey, error) {
+		pairings, err := identity.ReadPairings(root)
+		if err != nil {
+			return wire.Card{}, nil, fmt.Errorf("pairings: %w", err)
+		}
+		entry, ok := pairings[nodeID]
+		if !ok {
+			return wire.Card{}, nil, fmt.Errorf("no pairing for %s", nodeID)
+		}
+		if !strings.HasPrefix(entry.URL, "https://") {
+			return wire.Card{}, nil, fmt.Errorf("the pairing's URL %s is not https: only a TLS leaf's key can back the card's signature", entry.URL)
+		}
+		c, err := rpcclient.New(entry.URL, rpcclient.Credentials{Token: entry.Token, Key: key, NodeID: nodeID})
+		if err != nil {
+			return wire.Card{}, nil, err
+		}
+		ctx, cancel := context.WithTimeout(ctx, fleet.FetchTimeout)
+		defer cancel()
+		resp, err := c.Do(ctx, http.MethodGet, "/v1/card", nil, "", nil)
+		if err != nil {
+			return wire.Card{}, nil, err
+		}
+		defer func() { _ = resp.Body.Close() }()
+		if resp.StatusCode != http.StatusOK {
+			return wire.Card{}, nil, fmt.Errorf("%s: GET /v1/card: status %d", entry.URL, resp.StatusCode)
+		}
+		if resp.TLS == nil || len(resp.TLS.PeerCertificates) == 0 {
+			return wire.Card{}, nil, errors.New("the answer carries no TLS state: no leaf key to verify the card against")
+		}
+		raw, err := io.ReadAll(io.LimitReader(resp.Body, rpcclient.MaxAnswer+1))
+		if err != nil {
+			return wire.Card{}, nil, fmt.Errorf("%s: GET /v1/card: %w", entry.URL, err)
+		}
+		if len(raw) > rpcclient.MaxAnswer {
+			return wire.Card{}, nil, fmt.Errorf("%s: the card exceeds rpcclient.MaxAnswer (%d bytes)", entry.URL, int64(rpcclient.MaxAnswer))
+		}
+		var got wire.Card
+		if err := json.Unmarshal(raw, &got); err != nil {
+			return wire.Card{}, nil, fmt.Errorf("%s: GET /v1/card: %w", entry.URL, err)
+		}
+		pub, ok := resp.TLS.PeerCertificates[0].PublicKey.(ed25519.PublicKey)
+		if !ok || len(pub) != ed25519.PublicKeySize {
+			return wire.Card{}, nil, errors.New("the leaf's key is not ed25519: nothing to verify the card against")
+		}
+		return got, pub, nil
 	}
 }
 

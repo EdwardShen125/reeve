@@ -1,23 +1,32 @@
 package main
 
 import (
+	"bytes"
+	"context"
 	"crypto/ed25519"
 	"crypto/rand"
 	"crypto/tls"
 	"crypto/x509"
+	"encoding/json"
 	"encoding/pem"
 	"io"
 	"log/slog"
 	"net"
+	"net/http"
+	"net/http/httptest"
 	"os"
 	"path/filepath"
 	"runtime"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
+	"github.com/EdwardShen125/reeve/internal/card"
 	"github.com/EdwardShen125/reeve/internal/config"
 	"github.com/EdwardShen125/reeve/internal/identity"
+	"github.com/EdwardShen125/reeve/internal/probe"
+	"github.com/EdwardShen125/reeve/internal/wire"
 )
 
 func network(tlsMode string, trusted bool) config.Network {
@@ -279,5 +288,154 @@ func TestTailscaleResolverConfiguration(t *testing.T) {
 	cfg.Network.Identity.Surfaces = []string{"exec", "transfer"}
 	if len(ts.Surfaces()) != 2 {
 		t.Fatal("the surfaces are not read live")
+	}
+}
+
+// pairedSeen is what a paired node's face saw on the request that reached
+// it: the bearer and the signature the credential adds, the version header.
+type pairedSeen struct {
+	mu                        sync.Mutex
+	auth, sig, version, query string
+}
+
+// servePaired is a paired node's TLS face: the self-signed leaf is the node
+// key, so only a client pinned to its node id gets through. Every request
+// is answered with status and, for 200, c.
+func servePaired(t *testing.T, key ed25519.PrivateKey, status int, c wire.Card) (*httptest.Server, *pairedSeen) {
+	t.Helper()
+	certPEM, err := identity.IssueCert(key, nil, []net.IP{net.IPv4(127, 0, 0, 1)}, time.Now(), time.Hour)
+	if err != nil {
+		t.Fatal(err)
+	}
+	cert, err := identity.Certificate(certPEM, key)
+	if err != nil {
+		t.Fatal(err)
+	}
+	seen := &pairedSeen{}
+	s := httptest.NewUnstartedServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		seen.mu.Lock()
+		seen.auth, seen.sig, seen.version, seen.query = r.Header.Get("Authorization"), r.Header.Get("Signature"), r.Header.Get("Reeve-Protocol-Version"), r.URL.RequestURI()
+		seen.mu.Unlock()
+		w.Header().Set("Reeve-Protocol-Version", wire.ProtocolVersion)
+		if status != http.StatusOK {
+			w.WriteHeader(status)
+			return
+		}
+		w.Header().Set("Content-Type", "application/json")
+		_ = json.NewEncoder(w).Encode(c)
+	}))
+	s.TLS = &tls.Config{MinVersion: tls.VersionTLS12, Certificates: []tls.Certificate{cert}}
+	s.StartTLS()
+	t.Cleanup(s.Close)
+	return s, seen
+}
+
+// pairedNodeCard is the full card a node would answer to a paired caller:
+// built as the daemon builds it, signed with the node's key.
+func pairedNodeCard(t *testing.T, key ed25519.PrivateKey, name string) wire.Card {
+	t.Helper()
+	c, err := card.Sign(card.Build(card.BuildInput{
+		NodeID: identity.NodeID(key.Public()), Name: name,
+		Facts: probe.Facts{
+			OS: "windows", Arch: "amd64", Shell: "powershell", CPUModel: "cpu", Cores: 8, MemGiB: 16, Load1m: 0.25,
+			Agents: []wire.AgentInfo{{Name: "codex", Version: "0.62.0", Auth: "ok"}},
+		},
+		Now: time.Now(),
+	}), key)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return c
+}
+
+// pairedFetch asks a paired node for its card with the pairing credential —
+// the bearer, and this node's key signing the request — and hands back the
+// signed full card with the key the leaf presented, which the fleet verifies
+// the card against.
+func TestPairedFetchAnswersTheFullCard(t *testing.T) {
+	nodeKey := ed25519.NewKeyFromSeed(bytes.Repeat([]byte{0x11}, ed25519.SeedSize))
+	nodeID := identity.NodeID(nodeKey.Public())
+	full := pairedNodeCard(t, nodeKey, "win-box")
+	srv, seen := servePaired(t, nodeKey, http.StatusOK, full)
+	root := t.TempDir()
+	if err := identity.WritePairings(root, identity.PairingsFile{nodeID: {URL: srv.URL, Token: "the-token", Name: "win-box"}}); err != nil {
+		t.Fatal(err)
+	}
+	_, me, err := ed25519.GenerateKey(rand.Reader)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	got, pub, err := pairedFetch(root, me)(context.Background(), srv.URL, nodeID)
+	if err != nil {
+		t.Fatalf("pairedFetch: %v", err)
+	}
+	if got.Trimmed || got.Stale || got.Sig == nil || got.Sig.Value != full.Sig.Value || got.Arch != "amd64" || got.Shell != "powershell" || len(got.Agents) != 1 || got.Load.CPU1m != 0.25 {
+		t.Fatalf("card = %+v, want the signed full card", got)
+	}
+	if len(pub) != ed25519.PublicKeySize || !pub.Equal(nodeKey.Public()) {
+		t.Fatalf("the key handed back is not the leaf's: %x", pub)
+	}
+	seen.mu.Lock()
+	defer seen.mu.Unlock()
+	if seen.auth != "Bearer the-token" || seen.sig == "" || seen.version != wire.ProtocolVersion || seen.query != "/v1/card" {
+		t.Fatalf("the request did not carry the credential: auth=%q sig=%d chars version=%q uri=%q", seen.auth, len(seen.sig), seen.version, seen.query)
+	}
+}
+
+// What keeps pairedFetch from an answer is an error naming the cause — the
+// fleet then fetches the trimmed card instead: a plaintext pairing (no leaf
+// to verify the card against), no pairing for the node asked for, a leaf
+// that is not the pairing's node, and a daemon that answers another status.
+func TestPairedFetchNamesWhatWentWrong(t *testing.T) {
+	nodeKey := ed25519.NewKeyFromSeed(bytes.Repeat([]byte{0x11}, ed25519.SeedSize))
+	nodeID := identity.NodeID(nodeKey.Public())
+	full := pairedNodeCard(t, nodeKey, "win-box")
+	srv, _ := servePaired(t, nodeKey, http.StatusOK, full)
+	refusing, _ := servePaired(t, nodeKey, http.StatusForbidden, wire.Card{})
+	otherKey := ed25519.NewKeyFromSeed(bytes.Repeat([]byte{0x22}, ed25519.SeedSize))
+	stranger, _ := servePaired(t, otherKey, http.StatusOK, full)
+	_, me, err := ed25519.GenerateKey(rand.Reader)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	for _, tc := range []struct {
+		what     string
+		pairings identity.PairingsFile
+		nodeID   string
+		want     string
+	}{
+		{what: "a plaintext pairing", pairings: identity.PairingsFile{nodeID: {URL: "http://127.0.0.1:1", Token: "t"}}, nodeID: nodeID, want: "https"},
+		{what: "no pairing for the node", pairings: identity.PairingsFile{nodeID: {URL: srv.URL, Token: "t"}}, nodeID: "ed19:9999999999999999", want: "no pairing"},
+		{what: "a leaf that is not the pairing's node", pairings: identity.PairingsFile{nodeID: {URL: stranger.URL, Token: "t"}}, nodeID: nodeID, want: ""},
+		{what: "another status", pairings: identity.PairingsFile{nodeID: {URL: refusing.URL, Token: "t"}}, nodeID: nodeID, want: "status 403"},
+	} {
+		root := t.TempDir()
+		if err := identity.WritePairings(root, tc.pairings); err != nil {
+			t.Fatal(err)
+		}
+		got, pub, err := pairedFetch(root, me)(context.Background(), tc.pairings[nodeID].URL, tc.nodeID)
+		if err == nil {
+			t.Errorf("%s: no error: %+v", tc.what, got)
+			continue
+		}
+		if got.NodeID != "" || pub != nil {
+			t.Errorf("%s: a failed fetch handed back a card or a key: %+v %x", tc.what, got, pub)
+		}
+		if tc.want != "" && !strings.Contains(err.Error(), tc.want) {
+			t.Errorf("%s: err = %v, want it to say %q", tc.what, err, tc.want)
+		}
+	}
+	// An unreadable pairings file is an error too, never "no pairing".
+	root := t.TempDir()
+	if err := os.MkdirAll(filepath.Dir(identity.PairingsPath(root)), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(identity.PairingsPath(root), []byte("not json"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if _, _, err := pairedFetch(root, me)(context.Background(), srv.URL, nodeID); err == nil || !strings.Contains(err.Error(), "pairings") {
+		t.Fatalf("a damaged pairings file: %v, want an error naming it", err)
 	}
 }

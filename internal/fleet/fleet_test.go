@@ -1,11 +1,14 @@
 package fleet
 
 import (
+	"bytes"
 	"context"
 	"crypto/ed25519"
 	"crypto/rand"
 	"encoding/json"
 	"errors"
+	"fmt"
+	"log/slog"
 	"net/http"
 	"net/http/httptest"
 	"reflect"
@@ -15,6 +18,7 @@ import (
 	"time"
 
 	"github.com/EdwardShen125/reeve/internal/card"
+	"github.com/EdwardShen125/reeve/internal/identity"
 	"github.com/EdwardShen125/reeve/internal/wire"
 )
 
@@ -419,6 +423,229 @@ func TestUnsignedFullCardIsRejected(t *testing.T) {
 	assertRefused(t, New(Options{Peers: []string{serveCard(t, peerCard("mac-studio", now)).URL}}), "unsigned full card")
 	if err := New(Options{}).Put("http://10.0.0.5:4747", peerCard("mac-studio", now), now); err == nil {
 		t.Fatal("Put accepted an unsigned full card")
+	}
+}
+
+// pairedFixture is a paired node as the tests below see it: a TLS server
+// whose leaf is the node key answering the trimmed projection to the
+// anonymous fetch, the full card the node would answer to the pairing
+// credential, and the options that pair with it. fetch is the fleet's
+// PairedFetch; nil keeps the trimmed fetch.
+type pairedFixture struct {
+	key    ed25519.PrivateKey
+	pub    ed25519.PublicKey
+	nodeID string
+	addr   string
+	full   wire.Card
+	buf    *bytes.Buffer
+}
+
+func newPairedFixture(t *testing.T) pairedFixture {
+	t.Helper()
+	key := ed25519.NewKeyFromSeed(bytes.Repeat([]byte{7}, ed25519.SeedSize))
+	pub := key.Public().(ed25519.PublicKey)
+	now := time.Now()
+	peer := peerCard("dev-win", now)
+	peer.NodeID = identity.NodeID(pub)
+	peer.Agents = []wire.AgentInfo{{Name: "codex", Version: "9.9.9", Auth: "ok"}}
+	peer.Presence.State = "idle"
+	_, addr := serveCardTLS(t, key, trimmedOf(peer))
+	full, err := card.Sign(peer, key)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return pairedFixture{key: key, pub: pub, nodeID: peer.NodeID, addr: addr, full: full, buf: &bytes.Buffer{}}
+}
+
+// options pairs a cache with the fixture's node; fetch is its PairedFetch.
+func (p pairedFixture) options(fetch func(context.Context, string, string) (wire.Card, ed25519.PublicKey, error)) Options {
+	return Options{
+		Self: "ed19:0000000000000001", Log: slog.New(slog.NewTextHandler(p.buf, nil)),
+		Paired:      func() map[string]string { return map[string]string{p.addr: p.nodeID} },
+		PairedFetch: fetch,
+	}
+}
+
+// answers is a PairedFetch answering (card, pub) for the paired address.
+func (p pairedFixture) answers(c wire.Card, pub ed25519.PublicKey) func(context.Context, string, string) (wire.Card, ed25519.PublicKey, error) {
+	return func(_ context.Context, addr, nodeID string) (wire.Card, ed25519.PublicKey, error) {
+		if addr != p.addr || nodeID != p.nodeID {
+			return wire.Card{}, nil, fmt.Errorf("asked for %s %s, want %s %s", addr, nodeID, p.addr, p.nodeID)
+		}
+		return c, pub, nil
+	}
+}
+
+// trimmedCached asserts the one cached card is the trimmed projection and
+// returns it.
+func (p pairedFixture) trimmedCached(t *testing.T, f *Fleet) wire.Card {
+	t.Helper()
+	cards := f.Cards()
+	if len(cards) != 1 {
+		t.Fatalf("cards = %+v", cards)
+	}
+	c := cards[0]
+	if !c.Trimmed || c.Sig != nil || c.Arch != "" || len(c.Agents) != 0 || c.Presence.State != "unavailable" {
+		t.Fatalf("the cached card is not the trimmed projection: %+v", c)
+	}
+	return c
+}
+
+// A paired node answers its full card to this machine's credential, and the
+// fleet caches that card instead of the anonymous trimmed projection: the
+// signature is verified against the key the TLS leaf presented, so arch,
+// agents and presence reach `list` for a node the owner paired with.
+func TestAPairedPeerIsCachedWithItsFullCard(t *testing.T) {
+	p := newPairedFixture(t)
+	f := New(p.options(p.answers(p.full, p.pub)))
+	if err := f.Refresh(context.Background()); err != nil {
+		t.Fatalf("Refresh: %v", err)
+	}
+	cards := f.Cards()
+	if len(cards) != 1 {
+		t.Fatalf("cards = %+v", cards)
+	}
+	c := cards[0]
+	if c.Trimmed || c.Stale || c.Sig == nil || c.Sig.Value != p.full.Sig.Value || c.Arch != "arm64" || len(c.Agents) != 1 || c.Presence.State != "idle" {
+		t.Fatalf("the paired node's card is not the full one: %+v", c)
+	}
+	if strings.Contains(p.buf.String(), "level=WARN") {
+		t.Fatalf("a healthy paired node warned: %s", p.buf)
+	}
+	// Stale by its own expiry, as any signed card.
+	later := time.Now().Add(wire.CardTTL + time.Second)
+	f.opt.Now = func() time.Time { return later }
+	if c, ok := f.Lookup(p.nodeID); !ok || !c.Stale || c.Trimmed {
+		t.Fatalf("past expiresAt the full card is not the stale one: ok=%v %+v", ok, c)
+	}
+}
+
+// The signature is verified against the key the fetch handed over: a full
+// card signed by another key than that is refused, the trimmed fetch's
+// answer is cached, and the outage is one warning.
+func TestAFullCardSignedByAnotherKeyIsTrimmed(t *testing.T) {
+	p := newPairedFixture(t)
+	other, _, err := ed25519.GenerateKey(rand.Reader)
+	if err != nil {
+		t.Fatal(err)
+	}
+	f := New(p.options(p.answers(p.full, other)))
+	for range 3 {
+		if err := f.Refresh(context.Background()); err != nil {
+			t.Fatalf("Refresh: the trimmed fallback answered, so no fleet failure: %v", err)
+		}
+	}
+	p.trimmedCached(t, f)
+	if n := strings.Count(p.buf.String(), "level=WARN"); n != 1 || !strings.Contains(p.buf.String(), "signature") {
+		t.Fatalf("warnings = %d, want one naming the signature:\n%s", n, p.buf)
+	}
+}
+
+// Any failure of the full fetch falls back to the trimmed one, noted once
+// per outage; a full card again ends the outage, so the next failure warns
+// once more.
+func TestAPairedFetchFailureFallsBackToTrimmed(t *testing.T) {
+	p := newPairedFixture(t)
+	failing := true
+	f := New(p.options(func(context.Context, string, string) (wire.Card, ed25519.PublicKey, error) {
+		if failing {
+			return wire.Card{}, nil, errors.New("status 401")
+		}
+		return p.full, p.pub, nil
+	}))
+	for range 3 {
+		if err := f.Refresh(context.Background()); err != nil {
+			t.Fatalf("Refresh: %v", err)
+		}
+	}
+	p.trimmedCached(t, f)
+	if n := strings.Count(p.buf.String(), "level=WARN"); n != 1 || !strings.Contains(p.buf.String(), "401") {
+		t.Fatalf("warnings = %d, want one naming the error:\n%s", n, p.buf)
+	}
+	// The credential works again: the full card replaces the trimmed one.
+	failing = false
+	if err := f.Refresh(context.Background()); err != nil {
+		t.Fatalf("Refresh: %v", err)
+	}
+	if cards := f.Cards(); len(cards) != 1 || cards[0].Trimmed {
+		t.Fatalf("the recovered node's card is not the full one: %+v", cards)
+	}
+	if !strings.Contains(p.buf.String(), "full card again") {
+		t.Fatalf("the recovery was not logged once: %s", p.buf)
+	}
+	// One more outage, one more warning.
+	failing = true
+	if err := f.Refresh(context.Background()); err != nil {
+		t.Fatalf("Refresh: %v", err)
+	}
+	p.trimmedCached(t, f)
+	if n := strings.Count(p.buf.String(), "level=WARN"); n != 2 {
+		t.Fatalf("warnings = %d, want one per outage (2):\n%s", n, p.buf)
+	}
+}
+
+// Without a PairedFetch the trimmed fetch stays: a cache built without the
+// credentialled fetch behaves as it always did.
+func TestNoPairedFetchKeepsTheTrimmedCard(t *testing.T) {
+	p := newPairedFixture(t)
+	f := New(p.options(nil))
+	if err := f.Refresh(context.Background()); err != nil {
+		t.Fatalf("Refresh: %v", err)
+	}
+	p.trimmedCached(t, f)
+	if strings.Contains(p.buf.String(), "level=WARN") {
+		t.Fatalf("a healthy paired node warned: %s", p.buf)
+	}
+}
+
+// The card must name the node the pairing is for: a full card that verifies
+// against the key but names another node is refused, and the trimmed one
+// is fetched.
+func TestAPairedFetchForAnotherNodeIsRefused(t *testing.T) {
+	p := newPairedFixture(t)
+	other := cloneCard(t, p.full)
+	other.NodeID = "ed19:1111111111111111"
+	other, err := card.Sign(other, p.key) // verifies against the same key
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := card.Verify(other, p.pub); err != nil {
+		t.Fatalf("the fixture's other-node card does not verify: %v", err)
+	}
+	f := New(p.options(p.answers(other, p.pub)))
+	if err := f.Refresh(context.Background()); err != nil {
+		t.Fatalf("Refresh: %v", err)
+	}
+	p.trimmedCached(t, f)
+	if n := strings.Count(p.buf.String(), "level=WARN"); n != 1 || !strings.Contains(p.buf.String(), "card names ed19:1111111111111111") {
+		t.Fatalf("warnings = %d, want one naming the other node:\n%s", n, p.buf)
+	}
+}
+
+// A signed answer is the point of the credentialled fetch: an unsigned one
+// is a failure of that fetch and the trimmed fetch answers — a full card
+// without a signature, and the stranger's projection too, which accept
+// would take as any trimmed card but is not what the credential was for.
+func TestAnUnsignedPairedFetchFallsBackToTrimmed(t *testing.T) {
+	p := newPairedFixture(t)
+	unsigned := cloneCard(t, p.full)
+	unsigned.Sig = nil
+	for _, tc := range []struct {
+		what string
+		c    wire.Card
+	}{
+		{what: "an unsigned full card", c: unsigned},
+		{what: "the stranger's projection", c: trimmedOf(p.full)},
+	} {
+		p.buf.Reset()
+		f := New(p.options(p.answers(tc.c, p.pub)))
+		if err := f.Refresh(context.Background()); err != nil {
+			t.Fatalf("%s: Refresh: %v", tc.what, err)
+		}
+		p.trimmedCached(t, f)
+		if n := strings.Count(p.buf.String(), "level=WARN"); n != 1 || !strings.Contains(p.buf.String(), "unsigned") {
+			t.Errorf("%s: warnings = %d, want one naming the unsigned card:\n%s", tc.what, n, p.buf)
+		}
 	}
 }
 

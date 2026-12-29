@@ -52,6 +52,12 @@ type Options struct {
 	// the owner vouched for it — and a static entry naming the same
 	// address is the one fetched.
 	Paired func() map[string]string
+	// PairedFetch returns the full card of a paired node, fetched with
+	// the pairing credential, and the key the TLS leaf presented — the
+	// fleet verifies the card's signature against it. nil keeps the
+	// trimmed fetch: an anonymous GET, which every node answers with the
+	// trimmed projection however it is asked.
+	PairedFetch func(ctx context.Context, addr, nodeID string) (wire.Card, ed25519.PublicKey, error)
 	// Keys returns the pinned key for a node id (pairing, M2). A signed card
 	// is cached only when it verifies against that key.
 	Keys func(nodeID string) (ed25519.PublicKey, bool)
@@ -85,6 +91,10 @@ type Fleet struct {
 	// discoveredFailing names the discovered peers already warned about,
 	// so a peer that stays away is logged once.
 	discoveredFailing map[string]bool
+	// pairedFullFailing names the paired peers whose full-card fetch
+	// already warned, so one that stays on the trimmed fallback is logged
+	// once per outage; a full card again clears it.
+	pairedFullFailing map[string]bool
 	// clients are the pinned HTTP clients by node id.
 	clients map[string]*http.Client
 	// kick asks Run for a refresh now: a peer that just appeared is
@@ -147,6 +157,7 @@ func New(opt Options) *Fleet {
 		entries:           map[string]entry{},
 		discovered:        map[string]discoveredPeer{},
 		discoveredFailing: map[string]bool{},
+		pairedFullFailing: map[string]bool{},
 		clients:           map[string]*http.Client{},
 		kick:              make(chan struct{}, 1),
 	}
@@ -258,6 +269,7 @@ func (f *Fleet) forget(addr string) {
 	pin := f.discovered[addr].pin
 	delete(f.discovered, addr)
 	delete(f.discoveredFailing, addr)
+	delete(f.pairedFullFailing, addr)
 	if pin != "" {
 		if c, ok := f.clients[pin]; ok {
 			c.CloseIdleConnections()
@@ -331,7 +343,9 @@ func ParsePeer(peer string) (addr, pin string, err error) {
 // Refresh fetches every peer's card in parallel: the static list (a
 // plaintext entry over the configured client, an https entry over TLS
 // pinned to its node id), the discovered peers with clients pinned to the
-// node id their record carried. Static failures, a malformed entry among
+// node id their record carried, and the paired nodes with their pairing
+// credential for the full card (PairedFetch), the trimmed one otherwise.
+// Static failures, a malformed entry among
 // them, are joined, in address order so the log reads the same whichever
 // fetch finished first, and returned, which is what puts Run on the fast
 // retry; the cache keeps whatever it had. A discovered peer that fails is
@@ -389,11 +403,12 @@ func (f *Fleet) Refresh(ctx context.Context) error {
 		wg.Add(1)
 		go func(addr, pin string) {
 			defer wg.Done()
-			// A pairing is a peer the owner vouched for: fetched pinned to
-			// its credential's node id, kept while it is away (never
-			// expired like a record's), and its outage is noted like a
-			// discovered peer's, once.
-			accepted, err := f.fetchPinned(ctx, addr, pin)
+			// A pairing is a peer the owner vouched for: fetched with
+			// its credential for the full card, pinned to its node id
+			// for the trimmed one when that is not to be had, kept while
+			// it is away (never expired like a record's), and its outage
+			// is noted like a discovered peer's, once.
+			accepted, err := f.fetchPaired(ctx, addr, pin)
 			if err != nil {
 				var claims *claimsError
 				if errors.As(err, &claims) {
@@ -512,6 +527,73 @@ func (f *Fleet) fetchPinned(ctx context.Context, addr, nodeID string) (wire.Card
 	return f.accept(c)
 }
 
+// fetchPaired is a paired node's card, full when it can be had: PairedFetch
+// asks with the pairing credential and the answer is accepted against the
+// key the TLS leaf presented, so a paired node's list line carries its arch,
+// shell, agents and presence instead of the trimmed projection. Any failure
+// of that — no fetcher, a node that refused the credential, answered an
+// unsigned card or another node's — falls back to the trimmed fetch every
+// node answers, noted once per outage.
+func (f *Fleet) fetchPaired(ctx context.Context, addr, pin string) (wire.Card, error) {
+	if f.opt.PairedFetch != nil {
+		accepted, err := f.pairedFull(ctx, addr, pin)
+		if err == nil {
+			return accepted, nil
+		}
+		f.notePairedFullFailure(addr, err)
+	}
+	return f.fetchPinned(ctx, addr, pin)
+}
+
+// pairedFull is PairedFetch's answer accepted: the card must name the node
+// the pairing is for, be signed (an unsigned answer is the stranger's
+// projection, which the trimmed fetch gets anyway), and verify against the
+// key the fetch handed over rather than one Keys pins.
+func (f *Fleet) pairedFull(ctx context.Context, addr, pin string) (wire.Card, error) {
+	c, pub, err := f.opt.PairedFetch(ctx, addr, pin)
+	if err != nil {
+		return wire.Card{}, err
+	}
+	if c.NodeID != pin {
+		return wire.Card{}, fmt.Errorf("card names %s, the pairing is %s", c.NodeID, pin)
+	}
+	if c.Sig == nil {
+		return wire.Card{}, errors.New("the card is unsigned")
+	}
+	accepted, err := f.acceptWith(c, pub)
+	if err != nil {
+		return wire.Card{}, err
+	}
+	f.answeredFullAgain(addr)
+	return accepted, nil
+}
+
+// notePairedFullFailure warns once per outage that a paired node is shown
+// trimmed and logs at debug while it lasts; answeredFullAgain clears it.
+func (f *Fleet) notePairedFullFailure(addr string, err error) {
+	f.mu.Lock()
+	known := f.pairedFullFailing[addr]
+	f.pairedFullFailing[addr] = true
+	f.mu.Unlock()
+	if !known {
+		f.opt.Log.Warn("fleet: a paired node's full card is not to be had; fetching the trimmed one", "peer", addr, "err", err.Error())
+		return
+	}
+	f.opt.Log.Debug("fleet: a paired node's full card is still not to be had", "peer", addr, "err", err.Error())
+}
+
+// answeredFullAgain clears a paired peer's full-card outage note and logs
+// its recovery once.
+func (f *Fleet) answeredFullAgain(addr string) {
+	f.mu.Lock()
+	known := f.pairedFullFailing[addr]
+	delete(f.pairedFullFailing, addr)
+	f.mu.Unlock()
+	if known {
+		f.opt.Log.Info("fleet: a paired node answers its full card again", "peer", addr)
+	}
+}
+
 // fetchWith is fetch with the client the caller pins.
 func (f *Fleet) fetchWith(ctx context.Context, client *http.Client, peer string) (wire.Card, error) {
 	ctx, cancel := context.WithTimeout(ctx, FetchTimeout)
@@ -558,8 +640,19 @@ func (f *Fleet) put(peer string, accepted wire.Card, at time.Time) error {
 	return nil
 }
 
-// accept is the cache boundary rule.
+// accept is the cache boundary rule, with the key Keys pins for the card's
+// node id; acceptWith is the rule itself.
 func (f *Fleet) accept(c wire.Card) (wire.Card, error) {
+	pub, _ := f.opt.Keys(c.NodeID)
+	return f.acceptWith(c, pub)
+}
+
+// acceptWith is the cache boundary rule for a card a signed one must verify
+// against pub: the key Keys pins, or for a paired node's full card the key
+// its TLS leaf presented. An unsigned card is taken only when it is trimmed,
+// and reduced to exactly that; a signed card that verifies must carry no
+// control character, since sanitizing it would break its signature.
+func (f *Fleet) acceptWith(c wire.Card, pub ed25519.PublicKey) (wire.Card, error) {
 	if c.Schema != wire.CardSchema || c.Name == "" {
 		return wire.Card{}, errors.New("not a reeve card")
 	}
@@ -577,8 +670,7 @@ func (f *Fleet) accept(c wire.Card) (wire.Card, error) {
 		}
 		return trimmedCard(c), nil
 	}
-	pub, ok := f.opt.Keys(c.NodeID)
-	if !ok {
+	if len(pub) != ed25519.PublicKeySize {
 		return wire.Card{}, errors.New("signed by a key that is not pinned")
 	}
 	if err := card.Verify(c, pub); err != nil {
