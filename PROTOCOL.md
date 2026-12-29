@@ -4,7 +4,7 @@ Status: normative for the wire. [DESIGN.md](DESIGN.md) owns the requirements; th
 
 Protocol version: `1`, revision 14.
 
-Revision 16 changes: the proxy records where a remote job runs — `reeve.jobs.track` writes the job's node to the local daemon's store after a remote submit, owner only and never advertised — and `reeve.jobs.where` reads it back by `jobId` (section 7). A proxy that restarted follows a remote job by its id alone. A paired node's card in the fleet is its full one, fetched with the pairing credential (section 10), so `reeve list` and `place` see its arch, agents and presence.
+Revision 16 changes: the proxy records where a remote job runs — `reeve.jobs.track` writes the job's node to the local daemon's store after a remote submit, owner only and never advertised — and `reeve.jobs.where` reads it back by `jobId` (section 7). A proxy that restarted follows a remote job by its id alone, and so does the CLI: `reeve job <id>` and `reeve approve <id> <reqId>` ask `reeve.jobs.where` when the local daemon answers unknown job, and read the job, its events and the decision on the node it names. A paired node's card in the fleet is its full one, fetched with the pairing credential (section 10), so `reeve list` and `place` see its arch, agents and presence.
 
 Revision 14 changes: a delegate job's ceiling is the agent's time, not the human's — it stops while a permission request waits and goes on from where it stopped once the request is answered, and the job's `deadline` moves by the wait; the wait itself stays bounded by the approval window (sections 5, 8.2, 14).
 
@@ -155,6 +155,8 @@ Content-Type: application/json
 | -32602 | `invalid_params` | params do not decode, a `reeve.place` filter that does not decode or a negative `limit`, a key is duplicated anywhere in the body (section 5), `reeve.fleet` with `depth` above 1, `reeve.lease.acquire` with `resource` or `ttl` outside section 15's bounds, `idempotency_key_required`, `idempotency_key_invalid`, `idempotency_conflict` (section 4), `reeve.secret.set` with a `value` in params or an `X-Reeve-Secret` header that is absent, duplicated or not `b64:` base64url |
 | -32602 | `name`, `value` | `reeve.secret.set` with a name that is not 1..120 chars of `[A-Za-z0-9_.-]`, or a value the store refuses (empty, NUL, over 64 KiB) |
 | -32603 | `internal_error` | an unexpected server fault |
+
+Every refusal names the way out: a `policy_denied` reads `policy denied: <rule>: <detail>; <advice>`, the advice from the engine's rule table (`policy.Advice`) naming the command or the condition that lets the call through, and every other refusal's `message` names the next verb (`reeve …` in backticks) or the next condition. The repository's sweep (`internal/daemon/refusal_sweep_test.go`) fails the build on a refusal site whose text carries neither.
 
 ## 5. Objects
 
@@ -342,7 +344,7 @@ Internal: proxy to daemon, daemon to daemon. Orchestrators never see this table;
 | `reeve.jobs.cancel` | `jobId` | Job |
 | `reeve.jobs.events` | `jobId, cursor, limit?, waitMs?` | `{events, nextCursor, state}` |
 | `reeve.jobs.track` | `jobId, nodeId, target?` | `{}`: the owner's record that the job runs on `nodeId` (that node's id), written by the proxy after it started the job there through `exec.run` or `delegate`; `target` is the address the proxy reached that node at, kept as it was. Owner only (the control endpoint, or a paired owner's principal): anyone else gets `-32601`, as for a method that does not exist; never advertised; no `Idempotency-Key` (a repeat writes the same record). `-32602` for an empty `jobId` or `nodeId`, and for a job the daemon itself runs — a local job is never recorded as remote. |
-| `reeve.jobs.where` | `jobId` | `{local, nodeId, target}`: `local: true` with `nodeId` and `target` empty for a job this daemon runs; `local: false` with the node id and the target as `reeve.jobs.track` recorded them for a job started elsewhere; `local: false` with both empty for a job nobody recorded, which the proxy reads as local, as before the record existed. Owner only, as `reeve.jobs.track`; never advertised. `-32602` for an empty `jobId`. |
+| `reeve.jobs.where` | `jobId` | `{local, nodeId, target}`: `local: true` with `nodeId` and `target` empty for a job this daemon runs; `local: false` with the node id and the target as `reeve.jobs.track` recorded them for a job started elsewhere; `local: false` with both empty for a job nobody recorded, which the proxy reads as local, as before the record existed. The proxy asks it once its own memory of the job is gone, and so do the CLI's `reeve job <id>` and `reeve approve <id> <reqId>` without `--target`, when the local daemon answers `unknown job`: a node named is followed, by its id through the pairings file, and the job, its events and the decision are read and made there; nobody named, or `-32601` from an older daemon, leaves the daemon's own unknown-job answer as the verb's. With `--target` the CLI never asks it. Owner only, as `reeve.jobs.track`; never advertised. `-32602` for an empty `jobId`. |
 | `reeve.approvals.list` | `jobId?` | `{jobId, request, decided, outcome?}[]` |
 | `reeve.approvals.decide` | `jobId, requestId, outcome` | Job |
 | `reeve.transfer.manifest` | `target, manifest` | `{txId, uploadBase, needsConfirm}` |
